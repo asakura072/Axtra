@@ -1,0 +1,1649 @@
+use super::*;
+use crate::ast::ExprKind as E;
+use crate::{parser, syntax};
+
+enum Piece {
+    Text(String),
+    Field(Expr, String),
+    Input,
+}
+
+impl Compiler {
+    /// Reads a multi-step path through a native aggregate with GEPs instead of
+    /// materialising every intermediate value.
+    fn native_place_read(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        expr: &Expr,
+    ) -> Result<Option<Value>> {
+        let mut steps: Vec<(&Expr, bool)> = vec![];
+        let mut root = expr;
+        loop {
+            match &root.kind {
+                E::Group(inner) => root = inner,
+                E::Index(inner, _) => {
+                    steps.push((root, true));
+                    root = inner;
+                }
+                E::Field(inner, _) => {
+                    steps.push((root, false));
+                    root = inner;
+                }
+                _ => break,
+            }
+        }
+        if steps.len() < 2 {
+            return Ok(None);
+        }
+        let E::Name(name) = &root.kind else {
+            return Ok(None);
+        };
+        let Some(var) = env.vars.get(name) else {
+            return Ok(None);
+        };
+        if !self.native_value(&var.ty) {
+            return Ok(None);
+        }
+        let slot = var.slot;
+        let mut ty = var.ty.clone();
+        let mut place = Arg::Slot(slot);
+        for (node, indexed) in steps.iter().rev() {
+            if *indexed {
+                let E::Index(inner, index) = &node.kind else {
+                    return Ok(None);
+                };
+                let _ = inner;
+                let Ty::Array(element, bound) = ty.clone() else {
+                    return Ok(None);
+                };
+                check_static_bound(index, bound)?;
+                let index = self.index_expr(l, env, index)?;
+                let next = *element;
+                let value = l.value(PLACE_INDEX, [place, index.arg, 0.into()], "", next.clone());
+                place = value.arg;
+                ty = next;
+            } else {
+                let E::Field(_, field) = &node.kind else {
+                    return Ok(None);
+                };
+                let record = type_id(&self.types, &ty);
+                let next = self.field(&ty, field, node.pos, false)?;
+                let text = format!("{record}`{field}");
+                let value = l.value(PLACE_FIELD, [place, 0.into(), 0.into()], text, next.clone());
+                place = value.arg;
+                ty = next;
+            }
+        }
+        let value = l.value(PLACE_LOAD, [place, 0.into(), 0.into()], "", ty);
+        Ok(Some(value))
+    }
+
+    pub(super) fn expression(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        e: &Expr,
+        expected: Option<&Ty>,
+    ) -> Result<Value> {
+        let pos = e.pos;
+
+
+        match &e.kind {
+            E::Number(raw) => {
+                let real = validate_number(raw, pos)?;
+                let ty = expected
+                    .filter(|t| t.numeric() && (!real || !t.integer()))
+                    .cloned()
+                    .unwrap_or(Ty::Scalar(if real { R64 } else { I32 }));
+                self.literal(l, env, ty, raw, pos)
+            }
+            E::Text(t) => self.template(l, env, &pieces(t, pos)?, pos),
+            E::Char(c) => self.literal(l, env, Ty::Scalar(CHAR), &c.to_string(), pos),
+            E::Bool(b) => self.literal(l, env, BOOL_T, if *b { "true" } else { "false" }, pos),
+            E::Null => Ok(Value::null()),
+            E::Group(e) => self.expression(l, env, e, expected),
+            E::Name(name) => {
+                if let Some((a, outer)) = env.macro_args.get(name).cloned() {
+                    return self.expression(l, &mut (*outer).clone(), &a, expected);
+                }
+                let Some(var) = env.vars.get(name) else {
+                    return if syntax::radix_literal(name).is_some() {
+                        self.expression(
+                            l,
+                            env,
+                            &Expr {
+                                pos,
+                                kind: E::Number(name.clone()),
+                            },
+                            expected,
+                        )
+                    } else if env.imports.contains_key(name) {
+                        self.enum_value(l, env, std::slice::from_ref(name), pos)
+                    } else {
+                        Err(Error::new(pos, format!("unknown variable {name}")))
+                    };
+                };
+                if let Some(moved_at) = var.moved {
+                    return Err(moved_error(name, pos, moved_at));
+                }
+                if var.maybe_uninit {
+                    return Err(Error::new(
+                        pos,
+                        if var.deferred_init {
+                            format!("{name} may be read before it is assigned")
+                        } else {
+                            format!("{name} may be uninitialized after goto")
+                        },
+                    ));
+                }
+                if var.slot.global && !l.entry {
+                    self.global_access.insert(var.slot, name.clone());
+                }
+                self.warnings[var.warning].used = true;
+                let snapshot = l.temp();
+                l.set(snapshot, var.slot.into());
+                Ok(Value::new(snapshot, var.ty.clone()))
+            }
+            E::Path(path) => self.enum_value(l, env, path, pos),
+            E::Cast(e, t) => {
+                let dest = self.resolve_type(t, env, pos, false)?;
+                let val = self.expression(
+                    l,
+                    env,
+                    e,
+                    if literal_syntax(e) || division_syntax(e) {
+                        Some(&dest)
+                    } else {
+                        None
+                    },
+                )?;
+                if (matches!(val.ty, Ty::Pointer(_)) || matches!(dest, Ty::Pointer(_)))
+                    && val.ty != NULL_T
+                    && val.ty != dest
+                {
+                    return self.pointer_cast(l, env, val, dest, pos);
+                }
+                self.convert(l, env, val, &dest, pos, true)
+            }
+            E::Unary(op, a) if op == "&" => self.address_of(l, env, a),
+            E::Unary(op, a) if op == "*" => {
+                let pointer = self.expression(l, env, a, None)?;
+                let ty = self.pointee(env, &pointer.ty, pos)?.clone();
+                self.pointer_load(l, pointer, ty, pos)
+            }
+            E::Unary(op, a) => {
+                let value = self.expression(l, env, a, expected)?;
+                if let Ty::Record(n, ..) = &value.ty
+                    && let Some(&method) = self.methods.get(&(n.clone(), op.clone()))
+                {
+                    return self.user_call(l, env, method, Some(value), &[], pos);
+                }
+                let ty = value.ty.clone();
+                if op == "not" {
+                    self.boolean(&value, pos)?;
+                } else if !(ty.numeric() && (op != "~" || ty.integer()) || ty == NULL_T) {
+                    return Err(Error::new(
+                        pos,
+                        format!("{op} does not accept {}", ty.describe()),
+                    ));
+                }
+                let ctx = self.context(&ty, env, pos)?;
+                let operation = if fixed_integer(ty.code()) {
+                    match op.as_str() {
+                        "+" => return Ok(value),
+                        "-" => FIXED_NEG,
+                        "~" => FIXED_NOT,
+                        _ => UNARY,
+                    }
+                } else if native_real(ty.code()) {
+                    match op.as_str() {
+                        "+" => return Ok(value),
+                        "-" => REAL_NEG,
+                        _ => UNARY,
+                    }
+                } else if ty.code() == INTEGER {
+                    match op.as_str() {
+                        "+" => return Ok(value),
+                        "-" => INTEGER_NEG,
+                        "~" => INTEGER_NOT,
+                        _ => UNARY,
+                    }
+                } else if op == "not" {
+                    LOGIC
+                } else {
+                    UNARY
+                };
+                Ok(l.value(operation, [value.arg, ctx.into(), 0.into()], op, ty))
+            }
+            E::Binary(op, a, b) => self.binary_expr(l, env, op, a, b, expected),
+            E::Array(elems) => self.array(l, env, elems, expected, pos),
+            E::Comprehension(comprehension) => {
+                self.comprehension(l, env, comprehension, expected, pos)
+            }
+            E::Object(fields) => self.record(l, env, fields, expected, pos),
+            E::Field(value, field) => {
+                let value = self.expression(l, env, value, None)?;
+                let ty = self.field(&value.ty, field, pos, false)?;
+                Ok(l.value(FIELD, [value.arg, 0.into(), 0.into()], field, ty))
+            }
+            E::Index(a, b) => {
+                let a = self.expression(l, env, a, None)?;
+                if matches!(a.ty, Ty::Pointer(_)) {
+                    let offset = self.pointer_index(l, env, a, b, pos)?;
+                    let Ty::Pointer(inner) = &offset.ty else {
+                        unreachable!()
+                    };
+                    let ty = inner.as_ref().clone();
+                    return self.pointer_load(l, offset, ty, pos);
+                }
+                let Ty::Array(t, bound) = &a.ty else {
+                    return Err(Error::new(pos, "indexing requires an array"));
+                };
+                check_static_bound(b, *bound)?;
+                let index = self.index_expr(l, env, b)?;
+                let op = if fixed_integer(index.ty.code()) {
+                    INDEX_FIXED
+                } else {
+                    INDEX
+                };
+                Ok(l.value(op, [a.arg, index.arg, 0.into()], "", *t.clone()))
+            }
+            E::Slice(a, from, to) => {
+                let a = self.expression(l, env, a, None)?;
+                let Ty::Array(t, bound) = &a.ty else {
+                    return Err(Error::new(pos, "slicing requires an array"));
+                };
+                check_static_bound(from, *bound)?;
+                check_static_bound(to, *bound)?;
+                let from = self.index_expr(l, env, from)?;
+                let to = self.index_expr(l, env, to)?;
+                let op = if fixed_integer(from.ty.code()) && fixed_integer(to.ty.code()) {
+                    SLICE_FIXED
+                } else {
+                    SLICE
+                };
+                Ok(l.value(
+                    op,
+                    [a.arg, from.arg, to.arg],
+                    "",
+                    Ty::Array(t.clone(), None),
+                ))
+            }
+            E::Call(callee, args) => self.call_expr(l, env, callee, args, expected),
+        }
+    }
+
+    pub(super) fn boolean(&self, value: &Value, pos: Pos) -> Result<()> {
+        if value.ty == BOOL_T {
+            Ok(())
+        } else {
+            Err(Error::new(
+                pos,
+                format!("expected bool, found {}", value.ty.describe()),
+            ))
+        }
+    }
+
+    pub(super) fn index_expr(&mut self, l: &mut Lower, env: &mut Scope, e: &Expr) -> Result<Value> {
+        let index = self.expression(l, env, e, None)?;
+        if index.ty.integer() {
+            Ok(index)
+        } else {
+            Err(Error::new(e.pos, "array index must be an integer"))
+        }
+    }
+
+    pub(super) fn convert(
+        &self,
+        l: &mut Lower,
+        env: &Scope,
+        val: Value,
+        to: &Ty,
+        pos: Pos,
+        explicit: bool,
+    ) -> Result<Value> {
+        if val.ty == Ty::Void {
+            return Err(Error::new(pos, "a procedure has no value"));
+        }
+        if val.ty == NULL_T && matches!(to, Ty::Pointer(_)) {
+            return Ok(Value::new(0, to.clone()));
+        }
+        if val.ty.nominal() == to.nominal() || *to == ANY_T {
+            return Ok(val);
+        }
+        if let (Ty::Record(a, params, _), Ty::Record(b, expected, _)) = (&val.ty, to)
+            && a == b
+            && expected.is_empty()
+            && !params.is_empty()
+        {
+            return Ok(val);
+        }
+        if let (Ty::Array(a, bound), Ty::Array(b, expected)) = (&val.ty, to)
+            && (a.nominal() == b.nominal() || **b == ANY_T)
+            && (expected.is_none() || bound == expected)
+        {
+            let ty = Ty::Array(if **b == ANY_T { b.clone() } else { a.clone() }, *expected);
+            return Ok(if bound != expected {
+                l.value(SIZE, [val.arg, u64::MAX.into(), 0.into()], "", ty)
+            } else {
+                Value::new(val.arg, ty)
+            });
+        }
+        if val.ty == NULL_T && explicit {
+            return Ok(Value::new(0, to.clone()));
+        }
+        let a = val.ty.code();
+        let b = to.code();
+        if matches!(to, Ty::Scalar(_))
+            && (val.ty.numeric() && to.numeric()
+                || explicit
+                    && (a == ANY
+                        || b == STR
+                            && (val.ty.numeric()
+                                || a == BOOL
+                                || a == CHAR
+                                || matches!(val.ty, Ty::Enum(_)))
+                        || a == STR && (to.numeric() || b == CHAR || b == BOOL)
+                        || (val.ty.numeric() || matches!(a, BOOL | CHAR))
+                            && (to.numeric() || matches!(b, BOOL | CHAR))))
+        {
+            let ctx = self.context(to, env, pos)?;
+            let op = if fixed_integer(a) && fixed_integer(b) {
+                CAST_FIXED
+            } else if fixed_integer(a) && native_real(b) {
+                CAST_FIXED_REAL
+            } else if native_real(a) && native_real(b) {
+                CAST_REAL
+            } else {
+                CAST
+            };
+            return Ok(l.value(op, [val.arg, ctx.into(), 0.into()], "", to.clone()));
+        }
+        Err(Error::new(
+            pos,
+            format!("cannot convert {} to {}", val.ty.describe(), to.describe()),
+        ))
+    }
+
+    fn binary_expr(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        op: &str,
+        a: &Expr,
+        b: &Expr,
+        expected: Option<&Ty>,
+    ) -> Result<Value> {
+        let comparing = matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=");
+        let hint = expected.filter(|t| {
+            t.numeric()
+                && matches!(
+                    op,
+                    "+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>"
+                )
+        });
+        let real_power = op == "**" && hint.is_some_and(|ty| matches!(ty.code(), R32..=R128));
+        let left = if hint.is_none() && literal_syntax(a) {
+            let probed = self.obvious_type(env, b);
+            let hint = binary_operand_hint(a, probed.as_ref().filter(|t| t.numeric()), comparing);
+            self.expression(l, env, a, hint.as_ref())?
+        } else {
+            let hint = binary_operand_hint(
+                a,
+                if real_power && !literal_syntax(a) {
+                    None
+                } else {
+                    hint
+                },
+                comparing,
+            );
+            self.expression(l, env, a, hint.as_ref())?
+        };
+        if let Ty::Record(name, ..) = &left.ty
+            && let Some(&method) = self.methods.get(&(name.clone(), op.to_owned()))
+        {
+            return self.user_call(l, env, method, Some(left), std::slice::from_ref(b), a.pos);
+        }
+        if matches!(op, "and" | "or") {
+            self.boolean(&left, a.pos)?;
+            let rhs = l.block();
+            let stop = l.block();
+            let done = l.block();
+            let result = l.temp();
+            if op == "and" {
+                l.fork(left.arg, rhs, stop);
+            } else {
+                l.fork(left.arg, stop, rhs);
+            }
+            l.start(stop);
+            l.set(result, left.arg);
+            l.jump(done);
+            l.start(rhs);
+            let previous = env.clone();
+            let right = self.expression(l, env, b, None)?;
+            self.boolean(&right, b.pos)?;
+            l.set(result, right.arg);
+            l.jump(done);
+            l.start(done);
+            let next = env.clone();
+            merge_scope(env, &[previous, next]);
+            return Ok(Value::new(result, BOOL_T));
+        }
+        let right_hint = if real_power {
+            hint
+        } else if left.ty.high() && op == "**" {
+            Some(&Ty::Scalar(INTEGER))
+        } else if left.ty == NULL_T {
+            hint
+        } else {
+            Some(&left.ty)
+        };
+        let right_hint = binary_operand_hint(b, right_hint, comparing);
+        let right = self.expression(l, env, b, right_hint.as_ref())?;
+        self.binary(l, env, op, left, right, expected, a.pos)
+    }
+
+    pub(super) fn obvious_type(&self, env: &Scope, e: &Expr) -> Option<Ty> {
+        match &e.kind {
+            E::Name(n) => env.vars.get(n).map(|v| v.ty.clone()),
+            E::Group(i) => self.obvious_type(env, i),
+            E::Cast(_, t) => self.resolve_type(t, env, e.pos, false).ok(),
+            E::Field(a, name) => self
+                .field(&self.obvious_type(env, a)?, name, e.pos, false)
+                .ok(),
+            E::Index(a, _) | E::Unary(_, a) => match self.obvious_type(env, a)? {
+                Ty::Array(inner, _) if matches!(e.kind, E::Index(..)) => Some(*inner),
+                Ty::Pointer(inner)
+                    if matches!(&e.kind, E::Index(..))
+                        || matches!(&e.kind, E::Unary(op, _) if op == "*") =>
+                {
+                    Some(*inner)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn binary(
+        &self,
+        l: &mut Lower,
+        env: &Scope,
+        op: &str,
+        mut a: Value,
+        mut b: Value,
+        expected: Option<&Ty>,
+        pos: Pos,
+    ) -> Result<Value> {
+        if matches!(a.ty, Ty::Pointer(_)) || matches!(b.ty, Ty::Pointer(_)) {
+            return self.pointer_binary(l, env, op, a, b, pos);
+        }
+        if op == "**"
+            && let Some(want) = expected.filter(|t| matches!(t.code(), R32..=R128))
+            && a.ty.numeric()
+            && b.ty.numeric()
+            && !a.ty.high()
+            && !b.ty.high()
+        {
+            a = self.convert(l, env, a, want, pos, false)?;
+            b = self.convert(l, env, b, want, pos, false)?;
+        }
+        let t = if a.ty == NULL_T { &b.ty } else { &a.ty };
+        let cmp = matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=");
+        let equality = matches!(op, "==" | "!=");
+        if equality && (a.ty == NULL_T || b.ty == NULL_T) {
+            return Ok(l.value(
+                CHECK_NULL,
+                [a.arg, b.arg, 0.into()],
+                format!("null{op}"),
+                BOOL_T,
+            ));
+        }
+        if matches!(op, "and" | "or" | "xor") {
+            self.boolean(&a, pos)?;
+            self.boolean(&b, pos)?;
+            return Ok(l.value(LOGIC, [a.arg, b.arg, 0.into()], op, BOOL_T));
+        }
+        if op == "+"
+            && (a.ty == STR_T || b.ty == STR_T)
+            && [a.ty.code(), b.ty.code()]
+                .into_iter()
+                .all(|code| matches!(code, STR | CHAR | NULL))
+        {
+            return Ok(l.value(CONCAT, [a.arg, b.arg, 0.into()], "", STR_T));
+        }
+        if matches!(t, Ty::Enum(_)) && !equality {
+            return Err(Error::new(pos, "enum values can only use == or !="));
+        }
+        let common = a.ty.nominal() == b.ty.nominal() || a.ty == NULL_T || b.ty == NULL_T;
+        let high = a.ty.high() && b.ty.high();
+        if !common && !high {
+            if a.ty.numeric() && b.ty.numeric() {
+                return self.mixed_numeric(l, env, op, a, b, expected, pos);
+            }
+            return Err(Error::new(
+                pos,
+                format!(
+                    "mixed types {} and {} require an explicit as conversion",
+                    a.ty.describe(),
+                    b.ty.describe()
+                ),
+            ));
+        }
+        if cmp {
+            if !(t.numeric() || matches!(t, Ty::Scalar(STR | CHAR | BOOL | NULL) | Ty::Enum(_))) {
+                return Err(Error::new(
+                    pos,
+                    format!("{op} is not defined for {}", t.describe()),
+                ));
+            }
+            if t.code() == DECIMAL || b.ty.code() == DECIMAL {
+                self.context(&Ty::Scalar(DECIMAL), env, pos)?;
+            }
+            let compare = if fixed_integer(t.code()) {
+                COMPARE_FIXED
+            } else if native_real(t.code()) {
+                COMPARE_REAL
+            } else if t.code() == INTEGER && (b.ty.code() == INTEGER || b.ty == NULL_T) {
+                COMPARE_INTEGER
+            } else if matches!(t.code(), STR | CHAR | BOOL | NULL) {
+                COMPARE_SCALAR
+            } else {
+                BINARY
+            };
+            return Ok(l.value(compare, [a.arg, b.arg, 0.into()], op, BOOL_T));
+        }
+        if *t == NULL_T {
+            return Ok(Value::null());
+        }
+        if !t.numeric() {
+            return Err(Error::new(
+                pos,
+                format!("{op} is not defined for {}", t.describe()),
+            ));
+        }
+        let mut ty = t.clone();
+        let code_a = a.ty.code();
+        let code_b = b.ty.code();
+        if matches!(op, "&" | "|" | "^" | "<<" | ">>")
+            && (!t.integer() || (!b.ty.integer() && b.ty != NULL_T))
+        {
+            return Err(Error::new(pos, "bitwise operations require integers"));
+        }
+        if high {
+            let rank = code_a.max(code_b);
+            let pow = op == "**";
+            ty = Ty::Scalar(if pow && (rank == DECIMAL || code_b == FRACTION) {
+                DECIMAL
+            } else if rank == INTEGER && (op == "/" || pow) {
+                FRACTION
+            } else {
+                rank
+            });
+        } else if op == "/" {
+            if let Some(want) = expected.filter(|t| t.numeric()) {
+                if want != &ty {
+                    if a.ty != NULL_T {
+                        a = self.convert(l, env, a, want, pos, false)?;
+                    }
+                    if b.ty != NULL_T {
+                        b = self.convert(l, env, b, want, pos, false)?;
+                    }
+                    ty = if want.code() == INTEGER {
+                        Ty::Scalar(FRACTION)
+                    } else {
+                        want.clone()
+                    };
+                }
+            } else if !ty.integer() {
+                return Err(Error::new(
+                    pos,
+                    "division of real operands needs an expected result type",
+                ).help("add a result type annotation or cast the whole division, such as (a / b) as r64"));
+            }
+        }
+        let ctx = self.context(&ty, env, pos)?;
+        let operation = if fixed_integer(ty.code()) {
+            fixed_binary(op).unwrap_or(BINARY)
+        } else if native_real(ty.code()) {
+            real_binary(op).unwrap_or(BINARY)
+        } else if ty.code() == INTEGER {
+            integer_binary(op).unwrap_or(BINARY)
+        } else {
+            BINARY
+        };
+        Ok(l.value(operation, [a.arg, b.arg, ctx.into()], op, ty))
+    }
+
+    fn mixed_numeric(
+        &self,
+        l: &mut Lower,
+        env: &Scope,
+        op: &str,
+        mut a: Value,
+        mut b: Value,
+        expected: Option<&Ty>,
+        pos: Pos,
+    ) -> Result<Value> {
+        let left = a.ty.code();
+        let right = b.ty.code();
+        let both_fixed = fixed_integer(left) && fixed_integer(right);
+        if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") {
+            if left == DECIMAL || right == DECIMAL {
+                self.context(&Ty::Scalar(DECIMAL), env, pos)?;
+            }
+            let opcode = if both_fixed { COMPARE_FIXED } else { BINARY };
+            return Ok(l.value(opcode, [a.arg, b.arg, 0.into()], op, BOOL_T));
+        }
+
+        let shift = matches!(op, "<<" | ">>");
+        if (shift || matches!(op, "&" | "|" | "^")) && !(a.ty.integer() && b.ty.integer()) {
+            return Err(Error::new(pos, "bitwise operations require integers"));
+        }
+        let common = if shift {
+            left
+        } else if both_fixed {
+            promote_fixed(left, right)
+        } else if left == DECIMAL || right == DECIMAL {
+            DECIMAL
+        } else if let Some(real) = [left, right]
+            .into_iter()
+            .filter(|ty| matches!(*ty, R32..=R128))
+            .max()
+        {
+            real
+        } else if left == FRACTION || right == FRACTION || matches!(op, "/" | "**") {
+            if op == "**" && right == FRACTION {
+                DECIMAL
+            } else {
+                FRACTION
+            }
+        } else {
+            INTEGER
+        };
+        let ty = if op == "/" && both_fixed {
+            expected
+                .filter(|ty| ty.numeric() && !ty.integer())
+                .cloned()
+                .unwrap_or(Ty::Scalar(common))
+        } else {
+            Ty::Scalar(common)
+        };
+        let opcode = if fixed_integer(ty.code()) && (!shift || both_fixed) {
+            if !shift {
+                a = self.convert(l, env, a, &ty, pos, false)?;
+                b = self.convert(l, env, b, &ty, pos, false)?;
+            }
+            fixed_binary(op).unwrap_or(BINARY)
+        } else {
+            BINARY
+        };
+        let ctx = self.context(&ty, env, pos)?;
+        Ok(l.value(opcode, [a.arg, b.arg, ctx.into()], op, ty))
+    }
+
+    fn enum_value(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        path: &[String],
+        pos: Pos,
+    ) -> Result<Value> {
+        let path = expand_path(env, path);
+        if let [name, variant] = path.as_slice()
+            && let Some(info) = self.enums.get(name)
+        {
+            let element = info.element.clone();
+            let e = info
+                .variants
+                .iter()
+                .find(|(n, _)| n == variant)
+                .map(|(_, e)| e.clone())
+                .ok_or_else(|| Error::new(pos, format!("unknown {name} variant {variant}")))?;
+            let val = self.expression(l, env, &e, Some(&element))?;
+            let val = self.convert(l, env, val, &element, pos, false)?;
+            return Ok(l.value(
+                ENUM,
+                [val.arg, 0.into(), 0.into()],
+                name,
+                Ty::Enum(name.clone()),
+            ));
+        }
+        Err(Error::new(
+            pos,
+            format!("unknown value {}", path.join("..")),
+        ))
+    }
+
+    fn comprehension(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        comprehension: &ast::Comprehension,
+        expected: Option<&Ty>,
+        pos: Pos,
+    ) -> Result<Value> {
+        if matches!(
+            comprehension.iter.as_ref(),
+            ast::Iter::Range {
+                right: ast::RangeEnd::Omitted | ast::RangeEnd::Infinity,
+                ..
+            }
+        ) {
+            return Err(Error::new(
+                pos,
+                "array comprehensions require a finite range",
+            ));
+        }
+        let wanted = match expected {
+            Some(Ty::Array(element, _)) => Some(element.as_ref()),
+            _ => None,
+        };
+        let accumulator = l.temp();
+        let initialize = l.block();
+        let iterate = l.block();
+        l.jump(initialize);
+        l.start(iterate);
+        let produced = self.lower_iteration(
+            l,
+            env,
+            &comprehension.name,
+            &comprehension.iter,
+            None,
+            pos,
+            |compiler, l, scope| {
+                let skipped = if let Some(filter) = &comprehension.filter {
+                    let condition = compiler.expression(l, scope, filter, Some(&BOOL_T))?;
+                    compiler.boolean(&condition, filter.pos)?;
+                    let emit = l.block();
+                    let skip = l.block();
+                    l.fork(condition.arg, emit, skip);
+                    l.start(emit);
+                    Some(skip)
+                } else {
+                    None
+                };
+                let expression = &comprehension.value;
+                let value = compiler.expression(l, scope, expression, wanted)?;
+                if value.ty == Ty::Void {
+                    return Err(Error::new(
+                        expression.pos,
+                        "a procedure cannot produce an array element",
+                    ));
+                }
+                let value = if let Some(wanted) = wanted {
+                    compiler.convert(l, scope, value, wanted, expression.pos, false)?
+                } else {
+                    value
+                };
+                l.value(
+                    ARRAY_APPEND,
+                    [accumulator.into(), value.arg, 0.into()],
+                    "",
+                    Ty::Void,
+                );
+                if let Some(skip) = skipped {
+                    l.jump(skip);
+                    l.start(skip);
+                }
+                Ok(value.ty)
+            },
+        )?;
+
+        // The body fixes the element type. Initialize its array before the first iteration.
+        let done = l.current;
+        l.start(initialize);
+        let element = if wanted == Some(&ANY_T) {
+            ANY_T
+        } else {
+            produced
+        };
+        let zero = self.default_value(l, env, &element, pos)?;
+        let ty = Ty::Array(Box::new(element), None);
+        let empty = l.value(EMPTY, [u64::MAX.into(), zero.arg, 0.into()], "", ty.clone());
+        l.set(accumulator, empty.arg);
+        l.jump(iterate);
+        l.start(done);
+        Ok(Value::new(accumulator, ty))
+    }
+
+    fn array(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        elems: &[Expr],
+        expected: Option<&Ty>,
+        pos: Pos,
+    ) -> Result<Value> {
+        let (element, bound) = if let Some(Ty::Array(e, n)) = expected {
+            (Some(e.as_ref()), *n)
+        } else {
+            (None, None)
+        };
+        if let Some(n) = bound
+            && elems.len() != n
+        {
+            return Err(Error::new(
+                pos,
+                format!("array has {} elements. Expected {n}", elems.len()),
+            ));
+        }
+        let mut inferred = None;
+        let mut shape = None;
+        let mut members = vec![];
+        for expr in elems {
+            let raw = self.expression(l, env, expr, element.or(inferred.as_ref()))?;
+            let value = if let Some(ty) = element {
+                self.convert(l, env, raw, ty, expr.pos, false)?
+            } else {
+                raw
+            };
+            if matches!(value.ty, Ty::Record(..) | Ty::Array(..)) {
+                if shape.as_ref().is_some_and(|t| shape_differs(t, &value.ty)) {
+                    return Err(Error::new(
+                        expr.pos,
+                        "array elements must have identical optional field presence",
+                    ));
+                }
+                shape = Some(value.ty.clone());
+            }
+            if let Some(t) = &inferred {
+                if t != &value.ty {
+                    inferred = Some(ANY_T);
+                }
+            } else {
+                inferred = Some(value.ty.clone());
+            }
+            members.push(value.arg);
+        }
+        let element = match (element, inferred) {
+            (Some(e), Some(Ty::Record(n, args, present))) if *e != ANY_T => {
+                Ty::Record(n, args, present)
+            }
+            (Some(e), _) => e.clone(),
+            (None, Some(t)) => t,
+            (None, None) => ANY_T,
+        };
+        let zero = self.default_value(l, env, &element, pos)?;
+        let ty = Ty::Array(Box::new(element), bound);
+        let mut array = l.value(
+            EMPTY,
+            [
+                bound.map_or(u64::MAX, |n| n as u64).into(),
+                zero.arg,
+                0.into(),
+            ],
+            "",
+            ty.clone(),
+        );
+        for arg in members {
+            array = l.value(PUSH, [array.arg, arg, 0.into()], "", ty.clone());
+        }
+        Ok(array)
+    }
+
+    pub(super) fn record(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        fields: &[(String, Expr)],
+        expected: Option<&Ty>,
+        pos: Pos,
+    ) -> Result<Value> {
+        let mut supplied = BTreeSet::new();
+        for (f, _) in fields {
+            if !supplied.insert(f) {
+                return Err(Error::new(pos, format!("duplicate field {f}")));
+            }
+        }
+        let name = if let Some(Ty::Record(n, _, _)) = expected {
+            n.clone()
+        } else {
+            let mut choices = self.records.iter().filter(|(_, rec)| {
+                fields
+                    .iter()
+                    .all(|(f, _)| rec.fields.iter().any(|field| &field.name == f))
+                    && rec
+                        .fields
+                        .iter()
+                        .all(|f| f.opt || supplied.contains(&f.name))
+            });
+            choices
+                .next()
+                .filter(|_| choices.next().is_none())
+                .map(|(n, _)| n.clone())
+                .unwrap_or_default()
+        };
+        let mut args = if let Some(Ty::Record(_, args, _)) = expected {
+            args.clone()
+        } else {
+            vec![]
+        };
+        let mut evaluated = BTreeMap::new();
+        if !name.is_empty() && args.is_empty() && !self.records[&name].generics.is_empty() {
+            let s = self.records[&name].clone();
+            let params = s.generics.iter().cloned().collect();
+            let mut bound = BTreeMap::new();
+            for (field, expr) in fields {
+                let info = s
+                    .fields
+                    .iter()
+                    .find(|f| &f.name == field)
+                    .ok_or_else(|| Error::new(expr.pos, format!("unknown field {field}")))?;
+                if contains_parameter(&info.ty, &params) {
+                    let value = self.expression(l, env, expr, None)?;
+                    let data = if info.array.is_some() {
+                        let Ty::Array(elem, _) = &value.ty else {
+                            return Err(Error::new(expr.pos, "expected an array field"));
+                        };
+                        elem.as_ref()
+                    } else {
+                        &value.ty
+                    };
+                    self.bind_generic(&info.ty, data, &params, &mut bound, expr.pos)?;
+                    evaluated.insert(field.clone(), value);
+                }
+            }
+            args = s
+                .generics
+                .iter()
+                .map(|p| {
+                    bound
+                        .get(p)
+                        .cloned()
+                        .ok_or_else(|| Error::new(pos, format!("cannot infer {p} for {name}")))
+                })
+                .collect::<Result<Vec<_>>>()?;
+        }
+        let mut object = l.value(OBJECT, [0.into(); 3], &name, Ty::Void);
+        let mut presence = BTreeMap::new();
+        let declared = if name.is_empty() {
+            vec![]
+        } else {
+            self.fields(&name, &args, pos)?
+        };
+        for (field, expr) in fields {
+            let info = declared.iter().find(|(key, _, _)| key == field);
+            if !name.is_empty() && info.is_none() {
+                return Err(Error::new(expr.pos, format!("unknown field {field}")));
+            }
+            let mut value = if let Some(v) = evaluated.remove(field) {
+                v
+            } else {
+                self.expression(l, env, expr, info.map(|(_, t, _)| t))?
+            };
+            if let Some((_, ty, optional)) = info {
+                let allow_null = *optional && value.ty == NULL_T;
+                value = self.convert(l, env, value, ty, expr.pos, allow_null)?;
+            }
+            object = l.value(
+                FIELD_SET,
+                [object.arg, value.arg, 0.into()],
+                field,
+                Ty::Void,
+            );
+            presence.insert(field.clone(), value.ty);
+        }
+        for (field, ty, opt) in declared {
+            if !opt && !presence.contains_key(&field) {
+                let value = self.default_value(l, env, &ty, pos)?;
+                object = l.value(
+                    FIELD_SET,
+                    [object.arg, value.arg, 0.into()],
+                    &field,
+                    Ty::Void,
+                );
+                presence.insert(field, value.ty);
+            }
+        }
+        object.ty = Ty::Record(name, args, Some(presence));
+        Ok(object)
+    }
+
+    fn call_expr(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        callee: &Expr,
+        args: &[Expr],
+        expected: Option<&Ty>,
+    ) -> Result<Value> {
+        let pos = callee.pos;
+        match &callee.kind {
+            E::Name(n) if builtin(n) => {
+                if n == "collect" {
+                    if !args.is_empty() {
+                        return Err(Error::new(pos, "collect takes no arguments"));
+                    }
+                    l.instruction(ir::Instr::Collect);
+                    return Ok(Value::void());
+                }
+                if n == "input" {
+                    return self.read_input(l, env, args, expected, pos, 1);
+                }
+                if args.len() != 1 {
+                    return Err(Error::new(pos, format!("{n} expects one format string")));
+                }
+                let mut argument = &args[0];
+                while let E::Group(inner) = &argument.kind {
+                    argument = inner;
+                }
+                let newline = n == "println";
+                let raw = if let E::Text(text) = &argument.kind {
+                    let parts = pieces(text, argument.pos)?;
+                    let constant = parts
+                        .iter()
+                        .map(|part| match part {
+                            Piece::Text(text) => Some(text.as_str()),
+                            Piece::Input => Some("{}"),
+                            Piece::Field(..) => None,
+                        })
+                        .collect::<Option<String>>();
+                    if let Some(mut text) = constant {
+                        if newline {
+                            text.push('\n');
+                        }
+                        return Ok(l.value(PRINT_LITERAL, [0.into(); 3], text, Ty::Void));
+                    }
+                    self.template(l, env, &parts, argument.pos)?
+                } else {
+                    self.expression(l, env, argument, Some(&STR_T))?
+                };
+                if raw.ty != STR_T {
+                    return Err(Error::new(pos, format!("{n} expects a format string")));
+                }
+                Ok(l.value(
+                    PRINT,
+                    [raw.arg, u64::from(newline).into(), 0.into()],
+                    "",
+                    Ty::Void,
+                ))
+            }
+            E::Name(n) if env.macros.contains_key(n) => {
+                self.expand_macro(l, env, env.macros[n], args, pos)
+            }
+            E::Name(n) if env.funcs.contains_key(n) => {
+                self.user_call(l, env, env.funcs[n], None, args, pos)
+            }
+            E::Name(n) => self.library(l, env, std::slice::from_ref(n), args, pos),
+            E::Path(path) => self.library(l, env, path, args, pos),
+            E::Field(a, method) => {
+                if let E::Name(name) = &a.kind
+                    && !env.vars.contains_key(name)
+                    && let Some(&id) = self.methods.get(&(name.clone(), method.clone()))
+                {
+                    return self.user_call(l, env, id, None, args, pos);
+                }
+                let receiver = self.expression(l, env, a, None)?;
+                if method == "len" && args.is_empty() && matches!(receiver.ty, Ty::Array(..)) {
+                    return Ok(l.value(LEN, [receiver.arg, 0.into(), 0.into()], "", INT_T));
+                }
+                let Ty::Record(name, ..) = &receiver.ty else {
+                    return Err(Error::new(pos, "method receiver must be a struct"));
+                };
+                let id = self
+                    .methods
+                    .get(&(name.clone(), method.clone()))
+                    .copied()
+                    .ok_or_else(|| Error::new(pos, format!("{name} has no method {method}")))?;
+                self.user_call(l, env, id, Some(receiver), args, pos)
+            }
+            _ => Err(Error::new(pos, "expected a function or method name")),
+        }
+    }
+
+    fn user_call(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        id: usize,
+        receiver: Option<Value>,
+        args: &[Expr],
+        pos: Pos,
+    ) -> Result<Value> {
+        let def = self.functions[id].clone();
+        let self_param = def.syntax.params.iter().any(|p| p.ty.is_none());
+        let expected_args = def.syntax.params.len() - usize::from(self_param);
+        if (self_param && receiver.is_none()) || args.len() != expected_args {
+            return Err(Error::new(
+                pos,
+                format!(
+                    "{} expects {expected_args} arguments{}",
+                    def.syntax.name,
+                    if self_param { " and an instance" } else { "" }
+                ),
+            ));
+        }
+        let mut values = vec![];
+        let mut types = vec![];
+        let mut outer = def.scope.clone();
+        if let Some(Value {
+            ty: Ty::Record(name, concrete, _),
+            ..
+        }) = &receiver
+            && let Some(rec) = self.records.get(name)
+        {
+            outer
+                .concrete
+                .extend(rec.generics.iter().cloned().zip(concrete.iter().cloned()));
+        }
+        let mut actual = args.iter();
+        for param in &def.syntax.params {
+            let value = if let Some(spec) = &param.ty {
+                let e = actual.next().unwrap();
+                let known = self.resolve_type(spec, &outer, e.pos, false).ok();
+                let mut value = self.expression(l, env, e, known.as_ref())?;
+                self.bind_generic(
+                    spec,
+                    &value.ty,
+                    &def.scope.parameters,
+                    &mut outer.concrete,
+                    e.pos,
+                )?;
+                let ty = self.resolve_type(spec, &outer, e.pos, true)?;
+                value = self.convert(l, env, value, &ty, e.pos, false)?;
+                if param.moved {
+                    self.move_source(l, env, e)?;
+                }
+                value
+            } else {
+                receiver.clone().unwrap()
+            };
+            values.push(value.arg);
+            types.push(value.ty);
+        }
+        let job = self.instantiate(id, types, pos)?;
+        let ty = if matches!(job.result, Ty::Record(..) | Ty::Array(..)) {
+            self.materialize(&job)?
+        } else {
+            job.result
+        };
+        Ok(l.call(job.id, values, ty))
+    }
+
+    pub(super) fn move_source(&mut self, l: &mut Lower, env: &mut Scope, e: &Expr) -> Result<()> {
+        match &e.kind {
+            E::Group(e) => self.move_source(l, env, e),
+            E::Name(name) => {
+                let var = env.vars.get_mut(name).ok_or_else(|| {
+                    Error::new(e.pos, "move requires a local variable or a temporary")
+                })?;
+                if var.moved.is_some() || var.binding == Binding::Fin {
+                    return Err(Error::new(e.pos, format!("cannot move {name}")));
+                }
+                if var.slot.global {
+                    if !l.entry {
+                        return Err(Error::new(e.pos, "move a file-level binding at file scope"));
+                    }
+                    self.global_moves.push((var.slot, e.pos));
+                }
+                var.moved = Some(e.pos);
+                l.set(var.slot, 0.into());
+                Ok(())
+            }
+            E::Field(..) | E::Index(..) => Err(Error::new(
+                e.pos,
+                "move the whole variable instead of a field or element",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn expand_macro(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        id: usize,
+        args: &[Expr],
+        pos: Pos,
+    ) -> Result<Value> {
+        if self.depth > 128 {
+            return Err(Error::new(pos, "macro recursion limit exceeded"));
+        }
+        let def = self.macro_defs[id].clone();
+        if args.len() != def.args.len() {
+            return Err(Error::new(pos, "wrong number of macro arguments"));
+        }
+        let mut scope = def.scope;
+        scope.unsafe_allowed = env.unsafe_allowed;
+        let caller = Rc::new(env.clone());
+        scope.macro_args.extend(
+            def.args
+                .into_iter()
+                .zip(args.iter().cloned().map(|e| (e, caller.clone()))),
+        );
+        self.depth += 1;
+        let result = self.lower_block(l, &mut scope, &def.body, false);
+        self.depth -= 1;
+        result?;
+        Ok(Value::void())
+    }
+
+    fn library(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        path: &[String],
+        args: &[Expr],
+        pos: Pos,
+    ) -> Result<Value> {
+        let path = expand_path(env, path);
+        let Some((name, op, signature, result)) = library_signature(&path) else {
+            return Err(Error::new(
+                pos,
+                format!("unknown function {}", path.join("..")),
+            ));
+        };
+        if args.len() != signature.len() {
+            return Err(Error::new(
+                pos,
+                format!("{name} expects {} arguments", signature.len()),
+            ));
+        }
+        let mut values = [0.into(); 3];
+        for (i, (e, t)) in args.iter().zip(&signature).enumerate() {
+            let value = self.expression(l, env, e, Some(t))?;
+            values[i] = self.convert(l, env, value, t, e.pos, false)?.arg;
+        }
+        Ok(l.value(op, values, name, result))
+    }
+
+    pub(super) fn read_input(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        args: &[Expr],
+        expected: Option<&Ty>,
+        pos: Pos,
+        count: usize,
+    ) -> Result<Value> {
+        let [
+            Expr {
+                kind: E::Text(prompt),
+                ..
+            },
+        ] = args
+        else {
+            return Err(Error::new(
+                pos,
+                "input expects a string literal with one {{}} per input",
+            ));
+        };
+        let parts = pieces(prompt, pos)?;
+        let have = parts.iter().filter(|p| matches!(p, Piece::Input)).count();
+        if have != count {
+            return Err(Error::new(
+                pos,
+                format!("input format needs {count} input positions, found {have}"),
+            ));
+        }
+        let list = Ty::Array(Box::new(STR_T), None);
+        let mut prompt = l.value(
+            EMPTY,
+            [u64::MAX.into(), 0.into(), 0.into()],
+            "",
+            list.clone(),
+        );
+        for segment in parts.split(|part| matches!(part, Piece::Input)) {
+            let value = self.template(l, env, segment, pos)?;
+            prompt = l.value(PUSH, [prompt.arg, value.arg, 0.into()], "", list.clone());
+        }
+        let ty = if count == 1 {
+            STR_T
+        } else {
+            Ty::Array(Box::new(STR_T), None)
+        };
+        let v = l.value(INPUT, [prompt.arg, (count as u64).into(), 0.into()], "", ty);
+        if let Some(t) = expected {
+            self.convert(l, env, v, t, pos, true)
+        } else {
+            Ok(v)
+        }
+    }
+
+    fn template(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        parts: &[Piece],
+        pos: Pos,
+    ) -> Result<Value> {
+        let mut result = None;
+        for part in parts {
+            let part = match part {
+                Piece::Text(text) => self.literal(l, env, STR_T, text, pos)?,
+                Piece::Input => self.literal(l, env, STR_T, "{}", pos)?,
+                Piece::Field(expr, format) => {
+                    let value = self.expression(l, env, expr, None)?;
+                    if value.ty == Ty::Void {
+                        return Err(Error::new(expr.pos, "cannot format a procedure"));
+                    }
+                    if matches!(value.ty, Ty::Record(..)) && format != "?" {
+                        return Err(Error::new(
+                            expr.pos,
+                            "use :? or call to_str() to format a struct",
+                        ));
+                    }
+                    if !format.is_empty()
+                        && format != "?"
+                        && !(value.ty.numeric()
+                            && format
+                                .strip_prefix('.')
+                                .and_then(|f| f.strip_suffix('r'))
+                                .and_then(|n| n.parse::<u32>().ok())
+                                .is_some_and(|n| n <= 10_000))
+                    {
+                        return Err(Error::new(
+                            expr.pos,
+                            format!("unsupported format specifier {format:?}"),
+                        ));
+                    }
+                    let op = if fixed_integer(value.ty.code())
+                        && matches!(format.as_str(), "" | "?")
+                    {
+                        FORMAT_FIXED
+                    } else if native_real(value.ty.code()) {
+                        FORMAT_REAL
+                    } else if value.ty.code() == INTEGER && matches!(format.as_str(), "" | "?") {
+                        FORMAT_INTEGER
+                    } else if matches!(&value.ty, Ty::Array(elem, _) if fixed_integer(elem.code()))
+                    {
+                        FORMAT_FIXED_ARRAY
+                    } else if matches!(value.ty.code(), STR | CHAR | BOOL | NULL) {
+                        FORMAT_SCALAR
+                    } else {
+                        FORMAT
+                    };
+                    l.value(op, [value.arg, 0.into(), 0.into()], format, STR_T)
+                }
+            };
+            result = Some(if let Some(old) = result {
+                self.binary(l, env, "+", old, part, None, pos)?
+            } else {
+                part
+            });
+        }
+        if let Some(result) = result {
+            Ok(result)
+        } else {
+            self.literal(l, env, STR_T, "", pos)
+        }
+    }
+}
+
+pub(super) fn expand_path(env: &Scope, path: &[String]) -> Vec<String> {
+    if let Some(parts) = path.first().and_then(|head| env.imports.get(head)) {
+        parts.iter().chain(&path[1..]).cloned().collect()
+    } else {
+        path.to_vec()
+    }
+}
+
+pub(super) fn valid_module(path: &[String]) -> bool {
+    matches!(
+        path.join("..").as_str(),
+        "std" | "std..math" | "std..math..trig" | "std..math..stats" | "std..fio"
+    ) || library_signature(path).is_some()
+}
+
+fn library_signature(path: &[String]) -> Option<(&str, u32, Vec<Ty>, Ty)> {
+    let (prefix, name) = path.split_at(path.len().checked_sub(1)?);
+    let name = name[0].as_str();
+    let module = prefix.iter().map(String::as_str).collect::<Vec<_>>();
+    let math = Ty::Scalar(R64);
+    match module.as_slice() {
+        ["std", "math"] | ["std", "math", "trig"] | ["std", "math", "stats"] => {
+            let op = match name {
+                "sin" => SIN,
+                "cos" => COS,
+                "tan" => TAN,
+                "asin" => ASIN,
+                "acos" => ACOS,
+                "atan" => ATAN,
+                "atan2" => ATAN2,
+                "sqrt" => SQRT,
+                "exp" => EXP,
+                "ln" => LN,
+                "log10" => LOG10,
+                "abs" => ABS,
+                "floor" => FLOOR,
+                "ceil" => CEIL,
+                "round" => ROUND,
+                "pow" => POW,
+                "min" => MIN,
+                "max" => MAX,
+                _ => return None,
+            };
+            let count = if matches!(op, ATAN2 | POW | MIN | MAX) {
+                2
+            } else {
+                1
+            };
+            Some((name, op, vec![math.clone(); count], math))
+        }
+        ["std", "fio"] => match name {
+            "read_text" => Some((name, READ_TEXT, vec![STR_T], STR_T)),
+            "write_text" => Some((name, WRITE_TEXT, vec![STR_T, STR_T], Ty::Void)),
+            "exists" => Some((name, EXISTS, vec![STR_T], BOOL_T)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(super) fn check_static_bound(e: &Expr, bound: Option<usize>) -> Result<()> {
+    if let Some(limit) = bound
+        && let E::Number(n) = &e.kind
+        && let Ok(n) = n.parse::<usize>()
+        && n >= limit
+    {
+        return Err(Error::new(
+            e.pos,
+            format!("index {n} is outside [0, {limit})"),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn shape_differs(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (Ty::Record(name, _, Some(x)), Ty::Record(other, _, Some(y))) if name == other => {
+            x.keys().ne(y.keys())
+                || x.iter()
+                    .any(|(n, t)| y.get(n).is_some_and(|u| shape_differs(t, u)))
+        }
+        (Ty::Array(a, _), Ty::Array(b, _)) => shape_differs(a, b),
+        _ => false,
+    }
+}
+
+fn promote_fixed(left: u32, right: u32) -> u32 {
+    let rank = |ty| if ty <= I128 { ty - I8 } else { ty - U8 };
+    let (a, b) = (rank(left), rank(right));
+    match (left <= I128, right <= I128) {
+        (true, true) => I8 + a.max(b),
+        (false, false) => U8 + a.max(b),
+        (true, false) if b < 4 => I8 + a.max(b + 1),
+        (false, true) if a < 4 => I8 + b.max(a + 1),
+        _ => INTEGER,
+    }
+}
+
+fn binary_operand_hint(expr: &Expr, hint: Option<&Ty>, comparing: bool) -> Option<Ty> {
+    let mut inner = expr;
+    let mut negative = false;
+    let raw = loop {
+        match &inner.kind {
+            E::Group(e) => inner = e,
+            E::Unary(op, e) if op == "-" || op == "+" => {
+                negative ^= op == "-";
+                inner = e;
+            }
+            E::Number(raw) if matches!(validate_number(raw, inner.pos), Ok(false)) => break raw,
+            _ => return hint.cloned(),
+        }
+    };
+    let preferred = if let Some(hint) = hint {
+        if fixed_integer(hint.code()) {
+            hint.code()
+        } else if !comparing || hint.code() == INTEGER {
+            return Some(hint.clone());
+        } else {
+            I32
+        }
+    } else {
+        I32
+    };
+    let (digits, radix) =
+        syntax::radix_literal(raw).unwrap_or_else(|| match raw.as_bytes().get(..2) {
+            Some(b"0b" | b"0B") => (&raw[2..], 2),
+            Some(b"0o" | b"0O") => (&raw[2..], 8),
+            Some(b"0x" | b"0X") => (&raw[2..], 16),
+            _ => (raw, 10),
+        });
+    let Ok(magnitude) = u128::from_str_radix(digits, radix) else {
+        return Some(Ty::Scalar(INTEGER));
+    };
+    let fits = |code| {
+        if code <= I128 {
+            let limit = 1u128 << ((8u32 << (code - I8)) - 1);
+            magnitude < limit || negative && magnitude == limit
+        } else {
+            !negative && magnitude <= u128::MAX >> (128 - (8u32 << (code - U8)))
+        }
+    };
+    if fits(preferred) {
+        return Some(Ty::Scalar(preferred));
+    }
+    let code = (I32..=I128)
+        .chain(std::iter::once(U128))
+        .find(|&ty| fits(ty))
+        .unwrap_or(INTEGER);
+    Some(Ty::Scalar(code))
+}
+
+fn literal_syntax(e: &Expr) -> bool {
+    match &e.kind {
+        E::Group(inner) | E::Unary(_, inner) => literal_syntax(inner),
+        E::Number(_) => true,
+        _ => false,
+    }
+}
+
+fn division_syntax(e: &Expr) -> bool {
+    match &e.kind {
+        E::Group(e) => division_syntax(e),
+        E::Binary(op, ..) => op == "/",
+        _ => false,
+    }
+}
+
+pub(super) fn validate_number(raw: &str, pos: Pos) -> Result<bool> {
+    let bad = || Error::new(pos, format!("invalid numeric literal {raw}"));
+    if raw.contains('_') {
+        let (body, _) = syntax::radix_literal(raw).ok_or_else(bad)?;
+        return Ok(body.contains('.'));
+    }
+    for (prefix, base) in [("0b", 2), ("0o", 8), ("0x", 16)] {
+        if raw.to_ascii_lowercase().starts_with(prefix) {
+            let raw = &raw[2..];
+            if raw.chars().filter(|c| *c == '.').count() > 1
+                || !raw.chars().any(|c| c.is_digit(base))
+                || !raw.chars().all(|c| c == '.' || c.is_digit(base))
+            {
+                return Err(bad());
+            }
+            return Ok(raw.contains('.'));
+        }
+    }
+    let (base, exp) = raw
+        .split_once(['e', 'E'])
+        .map_or((raw, None), |(a, b)| (a, Some(b)));
+    if base.chars().filter(|c| *c == '.').count() > 1
+        || !base.chars().any(|c| c.is_ascii_digit())
+        || !base.chars().all(|c| c == '.' || c.is_ascii_digit())
+        || exp.is_some_and(|e| {
+            e.parse::<i32>()
+                .ok()
+                .is_none_or(|x| x.unsigned_abs() > 100_000)
+        })
+    {
+        return Err(bad());
+    }
+    Ok(base.contains('.') || exp.is_some())
+}
+
+fn pieces(text: &syntax::TextLiteral, pos: Pos) -> Result<Vec<Piece>> {
+    let (offsets, source): (Vec<_>, Vec<_>) = text.text.char_indices().unzip();
+    let mut parts = vec![];
+    let mut literal = String::new();
+    let mut i = 0;
+    while i < source.len() {
+        match source[i] {
+            '{' if source.get(i..i + 4) == Some(&['{', '{', '}', '}']) => {
+                if !literal.is_empty() {
+                    parts.push(Piece::Text(std::mem::take(&mut literal)));
+                }
+                parts.push(Piece::Input);
+                i += 4;
+                continue;
+            }
+            c @ ('{' | '}') if source.get(i + 1).copied() == Some(c) => {
+                literal.push(c);
+                i += 2;
+                continue;
+            }
+            '{' => {
+                let expression_pos = text.interpolation_start(offsets[i]).unwrap_or(pos);
+                if !literal.is_empty() {
+                    parts.push(Piece::Text(std::mem::take(&mut literal)));
+                }
+                let start = i + 1;
+                i = start;
+                let mut depth = 0_i32;
+                let mut format = None;
+                let mut quote = None;
+                while let Some(&c) = source.get(i) {
+                    if let Some(end) = quote {
+                        if c == '\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if c == end {
+                            quote = None;
+                        }
+                    } else {
+                        match c {
+                            '"' | '\'' => quote = Some(c),
+                            '}' if depth == 0 => break,
+                            '{' | '[' | '(' => depth += 1,
+                            '}' | ']' | ')' => depth -= 1,
+                            ':' if depth == 0 && format.is_none() => format = Some(i),
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                if i >= source.len() {
+                    return Err(Error::new(pos, "unterminated interpolation"));
+                }
+                let raw = source[start..format.unwrap_or(i)]
+                    .iter()
+                    .collect::<String>();
+                let suffix = format.map_or_else(String::new, |f| source[f + 1..i].iter().collect());
+                parts.push(Piece::Field(
+                    parser::parse_expression(&raw, expression_pos)?,
+                    suffix,
+                ));
+            }
+            '}' => return Err(Error::new(pos, "unmatched } in format string")),
+            c => literal.push(c),
+        }
+        i += 1;
+    }
+    if !literal.is_empty() {
+        parts.push(Piece::Text(literal));
+    }
+    Ok(parts)
+}

@@ -1,0 +1,23 @@
+[package]
+name = "axc"
+version = "0.1.0"
+edition = "2024"
+description = "The Axtra language compiler"
+
+[dependencies]
+unicode-width = "=0.2.2"
+
+[workspace]
+members = ["runtime"]
+default-members = [".", "runtime"]
+resolver = "3"
+
+[profile.release]
+strip = "debuginfo"
+
+[profile.runtime-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+panic = "abort"
+

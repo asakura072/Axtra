@@ -1,0 +1,1018 @@
+mod expr;
+mod pointer;
+mod stmt;
+
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
+
+use crate::abi::*;
+use crate::ast::{self, Binding, Expr, Stmt, TypeName};
+use crate::ir::{self, Arg, BlockId, End, Instr, Slot};
+use crate::syntax::{Error, Pos, Result};
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum Ty {
+    Scalar(u32),
+    Array(Box<Ty>, Option<usize>),
+    Record(String, Vec<Ty>, Option<BTreeMap<String, Ty>>),
+    Enum(String),
+    Pointer(Box<Ty>),
+    Void,
+}
+
+const STR_T: Ty = Ty::Scalar(STR);
+const BOOL_T: Ty = Ty::Scalar(BOOL);
+const INT_T: Ty = Ty::Scalar(I32);
+const NULL_T: Ty = Ty::Scalar(NULL);
+const ANY_T: Ty = Ty::Scalar(ANY);
+
+impl Ty {
+    fn code(&self) -> u32 {
+        if let Self::Scalar(code) = self {
+            *code
+        } else {
+            ANY
+        }
+    }
+    fn numeric(&self) -> bool {
+        numeric(self.code())
+    }
+    fn integer(&self) -> bool {
+        matches!(self.code(), I8..=U128 | INTEGER)
+    }
+    fn high(&self) -> bool {
+        matches!(self.code(), INTEGER..=DECIMAL)
+    }
+
+    fn nominal(&self) -> Self {
+        match self {
+            Self::Record(n, args, _) => {
+                Self::Record(n.clone(), args.iter().map(Ty::nominal).collect(), None)
+            }
+            Self::Array(t, n) => Self::Array(Box::new(t.nominal()), *n),
+            _ => self.clone(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Scalar(n) => scalar_name(*n).into(),
+            Self::Array(elem, Some(size)) => format!("{}[{size}]", elem.describe()),
+            Self::Array(elem, None) => format!("{}[]", elem.describe()),
+            Self::Record(name, _, _) if name.is_empty() => "anonymous struct".into(),
+            Self::Record(name, args, _) if !args.is_empty() => {
+                format!(
+                    "{name}[{}]",
+                    args.iter().map(Ty::describe).collect::<Vec<_>>().join(", ")
+                )
+            }
+            Self::Record(name, _, _) | Self::Enum(name) => name.clone(),
+            Self::Void => "procedure".into(),
+            Self::Pointer(inner) => format!("{}*", inner.describe()),
+        }
+    }
+}
+
+fn scalar_name(code: u32) -> &'static str {
+    const NAMES: &[&str] = &[
+        "", "str", "bool", "char", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64",
+        "u128", "r32", "r64", "r128", "Integer", "Fraction", "Decimal", "null", "any",
+    ];
+    NAMES[code as usize]
+}
+
+fn scalar(name: &str) -> Option<Ty> {
+    let code = match name {
+        "int" => I32,
+        "uint" => U8 + 2,
+        "real" => R64,
+        _ => (1..=NULL).find(|code| scalar_name(*code) == name)?,
+    };
+    Some(Ty::Scalar(code))
+}
+
+#[derive(Clone)]
+struct Value {
+    arg: Arg,
+    ty: Ty,
+}
+
+impl Value {
+    fn new(arg: impl Into<Arg>, ty: Ty) -> Self {
+        Self {
+            arg: arg.into(),
+            ty,
+        }
+    }
+    fn null() -> Self {
+        Self::new(0, NULL_T)
+    }
+    fn void() -> Self {
+        Self::new(0, Ty::Void)
+    }
+}
+
+#[derive(Clone)]
+struct Variable {
+    slot: Slot,
+    ty: Ty,
+    declared: Rc<OnceCell<Ty>>,
+    binding: Binding,
+    moved: Option<Pos>,
+    maybe_uninit: bool,
+    deferred_init: bool,
+    warning: usize,
+}
+
+#[derive(Clone, Default)]
+struct Scope {
+    vars: HashMap<String, Variable>,
+    hidden: HashMap<Slot, Variable>,
+    funcs: HashMap<String, usize>,
+    imports: HashMap<String, Vec<String>>,
+    macros: HashMap<String, usize>,
+    macro_args: HashMap<String, (Expr, Rc<Scope>)>,
+    parameters: BTreeSet<String>,
+    concrete: BTreeMap<String, Ty>,
+    precision: u64,
+    unsafe_allowed: bool,
+}
+
+#[derive(Clone)]
+struct Record {
+    fields: Vec<ast::Field>,
+    generics: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Enumeration {
+    element: Ty,
+    variants: Vec<(String, Expr)>,
+}
+
+#[derive(Clone)]
+struct Definition {
+    syntax: ast::Function,
+    scope: Scope,
+    owner: Option<TypeName>,
+    global: bool,
+}
+
+#[derive(Clone)]
+struct Macro {
+    args: Vec<String>,
+    body: Vec<Stmt>,
+    scope: Scope,
+}
+
+#[derive(Clone)]
+struct Job {
+    id: usize,
+    definition: usize,
+    bindings: BTreeMap<String, Ty>,
+    args: Vec<Ty>,
+    result: Ty,
+    origin: Pos,
+}
+
+struct Warning {
+    error: Error,
+    used: bool,
+}
+
+#[derive(Default)]
+struct Compiler {
+    records: BTreeMap<String, Record>,
+    enums: BTreeMap<String, Enumeration>,
+    functions: Vec<Definition>,
+    macro_defs: Vec<Macro>,
+    methods: HashMap<(String, String), usize>,
+    jobs: Vec<Job>,
+    instances: HashMap<(usize, Vec<Ty>), usize>,
+    lowered: BTreeMap<usize, (Ty, ir::Function)>,
+    active: BTreeSet<usize>,
+    global_access: HashMap<Slot, String>,
+    global_moves: Vec<(Slot, Pos)>,
+    warnings: Vec<Warning>,
+    globals: Scope,
+    pointer_bits: u32,
+    depth: usize,
+    types: Rc<RefCell<ir::TypeTable>>,
+}
+
+#[derive(Clone)]
+struct LoopTarget {
+    label: Option<String>,
+    exit: BlockId,
+    step: BlockId,
+    breaks: Vec<Scope>,
+}
+
+#[derive(Clone)]
+struct LabelTarget {
+    pos: Pos,
+    block: BlockId,
+    incoming: Vec<Scope>,
+}
+
+/// Maps a language type to the IR type table. Scalars keep their ABI code,
+/// aggregates are interned so the backend can give them a native layout, and
+/// anything still boxed maps to [`ir::TYPE_BOXED`].
+fn type_id(types: &Rc<RefCell<ir::TypeTable>>, ty: &Ty) -> ir::TypeId {
+    fn intern(types: &Rc<RefCell<ir::TypeTable>>, ty: &Ty, depth: u32) -> ir::TypeId {
+        if depth > 8 {
+            return ir::TYPE_BOXED;
+        }
+        match ty {
+            Ty::Scalar(code) => *code,
+            Ty::Array(element, Some(length)) => {
+                let element = intern(types, element, depth + 1);
+                if element == ir::TYPE_BOXED {
+                    return ir::TYPE_BOXED;
+                }
+                types.borrow_mut().intern(ir::TypeEntry::Array {
+                    element,
+                    length: *length as u64,
+                })
+            }
+            Ty::Record(name, args, _) if args.is_empty() => types
+                .borrow()
+                .record_id(name)
+                .unwrap_or(ir::TYPE_BOXED),
+            Ty::Record(..) => ir::TYPE_BOXED,
+            _ => ir::TYPE_BOXED,
+        }
+    }
+    intern(types, ty, 0)
+}
+
+struct Lower {
+    function: ir::Function,
+    current: BlockId,
+    fault: BlockId,
+    loops: Vec<LoopTarget>,
+    labels: Vec<HashMap<String, LabelTarget>>,
+    result: Ty,
+    return_shapes: Vec<Ty>,
+    entry: bool,
+    types: Rc<RefCell<ir::TypeTable>>,
+}
+
+impl Lower {
+    fn new(id: usize, result: Ty, types: Rc<RefCell<ir::TypeTable>>) -> Self {
+        let mut function = ir::Function::new(id);
+        function.result_type = type_id(&types, &result);
+        Self {
+            function,
+            current: 0,
+            fault: 1,
+            loops: vec![],
+            labels: vec![],
+            result,
+            return_shapes: vec![],
+            types,
+            entry: id == 0,
+        }
+    }
+
+    fn instruction(&mut self, instruction: Instr) {
+        self.function.blocks[self.current]
+            .instructions
+            .push(instruction);
+    }
+
+    fn ending(&mut self, end: End) {
+        self.function.blocks[self.current].end = end;
+    }
+
+    fn jump(&mut self, to: BlockId) {
+        self.ending(End::Jump(to));
+    }
+    fn fork(&mut self, arg: Arg, yes: BlockId, no: BlockId) {
+        self.ending(End::Branch(arg, yes, no));
+    }
+    fn block(&mut self) -> BlockId {
+        self.function.block()
+    }
+    fn start(&mut self, block: BlockId) {
+        self.current = block;
+    }
+    fn fresh(&mut self) {
+        self.current = self.block();
+    }
+    fn temp(&mut self) -> Slot {
+        self.function.slot(false)
+    }
+
+    fn value_at(
+        &mut self,
+        target: Slot,
+        op: u32,
+        args: [Arg; 3],
+        text: impl Into<String>,
+        ty: Ty,
+    ) -> Value {
+        let text = text.into();
+        let catch = if op == CATCH || ir::pure_operation(op, &args, &text) {
+            None
+        } else {
+            Some(self.fault)
+        };
+        self.instruction(Instr::Op {
+            target,
+            op,
+            ty: type_id(&self.types, &ty),
+            args,
+            text,
+            catch,
+        });
+        Value::new(target, ty)
+    }
+
+    fn set(&mut self, slot: Slot, arg: Arg) {
+        self.instruction(Instr::Set(slot, arg));
+    }
+
+    fn value(&mut self, op: u32, args: [Arg; 3], text: impl Into<String>, ty: Ty) -> Value {
+        let target = self.temp();
+        let text = text.into();
+        let catch = if op == CATCH || ir::pure_operation(op, &args, &text) {
+            None
+        } else {
+            Some(self.fault)
+        };
+        self.instruction(Instr::Op {
+            target,
+            op,
+            ty: type_id(&self.types, &ty),
+            args,
+            text,
+            catch,
+        });
+        Value::new(target, ty)
+    }
+
+    fn call(&mut self, fun: usize, args: Vec<Arg>, ty: Ty) -> Value {
+        let target = self.temp();
+        self.instruction(Instr::Call {
+            target,
+            fun,
+            args,
+            catch: self.fault,
+        });
+        Value::new(target, ty)
+    }
+}
+
+pub fn compile(
+    stmts: &[Stmt],
+    pointer_bits: u32,
+) -> Result<(Vec<ir::Function>, ir::TypeTable, Vec<Error>)> {
+    let mut c = Compiler {
+        pointer_bits,
+        ..Compiler::default()
+    };
+    let mut env = Scope::default();
+    let mut main = Lower::new(0, Ty::Void, c.types.clone());
+    c.lower_block(&mut main, &mut env, stmts, true)?;
+    c.globals = env.clone();
+    if !stmts.iter().any(|s| executable(&s.kind))
+        && let Some(&id) = env.funcs.get("main")
+    {
+        let def = c.functions[id].clone();
+        if def.syntax.params.is_empty() {
+            let job = c.instantiate(id, vec![], def.syntax.pos)?;
+            main.call(job.id, vec![], job.result);
+        }
+    }
+    main.ending(End::Return(0.into()));
+    let mut ir = vec![main.function];
+
+    for id in 0..c.functions.len() {
+        let def = &c.functions[id];
+        if def.syntax.params.iter().any(|p| {
+            p.ty.as_ref()
+                .is_some_and(|t| contains_parameter(t, &def.scope.parameters))
+        }) || def
+            .syntax
+            .result
+            .as_ref()
+            .is_some_and(|t| contains_parameter(t, &def.scope.parameters))
+        {
+            continue;
+        }
+        let have_instance = c.jobs.iter().any(|j| j.definition == id);
+        if have_instance {
+            continue;
+        }
+        if let Some(owner) = &def.owner {
+            let record = &c.records[&owner.name];
+            if !record.generics.is_empty() || record.fields.iter().any(|f| f.opt) {
+                continue;
+            }
+        }
+        let scope = def.scope.clone();
+        let pos = def.syntax.pos;
+        let args = def
+            .syntax
+            .params
+            .iter()
+            .map(|p| {
+                c.resolve_type(
+                    p.ty.as_ref().or(def.owner.as_ref()).unwrap(),
+                    &scope,
+                    p.pos,
+                    false,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        c.instantiate(id, args, pos)?;
+    }
+
+    let mut cursor = 0;
+    while let Some(job) = c.jobs.get(cursor).cloned() {
+        if cursor > 4096 {
+            return Err(Error::new(job.origin, "too many generic specializations"));
+        }
+        c.materialize(&job)?;
+        cursor += 1;
+    }
+    for (slot, pos) in &c.global_moves {
+        if let Some(name) = c.global_access.get(slot) {
+            return Err(Error::new(
+                *pos,
+                format!("cannot move {name} because a function accesses it"),
+            ));
+        }
+    }
+    ir.extend(c.lowered.into_values().map(|(_, function)| function));
+    let types = c.types.borrow().clone();
+    Ok((
+        ir,
+        types,
+        c.warnings
+            .into_iter()
+            .filter_map(|w| (!w.used).then_some(w.error))
+            .collect(),
+    ))
+}
+
+fn executable(kind: &ast::StmtKind) -> bool {
+    !matches!(
+        kind,
+        ast::StmtKind::Function(_)
+            | ast::StmtKind::Structure(..)
+            | ast::StmtKind::Impl(..)
+            | ast::StmtKind::Enum(..)
+            | ast::StmtKind::Macro(..)
+            | ast::StmtKind::Use(..)
+            | ast::StmtKind::TParam(_)
+            | ast::StmtKind::Precision(..)
+    )
+}
+
+fn contains_parameter(t: &TypeName, params: &BTreeSet<String>) -> bool {
+    params.contains(&t.name) || t.args.iter().any(|a| contains_parameter(a, params))
+}
+
+fn type_name(name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase)
+}
+
+fn builtin(name: &str) -> bool {
+    matches!(name, "print" | "println" | "input" | "collect")
+}
+
+impl Compiler {
+    fn warning(&mut self, pos: Pos, message: impl Into<String>, used: bool) -> usize {
+        let id = self.warnings.len();
+        self.warnings.push(Warning {
+            error: Error::new(pos, message),
+            used,
+        });
+        id
+    }
+
+    fn binding_name(&self, name: &str, env: &Scope, pos: Pos) -> Result<()> {
+        if name == "self"
+            || type_name(name)
+            || name.chars().any(char::is_uppercase)
+            || builtin(name)
+        {
+            return Err(Error::new(
+                pos,
+                format!("{name} is not a valid snake_case binding"),
+            ));
+        }
+        if let Some(variable) = env.vars.get(name).filter(|v| v.binding == Binding::Fin) {
+            return Err(
+                Error::new(pos, format!("cannot shadow fin {name}")).related(
+                    self.warnings[variable.warning].error.pos,
+                    "original fin declaration",
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    fn resolve_type(&self, spec: &TypeName, scope: &Scope, pos: Pos, infer: bool) -> Result<Ty> {
+        if let Some(size) = spec.array {
+            let mut elem = spec.clone();
+            elem.array = None;
+            return Ok(Ty::Array(
+                Box::new(self.resolve_type(&elem, scope, pos, infer)?),
+                size,
+            ));
+        }
+        if spec.pointers > 0 {
+            let mut base = spec.clone();
+            base.pointers = 0;
+            let mut ty = self.resolve_type(&base, scope, pos, infer)?;
+            for _ in 0..spec.pointers {
+                ty = Ty::Pointer(Box::new(ty));
+            }
+            return Ok(ty);
+        }
+        let address_type = match spec.name.as_str() {
+            "usize" => Some(self.address_type(false)),
+            "isize" => Some(self.address_type(true)),
+            _ => None,
+        };
+        if let Some(ty) = address_type
+            .or_else(|| scalar(&spec.name))
+            .or_else(|| scope.concrete.get(&spec.name).cloned())
+        {
+            if !spec.args.is_empty() {
+                return Err(Error::new(pos, "this type takes no type arguments"));
+            }
+            return Ok(ty);
+        }
+        if self.enums.contains_key(&spec.name) && spec.args.is_empty() {
+            return Ok(Ty::Enum(spec.name.clone()));
+        }
+        if let Some(record) = self.records.get(&spec.name) {
+            let args = spec
+                .args
+                .iter()
+                .map(|arg| self.resolve_type(arg, scope, pos, infer))
+                .collect::<Result<Vec<_>>>()?;
+            if args.len() != record.generics.len() && !(infer && args.is_empty()) {
+                return Err(Error::new(
+                    pos,
+                    format!(
+                        "{} expects {} type arguments",
+                        spec.name,
+                        record.generics.len()
+                    ),
+                ));
+            }
+            return Ok(Ty::Record(spec.name.clone(), args, None));
+        }
+        if scope.parameters.contains(&spec.name) {
+            return Err(Error::new(
+                pos,
+                format!("type parameter {} has no concrete type", spec.name),
+            ));
+        }
+        Err(Error::new(pos, format!("unknown type {}", spec.name)))
+    }
+
+    /// Whether a value of this type has a native (unboxed) representation.
+    fn native_value(&self, ty: &Ty) -> bool {
+        type_id(&self.types, ty) != ir::TYPE_BOXED
+    }
+
+    /// Interns the canonical layout of a struct declaration so the backend can
+    /// represent its values natively. Generic structs and structs with `opt`
+    /// fields stay boxed.
+    fn register_layout(&self, name: &str, pos: Pos) {
+        let Some(record) = self.records.get(name) else {
+            return;
+        };
+        if !record.generics.is_empty() {
+            return;
+        }
+        let Ok(fields) = self.fields(name, &[], pos) else {
+            return;
+        };
+        if fields.is_empty() || fields.iter().any(|(_, _, optional)| *optional) {
+            return;
+        }
+        let mut entries = Vec::with_capacity(fields.len());
+        for (field, ty, _) in fields {
+            let id = type_id(&self.types, &ty);
+            if id == ir::TYPE_BOXED {
+                return;
+            }
+            entries.push((field, id));
+        }
+        let id = self.types.borrow_mut().intern(ir::TypeEntry::Record {
+            name: name.to_string(),
+            fields: entries,
+        });
+        self.types.borrow_mut().set_record_id(name.to_string(), id);
+    }
+
+    fn fields(&self, name: &str, args: &[Ty], pos: Pos) -> Result<Vec<(String, Ty, bool)>> {
+        let spec = &self.records[name];
+        if args.len() != spec.generics.len() {
+            return Err(Error::new(
+                pos,
+                format!("cannot infer type arguments for {name}"),
+            ));
+        }
+        let concrete = spec
+            .generics
+            .iter()
+            .cloned()
+            .zip(args.iter().cloned())
+            .collect();
+        let field_scope = Scope {
+            concrete,
+            ..Scope::default()
+        };
+        spec.fields
+            .iter()
+            .map(|f| {
+                let mut ty = self.resolve_type(&f.ty, &field_scope, f.pos, false)?;
+                if let Some(n) = f.array {
+                    ty = Ty::Array(Box::new(ty), n);
+                }
+                Ok((f.name.clone(), ty, f.opt))
+            })
+            .collect()
+    }
+
+    fn field(&self, ty: &Ty, name: &str, pos: Pos, write: bool) -> Result<Ty> {
+        let Ty::Record(record, args, present) = ty else {
+            return Err(Error::new(pos, format!("{} has no fields", ty.describe())));
+        };
+        if let Some(t) = present.as_ref().and_then(|fields| fields.get(name)) {
+            return Ok(t.clone());
+        }
+        if !record.is_empty() {
+            for (field, ty, opt) in self.fields(record, args, pos)? {
+                if field == name {
+                    if opt && !write {
+                        let declaration = self.records[record]
+                            .fields
+                            .iter()
+                            .find(|field| field.name == name)
+                            .unwrap();
+                        return Err(Error::new(
+                            pos,
+                            format!("optional field {name} is not known to be present"),
+                        )
+                        .related(declaration.pos, "optional field declared here")
+                        .help(format!("initialize {name} on every path before reading it")));
+                    }
+                    return Ok(ty);
+                }
+            }
+        }
+        Err(Error::new(pos, format!("unknown field {name}")))
+    }
+
+    fn bind_generic(
+        &self,
+        spec: &TypeName,
+        actual: &Ty,
+        params: &BTreeSet<String>,
+        bindings: &mut BTreeMap<String, Ty>,
+        pos: Pos,
+    ) -> Result<()> {
+        if let Some(size) = spec.array {
+            if let Ty::Array(elem, actual_size) = actual
+                && (size.is_none() || size == *actual_size)
+            {
+                let mut spec = spec.clone();
+                spec.array = None;
+                return self.bind_generic(&spec, elem, params, bindings, pos);
+            }
+            return Err(Error::new(
+                pos,
+                format!("{} does not match an array parameter", actual.describe()),
+            ));
+        }
+        if spec.pointers > 0 && contains_parameter(spec, params) {
+            let mut base = spec.clone();
+            base.pointers = 0;
+            let mut pointee = actual;
+            for _ in 0..spec.pointers {
+                let Ty::Pointer(inner) = pointee else {
+                    return Err(Error::new(pos, "expected a pointer argument"));
+                };
+                pointee = inner;
+            }
+            return self.bind_generic(&base, pointee, params, bindings, pos);
+        }
+        if params.contains(&spec.name) {
+            if let Some(previous) = bindings.get(&spec.name) {
+                if previous.nominal() != actual.nominal() {
+                    return Err(Error::new(
+                        pos,
+                        format!(
+                            "{} cannot be both {} and {}",
+                            spec.name,
+                            previous.describe(),
+                            actual.describe()
+                        ),
+                    ));
+                }
+            } else if *actual != NULL_T {
+                bindings.insert(spec.name.clone(), actual.clone());
+            }
+        } else if let Ty::Record(name, args, _) = actual
+            && *name == spec.name
+        {
+            for (spec, actual) in spec.args.iter().zip(args) {
+                self.bind_generic(spec, actual, params, bindings, pos)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn instantiate(&mut self, id: usize, args: Vec<Ty>, pos: Pos) -> Result<Job> {
+        if let Some(index) = self.instances.get(&(id, args.clone())) {
+            return Ok(self.jobs[*index].clone());
+        }
+        let def = &self.functions[id];
+        if def.syntax.params.len() != args.len() {
+            return Err(Error::new(
+                pos,
+                format!(
+                    "{} expects {} arguments",
+                    def.syntax.name,
+                    def.syntax.params.len()
+                ),
+            ));
+        }
+        let mut scope = def.scope.clone();
+        for (p, actual) in def.syntax.params.iter().zip(&args) {
+            if let Some(spec) = &p.ty {
+                self.bind_generic(
+                    spec,
+                    actual,
+                    &def.scope.parameters,
+                    &mut scope.concrete,
+                    pos,
+                )?;
+            } else if let Ty::Record(name, parameters, _) = actual {
+                for (param, arg) in self.records[name].generics.iter().zip(parameters) {
+                    scope.concrete.insert(param.clone(), arg.clone());
+                }
+            }
+        }
+        let result = match &def.syntax.result {
+            Some(ty) => self.resolve_type(ty, &scope, pos, false)?,
+            None => Ty::Void,
+        };
+        let job = Job {
+            id: self.jobs.len() + 1,
+            definition: id,
+            bindings: scope.concrete,
+            args: args.clone(),
+            result,
+            origin: pos,
+        };
+        self.instances.insert((id, args), self.jobs.len());
+        self.jobs.push(job.clone());
+        Ok(job)
+    }
+
+    fn context(&self, ty: &Ty, env: &Scope, pos: Pos) -> Result<u64> {
+        if ty.code() == DECIMAL && env.precision == 0 {
+            return Err(
+                Error::new(pos, "Decimal requires a preceding prec statement in scope")
+                    .help("add a prec statement before this operation, such as prec 28"),
+            );
+        }
+        Ok(operation(ty.code(), env.precision))
+    }
+
+    fn literal(&self, l: &mut Lower, env: &Scope, ty: Ty, value: &str, pos: Pos) -> Result<Value> {
+        let ctx = self.context(&ty, env, pos)?;
+        let real = match ty.code() {
+            R32 => value.parse::<f32>().ok().map(f64::from),
+            R64 => value.parse::<f64>().ok(),
+            _ => None,
+        };
+        if let Some(real) = real {
+            return Ok(l.value(
+                REAL_LITERAL,
+                [ctx.into(), real.to_bits().into(), 0.into()],
+                "",
+                ty,
+            ));
+        }
+        let op = match ty.code() {
+            STR => TEXT_LITERAL,
+            BOOL => BOOL_LITERAL,
+            CHAR => CHAR_LITERAL,
+            INTEGER => INTEGER_LITERAL,
+            code if fixed_integer(code) => FIXED_LITERAL,
+            _ => LITERAL,
+        };
+        Ok(l.value(op, [ctx.into(), 0.into(), 0.into()], value, ty))
+    }
+
+    fn default_value(&mut self, l: &mut Lower, env: &Scope, ty: &Ty, pos: Pos) -> Result<Value> {
+        self.zero_value(l, env, ty, pos, &mut BTreeSet::new())
+    }
+
+    fn zero_value(
+        &mut self,
+        l: &mut Lower,
+        env: &Scope,
+        ty: &Ty,
+        pos: Pos,
+        active: &mut BTreeSet<String>,
+    ) -> Result<Value> {
+        match ty {
+            Ty::Scalar(STR) => self.literal(l, env, ty.clone(), "", pos),
+            Ty::Scalar(BOOL) => self.literal(l, env, ty.clone(), "false", pos),
+            Ty::Scalar(CHAR) => self.literal(l, env, ty.clone(), "\0", pos),
+            Ty::Scalar(code) if numeric(*code) => self.literal(l, env, ty.clone(), "0", pos),
+            Ty::Array(elem, size) => {
+                let zero = self.zero_value(l, env, elem, pos, active)?;
+                let array = Ty::Array(Box::new(zero.ty), *size);
+                Ok(l.value(
+                    EMPTY,
+                    [
+                        size.map_or(u64::MAX, |n| n as u64).into(),
+                        zero.arg,
+                        1.into(),
+                    ],
+                    "",
+                    array,
+                ))
+            }
+            Ty::Record(name, args, known) => {
+                if !active.insert(name.clone()) {
+                    return Ok(Value::new(0, ty.clone()));
+                }
+                let mut object = l.value(OBJECT, [0.into(); 3], name, Ty::Void);
+                let mut fields = known.clone().unwrap_or_default();
+                if !name.is_empty() {
+                    for (field, ty, optional) in self.fields(name, args, pos)? {
+                        if !optional {
+                            fields.entry(field).or_insert(ty);
+                        }
+                    }
+                }
+                for (field, ty) in &mut fields {
+                    let zero = self.zero_value(l, env, ty, pos, active)?;
+                    *ty = zero.ty;
+                    object = l.value(FIELD_SET, [object.arg, zero.arg, 0.into()], field, Ty::Void);
+                }
+                active.remove(name);
+                object.ty = Ty::Record(name.clone(), args.clone(), Some(fields));
+                Ok(object)
+            }
+            _ => Ok(Value::new(0, ty.clone())),
+        }
+    }
+
+    fn materialize(&mut self, job: &Job) -> Result<Ty> {
+        if let Some((ty, _)) = self.lowered.get(&job.id) {
+            return Ok(ty.clone());
+        }
+        if self.active.len() > 128 {
+            return Err(Error::new(
+                job.origin,
+                "function specialization exceeds the recursion limit",
+            ));
+        }
+        if !self.active.insert(job.id) {
+            return Ok(job.result.clone());
+        }
+        let def = self.functions[job.definition].clone();
+        let lowered = self.lower_function(job, &def);
+        self.active.remove(&job.id);
+        let (ty, function) = lowered.map_err(|err| {
+            if !job.bindings.is_empty() {
+                err.related(
+                    job.origin,
+                    format!("while instantiating {}", def.syntax.name),
+                )
+            } else {
+                err
+            }
+        })?;
+        self.lowered.insert(job.id, (ty.clone(), function));
+        Ok(ty)
+    }
+
+    fn lower_function(&mut self, job: &Job, def: &Definition) -> Result<(Ty, ir::Function)> {
+        let mut l = Lower::new(job.id, job.result.clone(), self.types.clone());
+        let mut env = def.scope.clone();
+        env.unsafe_allowed = false;
+        env.vars.retain(|_, v| v.slot.global);
+        for variable in env.vars.values_mut() {
+            if variable.binding == Binding::Var {
+                variable.ty = variable.ty.nominal();
+            }
+        }
+        if def.global {
+            env.funcs.extend(self.globals.funcs.clone());
+        }
+        env.concrete = job.bindings.clone();
+        for (p, ty) in def.syntax.params.iter().zip(&job.args) {
+            if p.name != "self" {
+                self.binding_name(&p.name, &env, p.pos)?;
+            }
+            let slot = l.temp();
+            l.function.args.push(slot);
+            l.function.arg_types.push(type_id(&self.types, &ty));
+            let warning = self.warning(
+                p.pos,
+                format!("unused parameter {}", p.name),
+                p.name.starts_with('_') || p.name == "self",
+            );
+            env.vars.insert(
+                p.name.clone(),
+                Variable {
+                    slot,
+                    declared: Rc::new(OnceCell::from(ty.nominal())),
+                    ty: ty.clone(),
+                    binding: p.binding,
+                    moved: None,
+                    maybe_uninit: false,
+                    deferred_init: false,
+                    warning,
+                },
+            );
+        }
+        self.lower_block(&mut l, &mut env, &def.syntax.body, false)?;
+        if l.result != Ty::Void && l.function.reaches(l.current) {
+            return Err(Error::new(
+                def.syntax.pos,
+                format!(
+                    "function {} can finish without returning a value",
+                    def.syntax.name
+                ),
+            ));
+        }
+        if l.result == Ty::Void {
+            l.ending(End::Return(0.into()));
+        }
+        let ty = l
+            .return_shapes
+            .into_iter()
+            .reduce(|a, b| merge_type(&a, &b))
+            .unwrap_or(l.result);
+        Ok((ty, l.function))
+    }
+}
+
+fn merge_type(a: &Ty, b: &Ty) -> Ty {
+    match (a, b) {
+        (Ty::Record(n, args, Some(a)), Ty::Record(_, _, Some(b))) => {
+            let fields = a
+                .iter()
+                .filter_map(|(k, x)| b.get(k).map(|y| (k.clone(), merge_type(x, y))))
+                .collect();
+            Ty::Record(n.clone(), args.clone(), Some(fields))
+        }
+        (Ty::Array(a, n), Ty::Array(b, _)) => Ty::Array(Box::new(merge_type(a, b)), *n),
+        _ if a == b => a.clone(),
+        _ => a.nominal(),
+    }
+}
+
+fn merge_scope(original: &mut Scope, branches: &[Scope]) {
+    for (name, variable) in &mut original.vars {
+        let mut states = branches.iter().map(|scope| {
+            if let Some(v) = scope
+                .vars
+                .get(name)
+                .filter(|v| v.slot == variable.slot)
+                .or_else(|| scope.hidden.get(&variable.slot))
+            {
+                (&v.ty, v.moved, v.maybe_uninit)
+            } else {
+                (&variable.ty, variable.moved, true)
+            }
+        });
+        if let Some((ty, moved, uninit)) = states.next() {
+            let mut merged = ty.clone();
+            let mut any_move = moved;
+            let mut maybe_uninit = uninit;
+            for (ty, moved, uninit) in states {
+                merged = merge_type(&merged, ty);
+                any_move = any_move.or(moved);
+                maybe_uninit |= uninit;
+            }
+            variable.ty = merged;
+            variable.moved = any_move;
+            variable.maybe_uninit = maybe_uninit;
+        }
+    }
+}
+
+fn moved_error(name: &str, use_at: Pos, moved_at: Pos) -> Error {
+    Error::new(use_at, format!("{name} was moved"))
+        .related(moved_at, "ownership moved here")
+        .help("copy the value if the original binding is needed later")
+}

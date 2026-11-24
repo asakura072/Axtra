@@ -1,0 +1,1601 @@
+use super::expr::{check_static_bound, expand_path, shape_differs, valid_module, validate_number};
+use super::*;
+use crate::ast::{Decl, ExceptionHandler, ExprKind as E, Iter, StmtKind as S};
+
+enum Step {
+    Field {
+        parent: Value,
+        name: String,
+        optional: bool,
+    },
+    Index {
+        parent: Value,
+        index: Value,
+        element: Ty,
+    },
+}
+
+enum LoopStep {
+    Advance(Slot, Value, Ty),
+    Counted {
+        slot: Slot,
+        stride: Value,
+        ty: Ty,
+        last: Slot,
+    },
+}
+
+impl Compiler {
+    pub(super) fn lower_block(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        code: &[Stmt],
+        global: bool,
+    ) -> Result<()> {
+        self.prepare(env, code, global)?;
+        let mut labels = HashMap::new();
+        for stmt in code {
+            if let S::Label(name) = &stmt.kind
+                && labels
+                    .insert(
+                        name.clone(),
+                        LabelTarget {
+                            pos: stmt.pos,
+                            block: l.block(),
+                            incoming: vec![],
+                        },
+                    )
+                    .is_some()
+            {
+                return Err(Error::new(stmt.pos, format!("duplicate label {name}")));
+            }
+        }
+        l.labels.push(labels);
+        let mut previous_label = None;
+        for stmt in code {
+            self.statement(l, env, stmt, previous_label.take(), global)?;
+            if let S::Label(name) = &stmt.kind {
+                previous_label = Some(name.clone());
+            }
+        }
+        l.labels.pop();
+        Ok(())
+    }
+
+    fn prepare(&mut self, env: &mut Scope, code: &[Stmt], global: bool) -> Result<()> {
+        let mut local = env.clone();
+        for stmt in code {
+            match &stmt.kind {
+                S::TParam(name) => {
+                    if !type_name(name) {
+                        return Err(Error::new(
+                            stmt.pos,
+                            "type parameters must start with a capital letter",
+                        ));
+                    }
+                    local.parameters.insert(name.clone());
+                }
+                S::Precision(digits, base) => {
+                    self.precision(&mut local, *digits, *base, stmt.pos)?
+                }
+                S::Use(paths) => self.import(&mut local, paths, stmt.pos)?,
+                S::Structure(name, fields) => {
+                    if !type_name(name) || scalar(name).is_some() || self.enums.contains_key(name) {
+                        return Err(Error::new(
+                            stmt.pos,
+                            "a struct needs an unused type name starting with a capital letter",
+                        ));
+                    }
+                    let mut names = BTreeSet::new();
+                    for field in fields {
+                        self.binding_name(&field.name, &Scope::default(), field.pos)?;
+                        if !names.insert(&field.name) {
+                            return Err(Error::new(
+                                field.pos,
+                                format!("duplicate field {}", field.name),
+                            ));
+                        }
+                    }
+                    let generics = local
+                        .parameters
+                        .iter()
+                        .filter(|&n| {
+                            let one = BTreeSet::from([n.clone()]);
+                            fields.iter().any(|f| contains_parameter(&f.ty, &one))
+                        })
+                        .cloned()
+                        .collect();
+                    if self
+                        .records
+                        .insert(
+                            name.clone(),
+                            Record {
+                                fields: fields.clone(),
+                                generics,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(Error::new(stmt.pos, format!("duplicate type {name}")));
+                    }
+                    self.register_layout(name, stmt.pos);
+                }
+                S::Enum(name, ty, values) => {
+                    self.enumeration(&local, stmt.pos, name, ty, values)?
+                }
+                _ => {}
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for stmt in code {
+            match &stmt.kind {
+                S::Function(fun) => {
+                    if builtin(&fun.name)
+                        || !seen.insert(fun.name.clone())
+                        || env.macros.contains_key(&fun.name)
+                    {
+                        return Err(Error::new(
+                            fun.pos,
+                            format!("duplicate or reserved name {}", fun.name),
+                        ));
+                    }
+                    self.binding_name(&fun.name, env, fun.pos)?;
+                    let id = self.register(fun, None, env, global)?;
+                    env.funcs.insert(fun.name.clone(), id);
+                }
+                S::Impl(owner, methods) => {
+                    if !self.records.contains_key(&owner.name) {
+                        return Err(Error::new(
+                            stmt.pos,
+                            format!("no struct named {}", owner.name),
+                        ));
+                    }
+                    for fun in methods {
+                        let id = self.register(fun, Some(owner.clone()), env, global)?;
+                        if self
+                            .methods
+                            .insert((owner.name.clone(), fun.name.clone()), id)
+                            .is_some()
+                        {
+                            return Err(Error::new(
+                                fun.pos,
+                                format!("duplicate method {}", fun.name),
+                            ));
+                        }
+                    }
+                }
+                S::Macro(name, args, body) => {
+                    if builtin(name) || !seen.insert(name.clone()) || env.funcs.contains_key(name) {
+                        return Err(Error::new(
+                            stmt.pos,
+                            format!("duplicate or reserved name {name}"),
+                        ));
+                    }
+                    self.binding_name(name, env, stmt.pos)?;
+                    let mut names = BTreeSet::new();
+                    for a in args {
+                        self.binding_name(a, &Scope::default(), stmt.pos)?;
+                        if !names.insert(a) {
+                            return Err(Error::new(
+                                stmt.pos,
+                                format!("duplicate macro argument {a}"),
+                            ));
+                        }
+                    }
+                    let id = self.macro_defs.len();
+                    self.macro_defs.push(Macro {
+                        args: args.clone(),
+                        body: body.clone(),
+                        scope: env.clone(),
+                    });
+                    env.macros.insert(name.clone(), id);
+                }
+                _ => {}
+            }
+        }
+        let mut local = env.clone();
+        for stmt in code {
+            match &stmt.kind {
+                S::TParam(name) => {
+                    local.parameters.insert(name.clone());
+                }
+                S::Precision(digits, base) => {
+                    self.precision(&mut local, *digits, *base, stmt.pos)?
+                }
+                S::Use(paths) => self.import(&mut local, paths, stmt.pos)?,
+                S::Function(fun) => {
+                    let id = local.funcs[&fun.name];
+                    self.functions[id].scope = local.clone();
+                }
+                S::Impl(owner, methods) => {
+                    for fun in methods {
+                        let id = self.methods[&(owner.name.clone(), fun.name.clone())];
+                        self.functions[id].scope = local.clone();
+                    }
+                }
+                S::Macro(name, ..) => {
+                    let id = local.macros[name];
+                    self.macro_defs[id].scope = local.clone();
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn register(
+        &mut self,
+        fun: &ast::Function,
+        owner: Option<TypeName>,
+        env: &Scope,
+        global: bool,
+    ) -> Result<usize> {
+        let mut names = BTreeSet::new();
+        for p in &fun.params {
+            if p.ty.is_none() && (p.name != "self" || owner.is_none() || p.moved) {
+                return Err(Error::new(
+                    p.pos,
+                    "self is an untyped, non-move parameter available inside impl",
+                ));
+            }
+            if !names.insert(&p.name) {
+                return Err(Error::new(p.pos, format!("duplicate parameter {}", p.name)));
+            }
+        }
+        let id = self.functions.len();
+        self.functions.push(Definition {
+            syntax: fun.clone(),
+            scope: env.clone(),
+            owner,
+            global,
+        });
+        Ok(id)
+    }
+
+    fn precision(&self, env: &mut Scope, digits: u32, base: u32, pos: Pos) -> Result<()> {
+        if digits == 0 || digits > 100_000 || !(2..=36).contains(&base) {
+            return Err(Error::new(
+                pos,
+                "prec needs 1 to 100000 digits and a radix from 2 to 36",
+            ));
+        }
+        env.precision = precision(digits, base);
+        Ok(())
+    }
+
+    fn import(
+        &self,
+        env: &mut Scope,
+        paths: &[(Vec<String>, Option<String>)],
+        pos: Pos,
+    ) -> Result<()> {
+        for (parts, alias) in paths {
+            let path = expand_path(env, parts);
+            let local = alias.as_ref().unwrap_or_else(|| path.last().unwrap());
+            if builtin(local) || path.last().is_some_and(|p| builtin(p)) {
+                return Err(Error::new(pos, "built-ins cannot be imported or shadowed"));
+            }
+            let enum_member = path.len() == 2
+                && self
+                    .enums
+                    .get(&path[0])
+                    .is_some_and(|e| e.variants.iter().any(|(n, _)| *n == path[1]));
+            if !valid_module(&path) && !enum_member {
+                return Err(Error::new(
+                    pos,
+                    format!("unknown import {}", path.join("..")),
+                ));
+            }
+            env.imports.insert(local.clone(), path);
+        }
+        Ok(())
+    }
+
+    fn enumeration(
+        &mut self,
+        env: &Scope,
+        pos: Pos,
+        name: &str,
+        ty: &Option<TypeName>,
+        values: &[Expr],
+    ) -> Result<()> {
+        if !type_name(name)
+            || scalar(name).is_some()
+            || self.records.contains_key(name)
+            || self.enums.contains_key(name)
+        {
+            return Err(Error::new(
+                pos,
+                format!("invalid or duplicate enum name {name}"),
+            ));
+        }
+        let elem = if let Some(ty) = ty {
+            self.resolve_type(ty, env, pos, false)?
+        } else {
+            STR_T
+        };
+        if !(elem.integer() || elem == STR_T) {
+            return Err(Error::new(pos, "an enum must use an integer or str"));
+        }
+        let mut variants = vec![];
+        for val in values {
+            let (variant, expr) = match (&val.kind, ty) {
+                (E::Name(v), None) => (
+                    v.clone(),
+                    Expr {
+                        pos: val.pos,
+                        kind: E::Text(v.clone().into()),
+                    },
+                ),
+                (E::Text(v), Some(_)) if elem == STR_T => (v.text.clone(), val.clone()),
+                (E::Number(v), Some(_)) if elem.integer() && !validate_number(v, val.pos)? => {
+                    (v.clone(), val.clone())
+                }
+                (E::Unary(op, a), Some(_)) if op == "-" && elem.integer() => {
+                    let E::Number(v) = &a.kind else {
+                        return Err(Error::new(val.pos, "expected an integer variant"));
+                    };
+                    if validate_number(v, val.pos)? {
+                        return Err(Error::new(val.pos, "expected an integer variant"));
+                    }
+                    (format!("-{v}"), val.clone())
+                }
+                _ => {
+                    return Err(Error::new(
+                        val.pos,
+                        "enum variant must be a literal of its declared kind or an identifier",
+                    ));
+                }
+            };
+            if variants.iter().any(|(v, _)| *v == variant) {
+                return Err(Error::new(val.pos, "duplicate enum variant"));
+            }
+            variants.push((variant, expr));
+        }
+        self.enums.insert(
+            name.into(),
+            Enumeration {
+                element: elem,
+                variants,
+            },
+        );
+        Ok(())
+    }
+
+    fn statement(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        stmt: &Stmt,
+        label: Option<String>,
+        global: bool,
+    ) -> Result<()> {
+        let pos = stmt.pos;
+        match &stmt.kind {
+            S::Decl(d) => self.declaration(l, env, d, pos, global)?,
+            S::Assign(place, op, rhs) => self.assignment(l, env, place, op, rhs.as_ref())?,
+            S::Expr(e) => {
+                let v = self.expression(l, env, e, None)?;
+                if v.ty != Ty::Void {
+                    self.warning(
+                        pos,
+                        if matches!(e.kind, E::Call(..)) {
+                            "unused return value"
+                        } else {
+                            "expression has no used result"
+                        },
+                        false,
+                    );
+                }
+            }
+            S::If(branches, fallback) => self.if_stmt(l, env, branches, fallback)?,
+            S::While(condition, body) => self.while_stmt(l, env, Some(condition), body, label)?,
+            S::Loop(body) => self.while_stmt(l, env, None, body, label)?,
+            S::For(name, iter, body) => self.for_stmt(l, env, name, iter, body, label, pos)?,
+            S::Switch(value, cases) => self.switch_stmt(l, env, value, cases)?,
+            S::Unsafe(body) => {
+                let mut scope = env.clone();
+                scope.unsafe_allowed = true;
+                self.lower_block(l, &mut scope, body, false)?;
+                merge_scope(env, &[scope]);
+            }
+            S::Try(body, handlers) => self.try_stmt(l, env, body, handlers, pos)?,
+            S::Break(label) | S::Skip(label) => {
+                let is_break = matches!(stmt.kind, S::Break(_));
+                let reachable_break = is_break && l.function.reaches(l.current);
+                let target = l
+                    .loops
+                    .iter_mut()
+                    .rev()
+                    .find(|t| label.is_none() || label.as_ref() == t.label.as_ref())
+                    .ok_or_else(|| {
+                        Error::new(
+                            pos,
+                            "break or skip requires an enclosing loop with that label",
+                        )
+                    })?;
+                if reachable_break {
+                    target.breaks.push(env.clone());
+                }
+                let destination = if is_break { target.exit } else { target.step };
+                l.jump(destination);
+                l.fresh();
+            }
+            S::Label(name) => {
+                let label = l.labels.last_mut().unwrap().get_mut(name).unwrap();
+                let target = label.block;
+                if !label.incoming.is_empty() {
+                    label.incoming.push(env.clone());
+                    merge_scope(env, &label.incoming);
+                }
+                l.jump(target);
+                l.start(target);
+            }
+            S::Goto(name) => {
+                let target = l
+                    .labels
+                    .iter_mut()
+                    .rev()
+                    .find_map(|labels| labels.get_mut(name))
+                    .ok_or_else(|| Error::new(pos, format!("no visible label {name}")))?;
+                if target.pos.line <= pos.line {
+                    return Err(Error::new(pos, "goto can only jump downward"));
+                }
+                target.incoming.push(env.clone());
+                let block = target.block;
+                l.jump(block);
+                l.fresh();
+            }
+            S::Return(expr) => self.return_stmt(l, env, expr.as_ref(), pos)?,
+            S::Use(paths) => self.import(env, paths, pos)?,
+            S::TParam(n) => {
+                env.parameters.insert(n.clone());
+            }
+            S::Precision(digits, base) => self.precision(env, *digits, *base, pos)?,
+            S::Function(fun) => self.functions[env.funcs[&fun.name]].scope = env.clone(),
+            S::Impl(owner, methods) => {
+                for fun in methods {
+                    self.functions[self.methods[&(owner.name.clone(), fun.name.clone())]].scope =
+                        env.clone();
+                }
+            }
+            S::Macro(name, ..) => self.macro_defs[env.macros[name]].scope = env.clone(),
+            S::Structure(name, _) => {
+                let rec = &self.records[name];
+                for f in &rec.fields {
+                    if !contains_parameter(&f.ty, &env.parameters) {
+                        self.resolve_type(&f.ty, env, f.pos, false)?;
+                    }
+                }
+            }
+            S::Enum(..) => {}
+        }
+        Ok(())
+    }
+
+    fn return_stmt(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        expr: Option<&Expr>,
+        pos: Pos,
+    ) -> Result<()> {
+        if l.entry {
+            return Err(Error::new(pos, "return is only allowed inside def"));
+        }
+        let result = if l.result == Ty::Void {
+            if expr.is_some() {
+                return Err(Error::new(pos, "a procedure cannot return a value"));
+            }
+            0.into()
+        } else {
+            let expr = expr.ok_or_else(|| Error::new(pos, "this function must return a value"))?;
+            let wanted = l.result.clone();
+            let got = self.expression(l, env, expr, Some(&wanted))?;
+            let value = self.convert(l, env, got, &wanted, expr.pos, false)?;
+            l.return_shapes.push(value.ty.clone());
+            value.arg
+        };
+        l.ending(End::Return(result));
+        l.fresh();
+        Ok(())
+    }
+
+    fn declaration(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        d: &Decl,
+        pos: Pos,
+        global: bool,
+    ) -> Result<()> {
+        let base = if let Some(spec) = &d.ty {
+            if contains_parameter(spec, &env.parameters) {
+                return Err(Error::new(
+                    pos,
+                    "type parameters are not allowed in var, val or fin declarations",
+                ));
+            }
+            Some(self.resolve_type(spec, env, pos, d.value.is_some())?)
+        } else {
+            None
+        };
+        if d.moved && (d.binding == Binding::Fin || d.value.is_none() || d.targets.len() != 1) {
+            return Err(Error::new(
+                pos,
+                "mv needs one var or val with an initializer",
+            ));
+        }
+        let mut names = BTreeSet::new();
+        for (name, _) in &d.targets {
+            self.binding_name(name, env, pos)?;
+            if name != "_" && !names.insert(name) {
+                return Err(Error::new(pos, format!("duplicate binding {name}")));
+            }
+        }
+        if d.binding == Binding::Var && d.value.is_none() {
+            for (name, array) in &d.targets {
+                let ty = match array {
+                    Some(bound) => Some(Ty::Array(Box::new(base.clone().unwrap_or(ANY_T)), *bound)),
+                    None => base.clone(),
+                };
+                // An array declarator creates its declared storage.
+                let value = if let Some(ty @ Ty::Array(..)) = &ty {
+                    Some(self.default_value(l, env, ty, pos)?)
+                } else {
+                    None
+                };
+                let declared = value
+                    .as_ref()
+                    .map(|v| v.ty.nominal())
+                    .or_else(|| ty.map(|ty| ty.nominal()));
+                self.bind_value(l, env, name, value, declared, d.binding, pos, global);
+            }
+            return Ok(());
+        }
+        if d.targets.len() > 1 {
+            let Some(Expr {
+                kind: E::Call(callee, args),
+                ..
+            }) = &d.value
+            else {
+                return Err(Error::new(pos, "multi-binding declarations require input"));
+            };
+            if !matches!(&callee.kind, E::Name(n) if n == "input")
+                || d.targets.iter().any(|(_, a)| a.is_some())
+            {
+                return Err(Error::new(
+                    pos,
+                    "multi-binding declarations require scalar input values",
+                ));
+            }
+            let value = self.read_input(l, env, args, None, pos, d.targets.len())?;
+            for (i, (name, _)) in d.targets.iter().enumerate() {
+                let index = self.literal(l, env, INT_T, &i.to_string(), pos)?;
+                let read = l.value(INDEX_FIXED, [value.arg, index.arg, 0.into()], "", STR_T);
+                let ty = base.as_ref().unwrap_or(&STR_T);
+                let val = self.convert(l, env, read, ty, pos, true)?;
+                self.bind_value(
+                    l,
+                    env,
+                    name,
+                    Some(val),
+                    Some(ty.clone()),
+                    d.binding,
+                    pos,
+                    global,
+                );
+            }
+            return Ok(());
+        }
+        let (name, array) = &d.targets[0];
+        let ty = if let Some(bound) = array {
+            Some(Ty::Array(Box::new(base.unwrap_or(ANY_T)), *bound))
+        } else {
+            base
+        };
+        let got = if let Some(expr) = &d.value {
+            let value = self.expression(l, env, expr, ty.as_ref())?;
+            if d.moved {
+                self.move_source(l, env, expr)?;
+            }
+            if let Some(to) = &ty {
+                self.convert(l, env, value, to, expr.pos, false)?
+            } else {
+                value
+            }
+        } else {
+            let Some(ty) = &ty else {
+                return Err(Error::new(
+                    pos,
+                    "the declaration needs a type or an initializer",
+                ));
+            };
+            if d.binding == Binding::Fin {
+                return Err(Error::new(pos, "fin requires an initializer"));
+            }
+            self.default_value(l, env, ty, pos)?
+        };
+        if got.ty == Ty::Void {
+            return Err(Error::new(pos, "a procedure cannot initialize a variable"));
+        }
+        let declared = got.ty.nominal();
+        self.bind_value(
+            l,
+            env,
+            name,
+            Some(got),
+            Some(declared),
+            d.binding,
+            pos,
+            global,
+        );
+        Ok(())
+    }
+
+    /// Gives a stored aggregate its own handle so that a later in-place update
+    /// of one binding cannot be observed through another binding.
+    fn own(&self, l: &mut Lower, value: Value) -> Value {
+        if matches!(value.ty, Ty::Array(..) | Ty::Record(..)) {
+            l.value(COPY, [value.arg, 0.into(), 0.into()], "", value.ty)
+        } else {
+            value
+        }
+    }
+
+    fn bind_value(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        name: &str,
+        value: Option<Value>,
+        declared: Option<Ty>,
+        binding: Binding,
+        pos: Pos,
+        global: bool,
+    ) {
+        if name == "_" {
+            return;
+        }
+        let slot = l.function.slot(global);
+        let deferred_init = value.is_none();
+        let ty = if let Some(value) = value {
+            let value = self.own(l, value);
+            l.set(slot, value.arg);
+            value.ty
+        } else {
+            declared.clone().unwrap_or(ANY_T)
+        };
+        let warning = self.warning(
+            pos,
+            format!("unused variable {name}"),
+            name.starts_with('_'),
+        );
+        env.macro_args.remove(name);
+        if let Some(previous) = env.vars.insert(
+            name.into(),
+            Variable {
+                slot,
+                // Branches share the binding's type, but track definite assignment separately.
+                declared: Rc::new(declared.map(OnceCell::from).unwrap_or_default()),
+                ty,
+                binding,
+                moved: None,
+                maybe_uninit: deferred_init,
+                deferred_init,
+                warning,
+            },
+        ) {
+            env.hidden.insert(previous.slot, previous);
+        }
+    }
+
+    fn assignment(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        place: &Expr,
+        op: &str,
+        rhs: Option<&Expr>,
+    ) -> Result<()> {
+        let mut ungrouped = place;
+        while let E::Group(inner) = &ungrouped.kind {
+            ungrouped = inner;
+        }
+        let indirect = match &ungrouped.kind {
+            E::Unary(op, expr) if op == "*" => Some(self.expression(l, env, expr, None)?),
+            E::Index(expr, index)
+                if matches!(self.obvious_type(env, expr), Some(Ty::Pointer(_)))
+                    || matches!(expr.kind, E::Call(..)) =>
+            {
+                let pointer = self.expression(l, env, expr, None)?;
+                Some(self.pointer_index(l, env, pointer, index, place.pos)?)
+            }
+            _ => None,
+        };
+        if let Some(pointer) = indirect {
+            let pos = place.pos;
+            let ty = self.pointee(env, &pointer.ty, pos)?.clone();
+            let left = if op == "=" {
+                None
+            } else {
+                Some(self.pointer_load(l, pointer.clone(), ty.clone(), pos)?)
+            };
+            let right = if let Some(rhs) = rhs {
+                self.expression(l, env, rhs, Some(&ty))?
+            } else {
+                self.literal(l, env, ty.clone(), "1", pos)?
+            };
+            let value = if let Some(left) = left {
+                let binary = match op {
+                    "++" | "--" => &op[..1],
+                    _ => op.trim_end_matches('='),
+                };
+                self.binary(l, env, binary, left, right, Some(&ty), pos)?
+            } else {
+                right
+            };
+            let value = self.convert(l, env, value, &ty, pos, false)?;
+            return self.pointer_store(l, pointer, value, pos);
+        }
+        let mut parts = vec![];
+        let mut root = place;
+        loop {
+            match &root.kind {
+                E::Group(e) => root = e,
+                E::Field(e, name) => {
+                    parts.push((Some(name.as_str()), None, root.pos));
+                    root = e;
+                }
+                E::Index(e, index) => {
+                    parts.push((None, Some(index.as_ref()), root.pos));
+                    root = e;
+                }
+                _ => break,
+            }
+        }
+        let E::Name(name) = &root.kind else {
+            return Err(Error::new(
+                place.pos,
+                "assignment needs a variable, field or element",
+            ));
+        };
+        if name == "_" && parts.is_empty() && op == "=" {
+            self.expression(l, env, rhs.unwrap(), None)?;
+            return Ok(());
+        }
+        let data = env
+            .vars
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::new(root.pos, format!("unknown variable {name}")))?;
+        if data.binding != Binding::Var {
+            return Err(Error::new(root.pos, format!("{name} is immutable")));
+        }
+        if let Some(moved_at) = data.moved {
+            return Err(moved_error(name, root.pos, moved_at));
+        }
+        if data.slot.global && !l.entry {
+            self.global_access.insert(data.slot, name.clone());
+        }
+        let pos = place.pos;
+        if parts.is_empty() && op == "=" {
+            let right = self.expression(l, env, rhs.unwrap(), data.declared.get())?;
+            if right.ty == Ty::Void {
+                return Err(Error::new(pos, "a procedure has no value"));
+            }
+            let ty = data.declared.get_or_init(|| right.ty.nominal());
+            let value = self.convert(l, env, right, ty, pos, false)?;
+            let value = self.own(l, value);
+            l.set(data.slot, value.arg);
+            let target = env.vars.get_mut(name).unwrap();
+            target.ty = value.ty;
+            target.maybe_uninit = false;
+            return Ok(());
+        }
+        // A native aggregate binding owns its storage outright (every transfer
+        // copies), so a one-step update can write the element or field in place.
+        if op == "=" && parts.len() == 1 && self.native_value(&data.ty) {
+            let (field, index, part_pos) = parts[0];
+            let root_ty = data.ty.clone();
+            if let Some(field_name) = field {
+                let field_ty = self.field(&root_ty, field_name, part_pos, true)?;
+                let right = self.expression(l, env, rhs.unwrap(), Some(&field_ty))?;
+                let value = self.convert(l, env, right, &field_ty, part_pos, false)?;
+                let Ty::Record(record, args, known) = root_ty else {
+                    unreachable!("native field update on a non-record")
+                };
+                let mut fields = known.unwrap_or_default();
+                fields.insert(field_name.to_string(), value.ty.clone());
+                let updated = Ty::Record(record, args, Some(fields));
+                l.value_at(data.slot, FIELD_SET, [data.slot.into(), value.arg, 0.into()], field_name, updated.clone());
+                env.vars.get_mut(name).unwrap().ty = updated;
+                return Ok(());
+            }
+            if let Some(expr) = index {
+                let Ty::Array(element, bound) = root_ty.clone() else {
+                    unreachable!("native index update on a non-array")
+                };
+                check_static_bound(expr, bound)?;
+                let index = self.index_expr(l, env, expr)?;
+                let right = self.expression(l, env, rhs.unwrap(), Some(&element))?;
+                let value = self.convert(l, env, right, &element, part_pos, false)?;
+                let op = if fixed_integer(index.ty.code()) { SET_FIXED } else { SET };
+                l.value_at(data.slot, op, [data.slot.into(), index.arg, value.arg], "", root_ty);
+                return Ok(());
+            }
+        }        let mut target = self.expression(l, env, root, None)?;
+        let mut steps = vec![];
+        let total = parts.len();
+        for (i, (field, index, pos)) in parts.into_iter().rev().enumerate() {
+            let last = i + 1 == total;
+            let old = target.clone();
+            if let Some(name) = field {
+                let ty = self.field(&old.ty, name, pos, op == "=" && last)?;
+                let optional = if let Ty::Record(record, args, _) = &old.ty {
+                    !record.is_empty()
+                        && self
+                            .fields(record, args, pos)?
+                            .iter()
+                            .any(|(f, _, opt)| *opt && f == name)
+                } else {
+                    false
+                };
+                target = if op == "=" && last {
+                    Value::new(0, ty)
+                } else {
+                    l.value(FIELD, [old.arg, 0.into(), 0.into()], name, ty)
+                };
+                steps.push(Step::Field {
+                    parent: old,
+                    name: name.into(),
+                    optional,
+                });
+            } else if let Some(index) = index {
+                let Ty::Array(element, bound) = &old.ty else {
+                    return Err(Error::new(pos, "indexing requires an array"));
+                };
+                let element = element.as_ref().clone();
+                check_static_bound(index, *bound)?;
+                let index = self.index_expr(l, env, index)?;
+                target = if op == "=" && last {
+                    Value::new(0, element.clone())
+                } else {
+                    let op = if fixed_integer(index.ty.code()) {
+                        INDEX_FIXED
+                    } else {
+                        INDEX
+                    };
+                    l.value(op, [old.arg, index.arg, 0.into()], "", element.clone())
+                };
+                steps.push(Step::Index {
+                    parent: old,
+                    index,
+                    element,
+                });
+            }
+        }
+        let right = if let Some(e) = rhs {
+            self.expression(l, env, e, Some(&target.ty))?
+        } else {
+            self.literal(l, env, target.ty.clone(), "1", pos)?
+        };
+        let ty = target.ty.clone();
+        let raw = match op {
+            "=" => right,
+            "++" | "--" => self.binary(l, env, &op[..1], target, right, Some(&ty), pos)?,
+            _ => self.binary(
+                l,
+                env,
+                op.trim_end_matches('='),
+                target,
+                right,
+                Some(&ty),
+                pos,
+            )?,
+        };
+        let allow_null =
+            raw.ty == NULL_T && matches!(steps.last(), Some(Step::Field { optional: true, .. }));
+        let mut value = self.convert(l, env, raw, &ty, pos, allow_null)?;
+        for step in steps.into_iter().rev() {
+            match step {
+                Step::Field { parent, name, .. } => {
+                    let Ty::Record(record, args, known) = parent.ty else {
+                        unreachable!()
+                    };
+                    let mut fields = known.unwrap_or_default();
+                    fields.insert(name.clone(), value.ty);
+                    value = l.value(
+                        FIELD_SET,
+                        [parent.arg, value.arg, 0.into()],
+                        name,
+                        Ty::Record(record, args, Some(fields)),
+                    );
+                }
+                Step::Index {
+                    parent,
+                    index,
+                    element,
+                } => {
+                    if shape_differs(&element, &value.ty) {
+                        return Err(Error::new(
+                            pos,
+                            "array elements must have identical optional field presence",
+                        ));
+                    }
+                    let op = if fixed_integer(index.ty.code()) {
+                        SET_FIXED
+                    } else {
+                        SET
+                    };
+                    value = l.value(op, [parent.arg, index.arg, value.arg], "", parent.ty);
+                }
+            }
+        }
+        l.set(data.slot, value.arg);
+        let target = env.vars.get_mut(name).unwrap();
+        target.ty = value.ty;
+        target.maybe_uninit = false;
+        Ok(())
+    }
+
+    fn if_stmt(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        branches: &[(Expr, Vec<Stmt>)],
+        fallback: &[Stmt],
+    ) -> Result<()> {
+        let done = l.block();
+        let mut outputs = vec![];
+        for (cond, body) in branches {
+            let test = self.expression(l, env, cond, Some(&BOOL_T))?;
+            self.boolean(&test, cond.pos)?;
+            let yes = l.block();
+            let next = l.block();
+            l.fork(test.arg, yes, next);
+            l.start(yes);
+            let mut scope = env.clone();
+            self.lower_block(l, &mut scope, body, false)?;
+            if l.function.reaches_from(yes, l.current) {
+                outputs.push(scope);
+            }
+            l.jump(done);
+            l.start(next);
+        }
+        let mut scope = env.clone();
+        let otherwise = l.current;
+        self.lower_block(l, &mut scope, fallback, false)?;
+        if l.function.reaches_from(otherwise, l.current) {
+            outputs.push(scope);
+        }
+        l.jump(done);
+        l.start(done);
+        merge_scope(env, &outputs);
+        Ok(())
+    }
+
+    fn while_stmt(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        cond: Option<&Expr>,
+        body: &[Stmt],
+        label: Option<String>,
+    ) -> Result<()> {
+        let check = l.block();
+        let enter = l.block();
+        let exit = l.block();
+        l.jump(check);
+        l.start(check);
+        if let Some(cond) = cond {
+            let value = self.expression(l, env, cond, Some(&BOOL_T))?;
+            self.boolean(&value, cond.pos)?;
+            l.fork(value.arg, enter, exit);
+        } else {
+            l.jump(enter);
+        }
+        l.start(enter);
+        let mut scope = env.clone();
+        l.loops.push(LoopTarget {
+            label,
+            exit,
+            step: check,
+            breaks: vec![],
+        });
+        self.lower_block(l, &mut scope, body, false)?;
+        let mut breaks = l.loops.pop().unwrap().breaks;
+        l.jump(check);
+        l.start(exit);
+        verify_loop(env, &scope, body.first().map_or(Pos::default(), |s| s.pos))?;
+        if cond.is_some() || breaks.is_empty() {
+            breaks.extend([env.clone(), scope]);
+        }
+        merge_scope(env, &breaks);
+        Ok(())
+    }
+
+    fn for_stmt(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        name: &str,
+        iter: &Iter,
+        body: &[Stmt],
+        label: Option<String>,
+        pos: Pos,
+    ) -> Result<()> {
+        self.lower_iteration(l, env, name, iter, label, pos, |compiler, l, inner| {
+            compiler.lower_block(l, inner, body, false)
+        })
+    }
+
+    pub(super) fn lower_iteration<T>(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        name: &str,
+        iter: &Iter,
+        label: Option<String>,
+        pos: Pos,
+        body: impl FnOnce(&mut Self, &mut Lower, &mut Scope) -> Result<T>,
+    ) -> Result<T> {
+        self.binding_name(name, env, pos)?;
+        let check = l.block();
+        let enter = l.block();
+        let advance = l.block();
+        let exit = l.block();
+        let mut scope = env.clone();
+        let (item, step): (Value, Option<LoopStep>) = match iter {
+            Iter::Array(expr) => {
+                let array = self.expression(l, env, expr, None)?;
+                let Ty::Array(elem, _) = array.ty else {
+                    return Err(Error::new(
+                        expr.pos,
+                        "for expects an array, a range or an iterator",
+                    ));
+                };
+                let index = l.temp();
+                let zero = self.literal(l, env, INT_T, "0", pos)?;
+                let one = self.literal(l, env, INT_T, "1", pos)?;
+                let len = l.value(LEN, [array.arg, 0.into(), 0.into()], "", INT_T);
+                l.set(index, zero.arg);
+                l.jump(check);
+                l.start(check);
+                let index_value = Value::new(index, INT_T);
+                let condition = self.binary(l, env, "<", index_value.clone(), len, None, pos)?;
+                l.fork(condition.arg, enter, exit);
+                l.start(enter);
+                let item = l.value(INDEX_FIXED, [array.arg, index.into(), 0.into()], "", *elem);
+                (item, Some(LoopStep::Advance(index, one, INT_T)))
+            }
+            Iter::Range {
+                left,
+                right,
+                step,
+                left_open,
+                right_open,
+            } => {
+                let left = self.expression(l, env, left, None)?;
+                let ty = left.ty.clone();
+                if !ty.numeric() {
+                    return Err(Error::new(pos, "range endpoints must be numeric"));
+                }
+                let to_infinity = matches!(right, ast::RangeEnd::Infinity);
+                let right = match right {
+                    ast::RangeEnd::Finite(e) => Some(self.expression(l, env, e, Some(&ty))?),
+                    ast::RangeEnd::Omitted | ast::RangeEnd::Infinity => None,
+                };
+                let stride = if let Some(e) = step {
+                    self.expression(l, env, e, Some(&ty))?
+                } else {
+                    self.literal(l, env, ty.clone(), "1", pos)?
+                };
+                if stride.ty.nominal() != ty.nominal()
+                    || right
+                        .as_ref()
+                        .is_some_and(|r| r.ty.nominal() != ty.nominal())
+                {
+                    return Err(Error::new(
+                        pos,
+                        "range endpoints and step need the same type",
+                    ));
+                }
+                if fixed_integer(ty.code())
+                    && !matches!(ty.code(), I128 | U128)
+                    && let Some(right) = right
+                {
+                    // Count the steps once in a wide type, then iterate with a
+                    // counter that keeps the source width. Stopping at the last
+                    // value avoids the wide counter that used to cost every
+                    // iteration.
+                    let counter = ty.clone();
+                    let wide = Ty::Scalar(I128);
+                    let index = l.temp();
+                    let last = l.temp();
+                    let inside = l.temp();
+                    let stride_wide = self.convert(l, env, stride.clone(), &wide, pos, false)?;
+                    let left_wide = self.convert(l, env, left, &wide, pos, false)?;
+                    let right_wide = self.convert(l, env, right, &wide, pos, false)?;
+                    let zero = self.literal(l, env, wide.clone(), "0", pos)?;
+                    let one = self.literal(l, env, wide.clone(), "1", pos)?;
+                    let first = if *left_open {
+                        self.binary(l, env, "+", left_wide, stride_wide.clone(), Some(&wide), pos)?
+                    } else {
+                        left_wide
+                    };
+                    let nonzero = self.binary(
+                        l,
+                        env,
+                        "!=",
+                        stride_wide.clone(),
+                        zero.clone(),
+                        None,
+                        pos,
+                    )?;
+                    let invalid = l.block();
+                    let merge = l.block();
+                    l.fork(nonzero.arg, check, invalid);
+                    l.start(invalid);
+                    l.value(RAISE, [0.into(); 3], "range step must be nonzero", Ty::Void);
+                    l.jump(l.fault);
+                    l.start(check);
+                    let positive =
+                        self.binary(l, env, ">", stride_wide.clone(), zero.clone(), None, pos)?;
+                    let ascending = l.block();
+                    let descending = l.block();
+                    l.fork(positive.arg, ascending, descending);
+                    l.start(ascending);
+                    let bound = if *right_open {
+                        self.binary(l, env, "-", right_wide.clone(), one.clone(), Some(&wide), pos)?
+                    } else {
+                        right_wide.clone()
+                    };
+                    let distance =
+                        self.binary(l, env, "-", bound.clone(), first.clone(), Some(&wide), pos)?;
+                    let reachable =
+                        self.binary(l, env, ">=", distance.clone(), zero.clone(), None, pos)?;
+                    let end = if step.is_none() {
+                        bound
+                    } else {
+                        let steps = self.binary(
+                            l,
+                            env,
+                            "/",
+                            distance,
+                            stride_wide.clone(),
+                            Some(&wide),
+                            pos,
+                        )?;
+                        let span = self.binary(
+                            l,
+                            env,
+                            "*",
+                            steps,
+                            stride_wide.clone(),
+                            Some(&wide),
+                            pos,
+                        )?;
+                        self.binary(l, env, "+", first.clone(), span, Some(&wide), pos)?
+                    };
+                    let end = self.convert(l, env, end, &counter, pos, false)?;
+                    l.set(inside, reachable.arg);
+                    l.set(last, end.arg);
+                    l.jump(merge);
+                    l.start(descending);
+                    let bound = if *right_open {
+                        self.binary(l, env, "+", right_wide, one, Some(&wide), pos)?
+                    } else {
+                        right_wide
+                    };
+                    let distance =
+                        self.binary(l, env, "-", first.clone(), bound.clone(), Some(&wide), pos)?;
+                    let reachable =
+                        self.binary(l, env, ">=", distance.clone(), zero.clone(), None, pos)?;
+                    let end = if step.is_none() {
+                        bound
+                    } else {
+                        let back =
+                            self.binary(l, env, "-", zero, stride_wide.clone(), Some(&wide), pos)?;
+                        let steps =
+                            self.binary(l, env, "/", distance, back, Some(&wide), pos)?;
+                        let span = self.binary(
+                            l,
+                            env,
+                            "*",
+                            steps,
+                            stride_wide.clone(),
+                            Some(&wide),
+                            pos,
+                        )?;
+                        self.binary(l, env, "+", first.clone(), span, Some(&wide), pos)?
+                    };
+                    let end = self.convert(l, env, end, &counter, pos, false)?;
+                    l.set(inside, reachable.arg);
+                    l.set(last, end.arg);
+                    l.jump(merge);
+                    l.start(merge);
+                    let start = self.convert(l, env, first, &counter, pos, false)?;
+                    l.set(index, start.arg);
+                    l.fork(inside.into(), enter, exit);
+                    l.start(enter);
+                    (
+                        Value::new(index, counter.clone()),
+                        Some(LoopStep::Counted {
+                            slot: index,
+                            stride,
+                            ty: counter,
+                            last,
+                        }),
+                    )
+                } else {
+                    let counter = if fixed_integer(ty.code()) && right.is_none() {
+                        // The visible values already wrap at the source width.
+                        ty.clone()
+                    } else if ty.integer() {
+                        Ty::Scalar(INTEGER)
+                    } else {
+                        ty.clone()
+                    };
+                let stride = self.convert(l, env, stride, &counter, pos, false)?;
+                let left = self.convert(l, env, left, &counter, pos, false)?;
+                let right = right
+                    .map(|r| self.convert(l, env, r, &counter, pos, false))
+                    .transpose()?;
+                let index = l.temp();
+                let first = if *left_open {
+                    self.binary(l, env, "+", left, stride.clone(), Some(&counter), pos)?
+                } else {
+                    left
+                };
+                l.set(index, first.arg);
+                let zero = self.literal(l, env, counter.clone(), "0", pos)?;
+                let nonzero = self.binary(l, env, "!=", stride.clone(), zero.clone(), None, pos)?;
+                let positive = self.binary(l, env, ">", stride.clone(), zero, None, pos)?;
+                let invalid = l.block();
+                l.fork(
+                    if to_infinity {
+                        positive.arg
+                    } else {
+                        nonzero.arg
+                    },
+                    check,
+                    invalid,
+                );
+                l.start(invalid);
+                l.value(
+                    RAISE,
+                    [0.into(); 3],
+                    if to_infinity {
+                        "range step must be positive for inf"
+                    } else {
+                        "range step must be nonzero"
+                    },
+                    Ty::Void,
+                );
+                l.jump(l.fault);
+                l.start(check);
+                let index_value = Value::new(index, counter.clone());
+                if let Some(right) = right {
+                    let asc = l.block();
+                    let desc = l.block();
+                    l.fork(positive.arg, asc, desc);
+                    l.start(asc);
+                    let yes = self.binary(
+                        l,
+                        env,
+                        if *right_open { "<" } else { "<=" },
+                        index_value.clone(),
+                        right.clone(),
+                        None,
+                        pos,
+                    )?;
+                    l.fork(yes.arg, enter, exit);
+                    l.start(desc);
+                    let yes = self.binary(
+                        l,
+                        env,
+                        if *right_open { ">" } else { ">=" },
+                        index_value.clone(),
+                        right,
+                        None,
+                        pos,
+                    )?;
+                    l.fork(yes.arg, enter, exit);
+                } else {
+                    l.jump(enter);
+                }
+                l.start(enter);
+                let item = self.convert(l, env, index_value, &ty, pos, false)?;
+                (item, Some(LoopStep::Advance(index, stride, counter)))
+                }
+            }
+            Iter::Custom {
+                counter,
+                init,
+                cond,
+                next: _,
+            } => {
+                self.binding_name(counter, env, init.pos)?;
+                let S::Assign(place, op, Some(expr)) = &init.kind else {
+                    return Err(Error::new(
+                        init.pos,
+                        "iterator initialization must assign the counter",
+                    ));
+                };
+                if op != "=" || !matches!(&place.kind, E::Name(s) if s == counter) {
+                    return Err(Error::new(
+                        init.pos,
+                        "iterator initialization must assign the counter",
+                    ));
+                }
+                let value = self.expression(l, &mut scope, expr, None)?;
+                let nominal = value.ty.nominal();
+                self.bind_value(
+                    l,
+                    &mut scope,
+                    counter,
+                    Some(value),
+                    Some(nominal),
+                    Binding::Var,
+                    init.pos,
+                    false,
+                );
+                l.jump(check);
+                l.start(check);
+                let test = self.expression(l, &mut scope, cond, Some(&BOOL_T))?;
+                self.boolean(&test, cond.pos)?;
+                l.fork(test.arg, enter, exit);
+                l.start(enter);
+                let item = self.expression(
+                    l,
+                    &mut scope,
+                    &Expr {
+                        pos,
+                        kind: E::Name(counter.clone()),
+                    },
+                    None,
+                )?;
+                (item, None)
+            }
+        };
+        let nominal = item.ty.nominal();
+        let mut inner = scope.clone();
+        self.bind_value(
+            l,
+            &mut inner,
+            name,
+            Some(item),
+            Some(nominal),
+            Binding::Val,
+            pos,
+            false,
+        );
+        l.loops.push(LoopTarget {
+            label,
+            exit,
+            step: advance,
+            breaks: vec![],
+        });
+        let result = body(self, l, &mut inner)?;
+        let mut breaks = l.loops.pop().unwrap().breaks;
+        l.jump(advance);
+        l.start(advance);
+        if let Some(step) = step {
+            match step {
+                LoopStep::Advance(slot, stride, ty) => {
+                    let next = self.binary(
+                        l,
+                        &scope,
+                        "+",
+                        Value::new(slot, ty.clone()),
+                        stride,
+                        Some(&ty),
+                        pos,
+                    )?;
+                    l.set(slot, next.arg);
+                    l.jump(check);
+                }
+                LoopStep::Counted {
+                    slot,
+                    stride,
+                    ty,
+                    last,
+                } => {
+                    let done = self.binary(
+                        l,
+                        &scope,
+                        "==",
+                        Value::new(slot, ty.clone()),
+                        Value::new(last, ty.clone()),
+                        None,
+                        pos,
+                    )?;
+                    let again = l.block();
+                    l.fork(done.arg, exit, again);
+                    l.start(again);
+                    let next = self.binary(
+                        l,
+                        &scope,
+                        "+",
+                        Value::new(slot, ty.clone()),
+                        stride,
+                        Some(&ty),
+                        pos,
+                    )?;
+                    l.set(slot, next.arg);
+                    l.jump(enter);
+                }
+            }
+        } else {
+            if let Iter::Custom { next, .. } = iter {
+                self.statement(l, &mut scope, next, None, false)?;
+            }
+            l.jump(check);
+        }
+        l.start(exit);
+        verify_loop(env, &inner, pos)?;
+        breaks.extend([env.clone(), inner]);
+        merge_scope(env, &breaks);
+        Ok(result)
+    }
+
+    fn switch_stmt(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        test: &Expr,
+        cases: &[(Vec<Expr>, Vec<Stmt>)],
+    ) -> Result<()> {
+        let value = self.expression(l, env, test, None)?;
+        let done = l.block();
+        let mut outputs = vec![];
+        let mut default = false;
+        for (items, body) in cases {
+            if default {
+                return Err(Error::new(test.pos, "case _ must be last"));
+            }
+            let enter = l.block();
+            if items.is_empty() {
+                default = true;
+                l.jump(enter);
+            }
+            for item in items {
+                let other = self.expression(l, env, item, Some(&value.ty))?;
+                let test = self.binary(l, env, "==", value.clone(), other, None, item.pos)?;
+                let next = l.block();
+                l.fork(test.arg, enter, next);
+                l.start(next);
+            }
+            let next = l.current;
+            l.start(enter);
+            let mut local = env.clone();
+            self.lower_block(l, &mut local, body, false)?;
+            if l.function.reaches_from(enter, l.current) {
+                outputs.push(local);
+            }
+            l.jump(done);
+            if default {
+                l.fresh();
+            } else {
+                l.start(next);
+            }
+        }
+        if !default {
+            outputs.push(env.clone());
+        }
+        l.jump(done);
+        l.start(done);
+        merge_scope(env, &outputs);
+        Ok(())
+    }
+
+    fn try_stmt(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        body: &[Stmt],
+        handlers: &[ExceptionHandler],
+        pos: Pos,
+    ) -> Result<()> {
+        let old = l.fault;
+        let catch = l.block();
+        let done = l.block();
+        l.fault = catch;
+        let mut local = env.clone();
+        let start = l.current;
+        self.lower_block(l, &mut local, body, false)?;
+        let completed = l.function.reaches_from(start, l.current);
+        l.jump(done);
+        l.fault = old;
+        l.start(catch);
+        let mut exceptional = env.clone();
+        merge_scope(&mut exceptional, &[env.clone(), local.clone()]);
+        let mut outputs = Vec::new();
+        if completed {
+            outputs.push(local);
+        }
+        let mut seen = BTreeSet::new();
+        for ExceptionHandler {
+            ty: error,
+            name,
+            body,
+        } in handlers
+        {
+            const TYPES: &[&str] = &[
+                "Error",
+                "str",
+                "ArithmeticError",
+                "DivisionByZero",
+                "ValueError",
+                "IndexError",
+                "IoError",
+                "InputError",
+            ];
+            if !TYPES.contains(&error.name.as_str())
+                || error.array.is_some()
+                || !error.args.is_empty()
+                || !seen.insert(&error.name)
+            {
+                return Err(Error::new(
+                    pos,
+                    format!("invalid or duplicate exception type {}", error.name),
+                ));
+            }
+            let enter = l.block();
+            let other = l.block();
+            l.ending(End::Matches(error.name.clone(), enter, other));
+            l.start(enter);
+            let mut local = exceptional.clone();
+            // Matching does not consume the pending error.
+            let message = l.value(CATCH, [0.into(); 3], "", STR_T);
+            if let Some(name) = name {
+                self.binding_name(name, &local, pos)?;
+                self.bind_value(
+                    l,
+                    &mut local,
+                    name,
+                    Some(message),
+                    Some(STR_T),
+                    Binding::Val,
+                    pos,
+                    false,
+                );
+            }
+            self.lower_block(l, &mut local, body, false)?;
+            if l.function.reaches_from(enter, l.current) {
+                outputs.push(local);
+            }
+            l.jump(done);
+            l.start(other);
+        }
+        l.jump(old);
+        l.start(done);
+        merge_scope(env, &outputs);
+        Ok(())
+    }
+}
+
+fn verify_loop(before: &Scope, after: &Scope, pos: Pos) -> Result<()> {
+    for (name, prior) in &before.vars {
+        if let Some(next) = after.vars.get(name)
+            && prior.slot == next.slot
+        {
+            if let Some(moved_at) = next.moved.filter(|_| prior.moved.is_none()) {
+                return Err(Error::new(
+                    pos,
+                    format!("loop may use {name} after moving it in an earlier iteration"),
+                )
+                .related(moved_at, "ownership moved during the loop here"));
+            }
+            if shape_differs(&prior.ty, &next.ty) {
+                return Err(Error::new(
+                    pos,
+                    format!("loop must preserve optional field presence of {name}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}

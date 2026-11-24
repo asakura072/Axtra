@@ -1,0 +1,1265 @@
+#[path = "../../src/abi.rs"]
+mod abi;
+mod fixed;
+mod literal;
+mod number;
+mod pointer;
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::rc::Rc;
+
+use num_bigint::BigInt;
+use num_traits::{ToPrimitive, Zero};
+
+use abi::*;
+use fixed::Fixed;
+use number::{Number, Ratio};
+
+type Handle = u64;
+type FaultResult<T> = Result<T, Fault>;
+type ArrayParts<'a> = (&'a Rc<Vec<Handle>>, Option<usize>, Handle);
+const ARRAY_LIMIT: usize = 1_000_000;
+const FALSE_HANDLE: Handle = u64::MAX - 1;
+const TRUE_HANDLE: Handle = u64::MAX;
+
+enum MathOperation {
+    Unary(fn(f64) -> f64),
+    Binary(fn(f64, f64) -> f64),
+}
+
+#[derive(Clone)]
+enum Value {
+    Number(Number),
+    Text(Rc<str>),
+    Bool(bool),
+    Pointer(usize),
+    Char(char),
+    Array {
+        values: Rc<Vec<Handle>>,
+        bound: Option<usize>,
+        zero: Handle,
+    },
+    Object {
+        kind: Rc<str>,
+        fields: Rc<Vec<(Rc<str>, Handle)>>,
+    },
+    Enum {
+        kind: Rc<str>,
+        value: Handle,
+    },
+}
+
+struct Fault {
+    kind: &'static str,
+    message: String,
+}
+
+impl Fault {
+    fn new(kind: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for Fault {
+    fn from(message: String) -> Self {
+        let kind = if message == "division by zero" {
+            "DivisionByZero"
+        } else {
+            "ValueError"
+        };
+        Self { kind, message }
+    }
+}
+
+struct Entry {
+    marked: bool,
+    value: Value,
+}
+
+struct Booleans {
+    false_value: Value,
+    true_value: Value,
+}
+
+impl Default for Booleans {
+    fn default() -> Self {
+        Self {
+            false_value: Value::Bool(false),
+            true_value: Value::Bool(true),
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    values: Vec<Option<Entry>>,
+    free: Vec<usize>,
+    roots: Vec<Vec<Handle>>,
+    depth: usize,
+    regions: pointer::Regions,
+    pending: Option<Fault>,
+    input: VecDeque<String>,
+    booleans: Booleans,
+}
+
+struct RuntimeCell(std::cell::UnsafeCell<Option<State>>);
+
+// Axtra programs are single-threaded, so one global state replaces the
+// thread-local cell that used to cost a dynamic TLS lookup per operation.
+unsafe impl Sync for RuntimeCell {}
+
+static RUNTIME: RuntimeCell = RuntimeCell(std::cell::UnsafeCell::new(None));
+
+#[inline(always)]
+fn runtime() -> &'static mut State {
+    // Single-threaded access; the reference never aliases another live one.
+    unsafe {
+        let slot = &mut *RUNTIME.0.get();
+        if slot.is_none() {
+            *slot = Some(State::default());
+        }
+        slot.as_mut().expect("runtime state is initialized")
+    }
+}
+
+impl State {
+    fn exact_integer(&self, id: Handle) -> FaultResult<&BigInt> {
+        match self.value(id) {
+            Some(Value::Number(Number::Exact(value, INTEGER))) => Ok(&value.num),
+            _ => Err(Fault::new("ValueError", "expected an Integer")),
+        }
+    }
+
+    fn allocate_integer(&mut self, value: BigInt) -> Handle {
+        self.allocate(Value::Number(Number::Exact(Ratio::int(value), INTEGER)))
+    }
+
+    fn native_real(&self, id: Handle) -> FaultResult<(f64, u32)> {
+        match self.value(id) {
+            Some(Value::Number(Number::Float(value, ty))) if native_real(*ty) => Ok((*value, *ty)),
+            _ => Err(Fault::new("ValueError", "expected a native real")),
+        }
+    }
+
+    fn fixed(&self, id: Handle) -> FaultResult<Fixed> {
+        match self.value(id) {
+            Some(Value::Number(Number::Fixed(n))) => Ok(*n),
+            _ => Err(Fault::new("ValueError", "expected a fixed-width integer")),
+        }
+    }
+
+    fn allocate(&mut self, value: Value) -> Handle {
+        if let Value::Bool(flag) = value {
+            return if flag { TRUE_HANDLE } else { FALSE_HANDLE };
+        }
+        let entry = Some(Entry {
+            marked: false,
+            value,
+        });
+        let index = if let Some(index) = self.free.pop() {
+            self.values[index] = entry;
+            index
+        } else {
+            self.values.push(entry);
+            self.values.len() - 1
+        };
+        index as u64 + 1
+    }
+
+    fn value(&self, id: Handle) -> Option<&Value> {
+        match id {
+            0 => return None,
+            FALSE_HANDLE => return Some(&self.booleans.false_value),
+            TRUE_HANDLE => return Some(&self.booleans.true_value),
+            _ => {}
+        }
+        self.values
+            .get(id as usize - 1)?
+            .as_ref()
+            .map(|entry| &entry.value)
+    }
+
+    fn collect(&mut self) {
+        let mut todo: Vec<_> = self
+            .roots[..self.depth]
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|h| *h != 0)
+            .collect();
+        while let Some(id) = todo.pop() {
+            let Some(entry) = self
+                .values
+                .get_mut(id as usize - 1)
+                .and_then(Option::as_mut)
+            else {
+                continue;
+            };
+            if entry.marked {
+                continue;
+            }
+            entry.marked = true;
+            match &entry.value {
+                Value::Array { values, zero, .. } => {
+                    todo.extend(values.iter().chain([zero]).copied().filter(|h| *h != 0));
+                }
+                Value::Object { fields, .. } => {
+                    todo.extend(fields.iter().map(|(_, h)| *h).filter(|h| *h != 0))
+                }
+                Value::Enum { value, .. } if *value != 0 => todo.push(*value),
+                _ => {}
+            }
+        }
+        for (index, entry) in self.values.iter_mut().enumerate() {
+            if let Some(value) = entry {
+                if value.marked {
+                    value.marked = false;
+                } else {
+                    *entry = None;
+                    self.free.push(index);
+                }
+            }
+        }
+    }
+
+    fn number(&self, id: Handle) -> FaultResult<Number> {
+        match self.value(id) {
+            Some(Value::Number(n)) => Ok(n.clone()),
+            Some(Value::Bool(b)) => Ok(Number::Exact(Ratio::int(u8::from(*b)), I32)),
+            Some(Value::Char(c)) => Ok(Number::Exact(Ratio::int(*c as u32), U8 + 2)),
+            Some(Value::Enum { value, .. }) => self.number(*value),
+            _ => Err(Fault::new("ValueError", "expected a number")),
+        }
+    }
+
+    fn word(&self, id: Handle) -> FaultResult<Cow<'_, str>> {
+        match self.value(id) {
+            Some(Value::Text(t)) => Ok(Cow::Borrowed(t)),
+            Some(Value::Char(c)) => Ok(Cow::Owned(c.to_string())),
+            None => Ok(Cow::Borrowed("")),
+            _ => Err(Fault::new("ValueError", "expected a string")),
+        }
+    }
+
+    fn truth(&self, id: Handle) -> bool {
+        match self.value(id) {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => {
+                n.compare(&Number::Exact(Ratio::int(0), I32)) != Some(Ordering::Equal)
+            }
+            Some(Value::Char(c)) => *c != '\0',
+            Some(Value::Text(t)) => !t.is_empty(),
+            Some(Value::Array { values, .. }) => !values.is_empty(),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    fn compare(&self, a: Handle, b: Handle) -> Option<Ordering> {
+        match (self.value(a), self.value(b)) {
+            (Some(Value::Number(a)), Some(Value::Number(b))) => a.compare(b),
+            (Some(Value::Enum { kind: x, value: a }), Some(Value::Enum { kind: y, value: b }))
+                if x == y =>
+            {
+                self.compare(*a, *b)
+            }
+            _ => self.compare_scalar(a, b),
+        }
+    }
+
+    fn compare_scalar(&self, a: Handle, b: Handle) -> Option<Ordering> {
+        match (self.value(a), self.value(b)) {
+            (Some(Value::Text(a)), Some(Value::Text(b))) => Some(a.cmp(b)),
+            (Some(Value::Char(a)), Some(Value::Char(b))) => Some(a.cmp(b)),
+            (Some(Value::Bool(a)), Some(Value::Bool(b))) => Some(a.cmp(b)),
+            _ => None,
+        }
+    }
+
+    fn compare_fixed(&self, a: Handle, b: Handle) -> Option<Ordering> {
+        let (a, b) = (self.fixed(a).ok()?, self.fixed(b).ok()?);
+        let negative = |n: Fixed| n.signed() && (n.bits as i128) < 0;
+        Some(
+            negative(b)
+                .cmp(&negative(a))
+                .then_with(|| a.bits.cmp(&b.bits)),
+        )
+    }
+
+    fn comparison(&mut self, op: &str, order: Option<Ordering>, both_present: bool) -> Handle {
+        let result = match op {
+            "==" => order == Some(Ordering::Equal),
+            "!=" => both_present && order != Some(Ordering::Equal),
+            "<" => order == Some(Ordering::Less),
+            "<=" => matches!(order, Some(Ordering::Less | Ordering::Equal)),
+            ">" => order == Some(Ordering::Greater),
+            _ => matches!(order, Some(Ordering::Greater | Ordering::Equal)),
+        };
+        self.allocate(Value::Bool(result))
+    }
+
+    fn boolean(&self, id: Handle) -> bool {
+        matches!(self.value(id), Some(Value::Bool(true)))
+    }
+
+    fn display(&self, id: Handle, spec: &str) -> FaultResult<String> {
+        let value = self.value(id);
+        let debug = spec == "?";
+        if let Some(text) = display_scalar(value, debug) {
+            return Ok(text);
+        }
+        let places = format_places(spec);
+        let text = match value.unwrap() {
+            Value::Number(n) => n.display(places),
+            Value::Array { values, .. } => {
+                self.display_array(values, |state, value| state.display(value, "?"))?
+            }
+            Value::Object { fields, .. } if debug => {
+                let mut output = Vec::new();
+                for (name, id) in fields.iter() {
+                    output.push(format!("{name}: {}", self.display(*id, "?")?));
+                }
+                if output.is_empty() {
+                    "{}".into()
+                } else {
+                    format!("{{ {} }}", output.join(", "))
+                }
+            }
+            Value::Object { .. } => {
+                return Err(Fault::new("ValueError", "a struct needs :? or to_str()"));
+            }
+            Value::Enum { value, .. } => self.display(*value, "")?,
+            _ => unreachable!("scalar already formatted"),
+        };
+        Ok(text)
+    }
+
+    fn literal(&mut self, text: &str, context: u64) -> FaultResult<Handle> {
+        let (ty, prec) = number::context(context);
+        let value = match ty {
+            STR => Value::Text(text.into()),
+            BOOL => {
+                let b = match text {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => return Err(Fault::new("ValueError", "expected true or false")),
+                };
+                Value::Bool(b)
+            }
+            CHAR => {
+                let mut chars = text.chars();
+                let c = chars
+                    .next()
+                    .filter(|_| chars.next().is_none())
+                    .ok_or_else(|| Fault::new("ValueError", "expected one character"))?;
+                Value::Char(c)
+            }
+            _ => Value::Number(number::coerce(number::read_ratio(text)?, ty, prec)?),
+        };
+        Ok(self.allocate(value))
+    }
+
+    fn cast(&mut self, a: Handle, context: u64) -> FaultResult<Handle> {
+        if a == 0 {
+            return Ok(0);
+        }
+        let (ty, prec) = number::context(context);
+        if ty == ANY {
+            return Ok(a);
+        }
+        let value = self.value(a).unwrap();
+        if ty == STR {
+            if matches!(value, Value::Text(_)) {
+                return Ok(a);
+            }
+            return Ok(self.allocate(Value::Text(self.display(a, "")?.into())));
+        }
+        if let Value::Text(text) = value {
+            return self.literal(&text.clone(), context);
+        }
+        if ty == BOOL {
+            return Ok(self.allocate(Value::Bool(self.truth(a))));
+        }
+        if ty == CHAR {
+            if matches!(value, Value::Char(_)) {
+                return Ok(a);
+            }
+            let c = self
+                .number(a)?
+                .integer()?
+                .to_u32()
+                .and_then(char::from_u32)
+                .ok_or_else(|| Fault::new("ValueError", "value is not a Unicode scalar"))?;
+            return Ok(self.allocate(Value::Char(c)));
+        }
+        Ok(self.allocate(Value::Number(number::cast(self.number(a)?, ty, prec)?)))
+    }
+
+    fn binary(&mut self, op: &str, a: Handle, b: Handle, context: u64) -> FaultResult<Handle> {
+        if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") {
+            return Ok(self.comparison(op, self.compare(a, b), a != 0 && b != 0));
+        }
+        let (ty, prec) = number::context(context);
+        if a == 0 || b == 0 {
+            return Ok(0);
+        }
+        let value = number::binary(op, self.number(a)?, self.number(b)?, ty, prec)?;
+        Ok(self.allocate(Value::Number(value)))
+    }
+
+    fn index(&self, id: Handle) -> FaultResult<usize> {
+        self.number(id)?
+            .integer()?
+            .to_usize()
+            .ok_or_else(|| Fault::new("IndexError", "array index is out of range"))
+    }
+
+    fn fixed_index(&self, id: Handle) -> FaultResult<usize> {
+        usize::try_from(self.fixed(id)?.bits)
+            .map_err(|_| Fault::new("IndexError", "array index is out of range"))
+    }
+
+    fn display_fixed(&self, id: Handle) -> FaultResult<String> {
+        if id == 0 {
+            Ok("null".into())
+        } else {
+            Ok(self.fixed(id)?.display())
+        }
+    }
+
+    #[inline(never)]
+    fn own_value(&mut self, value: Handle) -> Handle {
+        enum Copy {
+            Array(Option<usize>, Handle, Vec<Handle>),
+            Object(Rc<str>, Vec<(Rc<str>, Handle)>),
+            Enum(Rc<str>, Handle),
+        }
+        let copy = match self.value(value) {
+            Some(Value::Array {
+                values,
+                bound,
+                zero,
+            }) => Copy::Array(*bound, *zero, values.to_vec()),
+            Some(Value::Object { kind, fields }) => Copy::Object(kind.clone(), fields.to_vec()),
+            Some(Value::Enum { kind, value }) => Copy::Enum(kind.clone(), *value),
+            _ => return value,
+        };
+        match copy {
+            Copy::Array(bound, zero, items) => {
+                let values: Vec<Handle> = items.into_iter().map(|v| self.own_value(v)).collect();
+                self.allocate(Value::Array {
+                    values: Rc::new(values),
+                    bound,
+                    zero,
+                })
+            }
+            Copy::Object(kind, fields) => {
+                let fields: Vec<(Rc<str>, Handle)> = fields
+                    .into_iter()
+                    .map(|(key, value)| (key, self.own_value(value)))
+                    .collect();
+                self.allocate(Value::Object {
+                    kind,
+                    fields: Rc::new(fields),
+                })
+            }
+            Copy::Enum(kind, value) => {
+                let value = self.own_value(value);
+                self.allocate(Value::Enum { kind, value })
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn field_handle(&self, id: Handle, name: &str) -> Option<Handle> {
+        match self.value(id) {
+            Some(Value::Object { fields, .. }) => fields
+                .iter()
+                .find(|(key, _)| key.as_ref() == name)
+                .map(|(_, value)| *value),
+            _ => None,
+        }
+    }
+
+    /// Stores one element without copying the backing store. The reference
+    /// count of the store decides whether the update happens in place; a
+    /// shared store is cloned once, then updated in place from then on.
+    #[inline(never)]
+    fn store_element(&mut self, array: Handle, at: usize, value: Handle) -> FaultResult<Handle> {
+        if at >= ARRAY_LIMIT {
+            return Err(Fault::new("IndexError", "array index is out of range"));
+        }
+        let Some(index) = array.checked_sub(1).map(|i| i as usize) else {
+            return Err(Fault::new("ValueError", "expected an array"));
+        };
+        let (bound, _zero, current) = match self.values.get(index).and_then(Option::as_ref) {
+            Some(Entry {
+                value:
+                    Value::Array {
+                        values, bound, zero, ..
+                    },
+                ..
+            }) => (*bound, *zero, values.get(at).copied()),
+            _ => return Err(Fault::new("ValueError", "expected an array")),
+        };
+        if at >= bound.unwrap_or(ARRAY_LIMIT) {
+            return Err(Fault::new("IndexError", "array index is out of range"));
+        }
+        if current == Some(value) {
+            return Ok(array);
+        }
+        let value = self.own_value(value);
+        let Some(Entry {
+            value:
+                Value::Array {
+                    values, zero, ..
+                },
+            ..
+        }) = self.values[index].as_mut()
+        else {
+            return Err(Fault::new("ValueError", "expected an array"));
+        };
+        let zero = *zero;
+        let values = Rc::make_mut(values);
+        if at >= values.len() {
+            values.resize(at + 1, zero);
+        }
+        values[at] = value;
+        Ok(array)
+    }
+
+    #[inline(never)]
+    fn display_array(
+        &self,
+        values: &[Handle],
+        display: fn(&Self, Handle) -> FaultResult<String>,
+    ) -> FaultResult<String> {
+        let mut text = String::from("[");
+        for (i, &value) in values.iter().enumerate() {
+            if i != 0 {
+                text.push_str(", ");
+            }
+            text.push_str(&display(self, value)?);
+        }
+        text.push(']');
+        Ok(text)
+    }
+
+    fn array(&self, id: Handle) -> FaultResult<ArrayParts<'_>> {
+        if let Some(Value::Array {
+            values,
+            bound,
+            zero,
+        }) = self.value(id)
+        {
+            Ok((values, *bound, *zero))
+        } else {
+            Err(Fault::new("ValueError", "expected an array"))
+        }
+    }
+
+    fn append_owned(&mut self, array: Handle, value: Handle) -> FaultResult<Handle> {
+        let entry = array
+            .checked_sub(1)
+            .and_then(|index| self.values.get_mut(index as usize))
+            .and_then(Option::as_mut);
+        let Some(Entry {
+            value:
+                Value::Array {
+                    values,
+                    bound: None,
+                    ..
+                },
+            ..
+        }) = entry
+        else {
+            return Err(Fault::new(
+                "ValueError",
+                "expected a dynamic array accumulator",
+            ));
+        };
+        let values = Rc::get_mut(values)
+            .ok_or_else(|| Fault::new("ValueError", "array accumulator is shared"))?;
+        if values.len() >= ARRAY_LIMIT {
+            return Err(Fault::new("IndexError", "array exceeds the size limit"));
+        }
+        values.push(value);
+        Ok(0)
+    }
+
+    fn input(&mut self, prompt: Handle, count: u64) -> FaultResult<Handle> {
+        let prompt = self.array(prompt)?.0.clone();
+        let mut values = vec![];
+        for (i, id) in prompt.iter().enumerate() {
+            if i as u64 > count {
+                return Err(Fault::new("InputError", "invalid input pattern"));
+            }
+            let part = self.word(*id)?;
+            write_stdout(&part, false).map_err(|e| Fault::new("InputError", e.to_string()))?;
+            if i as u64 == count {
+                break;
+            }
+            while self.input.is_empty() {
+                let mut line = String::new();
+                let size = io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|e| Fault::new("InputError", e.to_string()))?;
+                if size == 0 {
+                    return Err(Fault::new("InputError", "end of input"));
+                }
+                self.input
+                    .extend(line.split_whitespace().map(str::to_owned));
+            }
+            let token = self.input.pop_front().unwrap();
+            values.push(self.allocate(Value::Text(token.into())));
+        }
+        if values.len() == 1 {
+            return Ok(values[0]);
+        }
+        Ok(self.allocate(Value::Array {
+            values: Rc::new(values),
+            bound: None,
+            zero: 0,
+        }))
+    }
+
+    #[inline(always)]
+    fn math<const OP: u32>(&mut self, a: Handle, b: Handle) -> FaultResult<Handle> {
+        use MathOperation::{Binary, Unary};
+        let operation = match OP {
+            SIN => Unary(f64::sin),
+            COS => Unary(f64::cos),
+            TAN => Unary(f64::tan),
+            ASIN => Unary(f64::asin),
+            ACOS => Unary(f64::acos),
+            ATAN => Unary(f64::atan),
+            ATAN2 => Binary(f64::atan2),
+            SQRT => Unary(f64::sqrt),
+            EXP => Unary(f64::exp),
+            LN => Unary(f64::ln),
+            LOG10 => Unary(f64::log10),
+            ABS => Unary(f64::abs),
+            FLOOR => Unary(f64::floor),
+            CEIL => Unary(f64::ceil),
+            ROUND => Unary(f64::round),
+            POW => Binary(f64::powf),
+            MIN => Binary(f64::min),
+            MAX => Binary(f64::max),
+            _ => unreachable!("math operation"),
+        };
+        self.apply_math(a, b, operation)
+    }
+
+    // Keep argument handling and result allocation shared across separately linked kernels.
+    #[inline(never)]
+    fn apply_math(
+        &mut self,
+        a: Handle,
+        b: Handle,
+        operation: MathOperation,
+    ) -> FaultResult<Handle> {
+        if a == 0 {
+            return Ok(0);
+        }
+        let value = |id| match self.value(id) {
+            Some(Value::Number(Number::Float(n, R64))) => Ok(*n),
+            _ => Err(Fault::new("ValueError", "expected a number")),
+        };
+        let x = value(a)?;
+        let out = match operation {
+            MathOperation::Unary(kernel) => kernel(x),
+            MathOperation::Binary(kernel) => kernel(x, value(b)?),
+        };
+        Ok(self.allocate(Value::Number(Number::Float(out, R64))))
+    }
+
+    #[inline(always)]
+    fn fio<const OP: u32>(&mut self, a: Handle, b: Handle) -> FaultResult<Handle> {
+        let path = self.word(a)?;
+        let error = |e: io::Error| Fault::new("IoError", e.to_string());
+        match OP {
+            READ_TEXT => {
+                let text = std::fs::read_to_string(path.as_ref()).map_err(error)?;
+                Ok(self.allocate(Value::Text(text.into())))
+            }
+            WRITE_TEXT => {
+                std::fs::write(path.as_ref(), self.word(b)?.as_bytes()).map_err(error)?;
+                Ok(0)
+            }
+            EXISTS => Ok(self.allocate(Value::Bool(std::path::Path::new(path.as_ref()).exists()))),
+            _ => Err(Fault::new("ValueError", "unknown fio operation")),
+        }
+    }
+
+    #[inline(always)]
+    fn execute<const OP: u32>(
+        &mut self,
+        a: Handle,
+        b: Handle,
+        c: Handle,
+        text: &str,
+    ) -> FaultResult<Handle> {
+        match OP {
+            ADDRESS..=PTR_CAST => self.pointer_operation::<OP>(a, b, c, text),
+            INTEGER_LITERAL => {
+                let (digits, base) = literal::radix(text).expect("validated integer radix");
+                let value = BigInt::parse_bytes(digits.as_bytes(), base)
+                    .expect("validated Integer literal");
+                Ok(self.allocate_integer(value))
+            }
+            INTEGER_NEG | INTEGER_NOT => {
+                if a == 0 {
+                    return Ok(0);
+                }
+                let n = self.exact_integer(a)?;
+                let value = if OP == INTEGER_NEG { -n } else { !n };
+                Ok(self.allocate_integer(value))
+            }
+            INTEGER_ADD..=INTEGER_SHR => {
+                if a == 0 || b == 0 {
+                    return Ok(0);
+                }
+                let (a, b) = (self.exact_integer(a)?, self.exact_integer(b)?);
+                let value = match OP {
+                    INTEGER_ADD => a + b,
+                    INTEGER_SUB => a - b,
+                    INTEGER_MUL => a * b,
+                    INTEGER_REM => {
+                        if b.is_zero() {
+                            return Err(Fault::new("DivisionByZero", "division by zero"));
+                        }
+                        a % b
+                    }
+                    INTEGER_AND => a & b,
+                    INTEGER_OR => a | b,
+                    INTEGER_XOR => a ^ b,
+                    INTEGER_SHL | INTEGER_SHR => {
+                        let shift = b
+                            .to_usize()
+                            .ok_or_else(|| Fault::new("ValueError", "invalid shift count"))?;
+                        if shift > 16_000_000 {
+                            return Err(Fault::new(
+                                "ValueError",
+                                "shift count exceeds the numeric resource limit",
+                            ));
+                        }
+                        if OP == INTEGER_SHL {
+                            a << shift
+                        } else {
+                            a >> shift
+                        }
+                    }
+                    _ => unreachable!("Integer operation"),
+                };
+                Ok(self.allocate_integer(value))
+            }
+            FORMAT_INTEGER => {
+                let formatted = if a == 0 {
+                    "null".into()
+                } else {
+                    self.exact_integer(a)?.to_string()
+                };
+                Ok(self.allocate(Value::Text(formatted.into())))
+            }
+            COMPARE_INTEGER => {
+                let order = self
+                    .exact_integer(a)
+                    .ok()
+                    .zip(self.exact_integer(b).ok())
+                    .map(|(a, b)| a.cmp(b));
+                Ok(self.comparison(text, order, a != 0 && b != 0))
+            }
+            CAST_FIXED => {
+                if a == 0 {
+                    return Ok(0);
+                }
+                let integer = Fixed::new(self.fixed(a)?.bits, (b & 255) as u32);
+                Ok(self.allocate(Value::Number(Number::Fixed(integer))))
+            }
+            CAST_FIXED_REAL | CAST_REAL => {
+                if a == 0 {
+                    return Ok(0);
+                }
+                let value = if OP == CAST_REAL {
+                    self.native_real(a)?.0
+                } else {
+                    let integer = self.fixed(a)?;
+                    if integer.signed() {
+                        (integer.bits as i128) as f64
+                    } else {
+                        integer.bits as f64
+                    }
+                };
+                let ty = (b & 255) as u32;
+                let value = if ty == R32 {
+                    f64::from(value as f32)
+                } else {
+                    value
+                };
+                Ok(self.allocate(Value::Number(Number::Float(value, ty))))
+            }
+            REAL_LITERAL => Ok(self.allocate(Value::Number(Number::Float(
+                f64::from_bits(b),
+                (a & 255) as u32,
+            )))),
+            REAL_NEG => {
+                if a == 0 {
+                    return Ok(0);
+                }
+                let (value, ty) = self.native_real(a)?;
+                Ok(self.allocate(Value::Number(Number::Float(-value, ty))))
+            }
+            REAL_ADD..=REAL_POW => {
+                if a == 0 || b == 0 {
+                    return Ok(0);
+                }
+                let (a, _) = self.native_real(a)?;
+                let (b, _) = self.native_real(b)?;
+                let value = match OP {
+                    REAL_ADD => a + b,
+                    REAL_SUB => a - b,
+                    REAL_MUL => a * b,
+                    REAL_DIV => a / b,
+                    REAL_REM => a % b,
+                    REAL_POW => a.powf(b),
+                    _ => unreachable!("real operation"),
+                };
+                let ty = (c & 255) as u32;
+                let value = if ty == R32 {
+                    f64::from(value as f32)
+                } else {
+                    value
+                };
+                Ok(self.allocate(Value::Number(Number::Float(value, ty))))
+            }
+            COMPARE_REAL => {
+                let order = match (self.value(a), self.value(b)) {
+                    (
+                        Some(Value::Number(Number::Float(a, _))),
+                        Some(Value::Number(Number::Float(b, _))),
+                    ) => a.partial_cmp(b),
+                    _ => None,
+                };
+                Ok(self.comparison(text, order, a != 0 && b != 0))
+            }
+            FORMAT_REAL => {
+                let formatted = if a == 0 {
+                    "null".into()
+                } else {
+                    let (value, ty) = self.native_real(a)?;
+                    number::display_real(value, ty, format_places(text))
+                };
+                Ok(self.allocate(Value::Text(formatted.into())))
+            }
+            BOOL_LITERAL => Ok(self.allocate(Value::Bool(matches!(text, "true" | "1")))),
+            CHAR_LITERAL => Ok(self.allocate(Value::Char(
+                text.chars().next().expect("validated character literal"),
+            ))),
+            LOGIC => {
+                let (a, b) = (self.boolean(a), self.boolean(b));
+                let result = match text {
+                    "not" => !a,
+                    "and" => a && b,
+                    "or" => a || b,
+                    _ => a ^ b,
+                };
+                Ok(self.allocate(Value::Bool(result)))
+            }
+            CHECK_NULL => Ok(self.allocate(Value::Bool((a == 0 || b == 0) == (text == "null==")))),
+            COMPARE_FIXED | COMPARE_SCALAR => {
+                let order = if OP == COMPARE_FIXED {
+                    self.compare_fixed(a, b)
+                } else {
+                    self.compare_scalar(a, b)
+                };
+                Ok(self.comparison(text, order, a != 0 && b != 0))
+            }
+            FORMAT_SCALAR => {
+                let text = display_scalar(self.value(a), text == "?")
+                    .ok_or_else(|| Fault::new("ValueError", "expected a scalar value"))?;
+                Ok(self.allocate(Value::Text(text.into())))
+            }
+            FIXED_LITERAL => Ok(self.allocate(Value::Number(Number::Fixed(Fixed::literal(
+                text,
+                (a & 255) as u32,
+            ))))),
+            FIXED_NEG | FIXED_NOT => {
+                if a == 0 {
+                    return Ok(0);
+                }
+                let n = self.fixed(a)?;
+                let bits = if OP == FIXED_NEG {
+                    n.bits.wrapping_neg()
+                } else {
+                    !n.bits
+                };
+                Ok(self.allocate(Value::Number(Number::Fixed(Fixed::new(bits, n.ty)))))
+            }
+            FIXED_ADD..=FIXED_POW => {
+                if a == 0 || b == 0 {
+                    return Ok(0);
+                }
+                let result = self
+                    .fixed(a)?
+                    .binary::<OP>(self.fixed(b)?)
+                    .map_err(str::to_owned)?;
+                Ok(self.allocate(Value::Number(Number::Fixed(result))))
+            }
+            FORMAT_FIXED => {
+                let text = self.display_fixed(a)?;
+                Ok(self.allocate(Value::Text(text.into())))
+            }
+            FORMAT_FIXED_ARRAY => {
+                let text = if a == 0 {
+                    "null".into()
+                } else {
+                    self.display_array(self.array(a)?.0, Self::display_fixed)?
+                };
+                Ok(self.allocate(Value::Text(text.into())))
+            }
+            CONCAT => {
+                if a == 0 && b == 0 {
+                    return Ok(0);
+                }
+                let mut text = self.word(a)?.into_owned();
+                text.push_str(&self.word(b)?);
+                Ok(self.allocate(Value::Text(text.into())))
+            }
+            LITERAL => self.literal(text, a),
+            TEXT_LITERAL => Ok(self.allocate(Value::Text(text.into()))),
+            CAST => self.cast(a, b),
+            UNARY if a == 0 => Ok(0),
+            UNARY => {
+                let (ty, prec) = number::context(b);
+                let value = number::unary(text, self.number(a)?, ty, prec)?;
+                Ok(self.allocate(Value::Number(value)))
+            }
+            BINARY => self.binary(text, a, b, c),
+            EMPTY => {
+                let bound = if a == u64::MAX {
+                    None
+                } else {
+                    Some(a as usize)
+                };
+                let length = if c == 0 { 0 } else { bound.unwrap_or(0) };
+                if length > ARRAY_LIMIT {
+                    return Err(Fault::new("IndexError", "array exceeds the size limit"));
+                }
+                Ok(self.allocate(Value::Array {
+                    values: Rc::new(vec![b; length]),
+                    bound,
+                    zero: b,
+                }))
+            }
+            ARRAY_APPEND => self.append_owned(a, b),
+            PUSH | SET | SET_FIXED => {
+                let at = if OP == PUSH {
+                    self.array(a)?.0.len()
+                } else if OP == SET_FIXED {
+                    self.fixed_index(b)?
+                } else {
+                    self.index(b)?
+                };
+                let value = if OP == PUSH { b } else { c };
+                self.store_element(a, at, value)
+            }
+            INDEX | INDEX_FIXED => {
+                let (values, ..) = self.array(a)?;
+                let index = if OP == INDEX_FIXED {
+                    self.fixed_index(b)?
+                } else {
+                    self.index(b)?
+                };
+                values
+                    .get(index)
+                    .copied()
+                    .ok_or_else(|| Fault::new("IndexError", "array index is out of range"))
+            }
+            SLICE | SLICE_FIXED => {
+                let (values, _, zero) = self.array(a)?;
+                let (lo, hi) = if OP == SLICE_FIXED {
+                    (self.fixed_index(b)?, self.fixed_index(c)?)
+                } else {
+                    (self.index(b)?, self.index(c)?)
+                };
+                if lo > hi || hi >= values.len() {
+                    return Err(Fault::new("IndexError", "slice is out of range"));
+                }
+                let values = Rc::new(values[lo..=hi].to_vec());
+                Ok(self.allocate(Value::Array {
+                    values,
+                    bound: None,
+                    zero,
+                }))
+            }
+            LEN => {
+                let len = self.array(a)?.0.len();
+                Ok(self.allocate(Value::Number(Number::Fixed(Fixed::new(len as u128, I32)))))
+            }
+            SIZE => {
+                let (values, _, zero) = self.array(a)?;
+                let bound = if b == u64::MAX {
+                    None
+                } else {
+                    Some(b as usize)
+                };
+                Ok(self.allocate(Value::Array {
+                    values: values.clone(),
+                    bound,
+                    zero,
+                }))
+            }
+            OBJECT => Ok(self.allocate(Value::Object {
+                kind: text.into(),
+                fields: Rc::default(),
+            })),
+            FIELD | FIELD_SET => {
+                if a == 0 && OP == FIELD {
+                    return Ok(0);
+                }
+                if OP == FIELD {
+                    return self
+                        .field_handle(a, text)
+                        .ok_or_else(|| Fault::new("ValueError", "absent struct field"));
+                }
+                if self.field_handle(a, text) == Some(b) {
+                    return Ok(a);
+                }
+                let value = self.own_value(b);
+                let index = a.checked_sub(1).map(|i| i as usize);
+                let Some(Entry {
+                    value: Value::Object { fields, .. },
+                    ..
+                }) = index
+                    .and_then(|i| self.values.get_mut(i))
+                    .and_then(Option::as_mut)
+                else {
+                    return Err(Fault::new("ValueError", "expected a struct value"));
+                };
+                let fields = Rc::make_mut(fields);
+                if let Some(i) = fields.iter().position(|(k, _)| k.as_ref() == text) {
+                    fields[i].1 = value;
+                } else {
+                    fields.push((text.into(), value));
+                }
+                Ok(a)
+            }
+            COPY => Ok(self.own_value(a)),
+            ENUM => Ok(self.allocate(Value::Enum {
+                kind: text.into(),
+                value: a,
+            })),
+            FORMAT => Ok(self.allocate(Value::Text(self.display(a, text)?.into()))),
+            PRINT => write_output(&self.word(a)?, b == 1),
+            PRINT_LITERAL => write_output(text, false),
+            INPUT => self.input(a, b),
+            SIN..=MAX => self.math::<OP>(a, b),
+            READ_TEXT..=EXISTS => self.fio::<OP>(a, b),
+            RAISE => Err(Fault::new("ValueError", text)),
+            CATCH => match self.pending.take() {
+                Some(err) => Ok(self.allocate(Value::Text(err.message.into()))),
+                None => Ok(0),
+            },
+            _ => Err(Fault::new(
+                "ValueError",
+                "unknown compiler runtime operation",
+            )),
+        }
+    }
+}
+
+#[inline(never)]
+fn display_scalar(value: Option<&Value>, debug: bool) -> Option<String> {
+    Some(match value {
+        None => "null".into(),
+        Some(Value::Text(t)) if debug => format!("{t:?}"),
+        Some(Value::Text(t)) => t.to_string(),
+        Some(Value::Char(c)) if debug => format!("{c:?}"),
+        Some(Value::Char(c)) => c.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Pointer(address)) => format!("0x{address:x}"),
+        _ => return None,
+    })
+}
+
+fn format_places(spec: &str) -> Option<u32> {
+    spec.strip_prefix('.')
+        .and_then(|s| s.strip_suffix('r'))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|p| *p <= 10_000)
+}
+
+#[inline(never)]
+fn write_stdout(text: &str, newline: bool) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    (if newline {
+        writeln!(stdout, "{text}")
+    } else {
+        write!(stdout, "{text}")
+    })
+    .and_then(|()| stdout.flush())
+}
+
+fn write_output(text: &str, newline: bool) -> FaultResult<Handle> {
+    write_stdout(text, newline).map_err(|e| Fault::new("IoError", e.to_string()))?;
+    Ok(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_enter(size: u64) -> u64 {
+    let s = runtime();
+    let frame = s.depth;
+    if frame == s.roots.len() {
+        s.roots.push(vec![0; size as usize]);
+    } else {
+        let roots = &mut s.roots[frame];
+        roots.clear();
+        roots.resize(size as usize, 0);
+    }
+    s.depth += 1;
+    frame as u64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_leave(frame: u64) {
+    runtime().depth = frame as usize;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_get(frame: u64, slot: u64) -> Handle {
+    runtime().roots[frame as usize][slot as usize]
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_set(frame: u64, slot: u64, value: Handle) {
+    runtime().roots[frame as usize][slot as usize] = value;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_get_addressed(frame: u64, slot: u64) -> Handle {
+    runtime().get_addressed(frame as usize, slot as usize)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_set_addressed(frame: u64, slot: u64, value: Handle) {
+    runtime().set_addressed(frame as usize, slot as usize, value);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_leave_addressed(frame: u64) {
+    let s = runtime();
+    s.drop_addressed(frame as usize);
+    s.depth = frame as usize;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_collect() {
+    runtime().collect();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_box_native(bits: u64, ty: u32) -> Handle {
+    let state = runtime();
+    state.allocate(match ty {
+        BOOL => Value::Bool(bits != 0),
+        R32 | R64 => Value::Number(Number::Float(f64::from_bits(bits), ty)),
+        _ => {
+            let bits = if ty <= I64 {
+                (bits as i64 as i128) as u128
+            } else {
+                u128::from(bits)
+            };
+            Value::Number(Number::Fixed(Fixed::new(bits, ty)))
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_box_wide(low: u64, high: u64, ty: u32) -> Handle {
+    let bits = (u128::from(high) << 64) | u128::from(low);
+    runtime().allocate(Value::Number(Number::Fixed(Fixed::new(bits, ty))))
+}
+
+fn read_text<'a>(text: *const u8, size: u64) -> &'a str {
+    if size == 0 {
+        return "";
+    }
+    // LLVM references an immutable, UTF-8 global that lives for the entire program.
+    let bytes = unsafe { std::slice::from_raw_parts(text, size as usize) };
+    std::str::from_utf8(bytes).expect("compiler emitted invalid UTF-8")
+}
+
+macro_rules! export_runtime_entries {
+    ($($op:ident => $entry:ident,)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $entry(
+                a: Handle, b: Handle, c: Handle, text: *const u8, size: u64,
+            ) -> Handle {
+                dispatch(State::execute::<$op>, a, b, c, text, size)
+            }
+        )*
+    };
+}
+
+runtime_entries!(export_runtime_entries);
+
+type Operation = fn(&mut State, Handle, Handle, Handle, &str) -> FaultResult<Handle>;
+
+#[inline(never)]
+fn dispatch(
+    operation: Operation,
+    a: Handle,
+    b: Handle,
+    c: Handle,
+    text: *const u8,
+    size: u64,
+) -> Handle {
+    let s = runtime();
+    match operation(s, a, b, c, read_text(text, size)) {
+        Ok(h) => h,
+        Err(err) => {
+            s.pending = Some(err);
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_truth(h: Handle) -> u32 {
+    u32::from(runtime().boolean(h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_pending() -> u32 {
+    u32::from(runtime().pending.is_some())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_matches(text: *const u8, size: u64) -> u32 {
+    let kind = read_text(text, size);
+    let s = runtime();
+    u32::from(s.pending.as_ref().is_some_and(|err| {
+        kind == err.kind
+            || kind == "Error"
+            || kind == "str"
+            || kind == "ArithmeticError" && err.kind == "DivisionByZero"
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_finish() -> i32 {
+    let s = runtime();
+    if let Some(err) = s.pending.take() {
+        eprintln!("{}: {}", err.kind, err.message);
+        1
+    } else {
+        0
+    }
+}

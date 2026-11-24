@@ -1,0 +1,10 @@
+val a = 461656489
+val b = 66151160461
+val c = 10 ** 8
+var u64 d
+for _ in [1, c]
+	d = a * b
+	d = a + b
+	d = b / a
+	d = b - a
+end for

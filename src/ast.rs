@@ -1,0 +1,153 @@
+use crate::syntax::{Pos, TextLiteral};
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct TypeName {
+    pub name: String,
+    pub args: Vec<TypeName>,
+    pub pointers: usize,
+    pub array: Option<Option<usize>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub pos: Pos,
+    pub kind: ExprKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Number(String),
+    Text(TextLiteral),
+    Char(char),
+    Bool(bool),
+    Null,
+    Name(String),
+    Path(Vec<String>),
+    Group(Box<Expr>),
+    Unary(String, Box<Expr>),
+    Binary(String, Box<Expr>, Box<Expr>),
+    Cast(Box<Expr>, TypeName),
+    Call(Box<Expr>, Vec<Expr>),
+    Field(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    Slice(Box<Expr>, Box<Expr>, Box<Expr>),
+    Array(Vec<Expr>),
+    Comprehension(Comprehension),
+    Object(Vec<(String, Expr)>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Comprehension {
+    pub name: String,
+    pub iter: Box<Iter>,
+    pub filter: Option<Box<Expr>>,
+    pub value: Box<Expr>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Binding {
+    Var,
+    Val,
+    Fin,
+}
+
+#[derive(Clone, Debug)]
+pub struct Decl {
+    pub binding: Binding,
+    pub moved: bool,
+    pub ty: Option<TypeName>,
+    pub targets: Vec<(String, Option<Option<usize>>)>,
+    pub value: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub pos: Pos,
+    pub binding: Binding,
+    pub moved: bool,
+    pub ty: Option<TypeName>,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Field {
+    pub pos: Pos,
+    pub opt: bool,
+    pub ty: TypeName,
+    pub name: String,
+    pub array: Option<Option<usize>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub pos: Pos,
+    pub name: String,
+    pub result: Option<TypeName>,
+    pub params: Vec<Param>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Iter {
+    Array(Expr),
+    Range {
+        left: Expr,
+        right: RangeEnd,
+        step: Option<Expr>,
+        left_open: bool,
+        right_open: bool,
+    },
+    Custom {
+        counter: String,
+        init: Box<Stmt>,
+        cond: Expr,
+        next: Box<Stmt>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum RangeEnd {
+    Finite(Expr),
+    Omitted,
+    Infinity,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    pub pos: Pos,
+    pub kind: StmtKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExceptionHandler {
+    pub ty: TypeName,
+    pub name: Option<String>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub enum StmtKind {
+    Decl(Decl),
+    Expr(Expr),
+    Assign(Expr, String, Option<Expr>),
+    If(Vec<(Expr, Vec<Stmt>)>, Vec<Stmt>),
+    While(Expr, Vec<Stmt>),
+    For(String, Box<Iter>, Vec<Stmt>),
+    Loop(Vec<Stmt>),
+    Switch(Expr, Vec<(Vec<Expr>, Vec<Stmt>)>),
+    Break(Option<String>),
+    Skip(Option<String>),
+    Goto(String),
+    Label(String),
+    Try(Vec<Stmt>, Vec<ExceptionHandler>),
+    Unsafe(Vec<Stmt>),
+    Return(Option<Expr>),
+    Function(Function),
+    Structure(String, Vec<Field>),
+    Impl(TypeName, Vec<Function>),
+    Precision(u32, u32),
+    TParam(String),
+    Enum(String, Option<TypeName>, Vec<Expr>),
+    Use(Vec<(Vec<String>, Option<String>)>),
+    Macro(String, Vec<String>, Vec<Stmt>),
+}

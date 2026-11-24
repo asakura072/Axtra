@@ -1,0 +1,79 @@
+use std..{fio as fs, math..{trig..{sin as sine}}}
+
+tparam T
+def T first(T items[])
+    (items[0])
+end def
+
+def int[] paren_pair(int a, int b)
+    ((a, b))
+end def
+
+def int[] bracket_pair(int a, int b)
+    ([a, b])
+end def
+
+struct Counter
+    int n
+    opt str mark
+end struct
+
+impl Counter
+    def Counter +(Counter rhs, self)
+        ({ n: self.n + rhs.n, mark: null })
+    end def
+end impl
+
+extend from struct Counter
+    def str to_str(self)
+        ("Counter({self.n})")
+    end def
+end extend
+
+var Counter left = { n: 4 }
+var Counter right = { n: 9 }
+var sum = left + right
+var Counter levels[] = [sum]
+levels[3] = sum
+collect()
+var level = first(levels)
+println("{sum.to_str()}: {level.mark == null}, fill={levels[1]:?}")
+var int fixed[2] = [2, 7]
+println("fixed={first(fixed)}, sine={sine(0)}")
+def int[] empty_array()
+    (())
+end def
+
+var pair = paren_pair(2, 7)
+var singleton = (5,)
+var empty = ()
+println("arrays={pair[1]}:{bracket_pair(3, 8)[0]}:{singleton[0]}:{empty.len()}:{empty_array().len()}")
+var x = 100
+var squares = {x in range [1, 10] | x ** 2}
+var descending = {n in range (5, 0, -2) | n | 8}
+var int empty_range[] = {n in range [4, 4) | n}
+println("comprehension={squares:?}:{descending:?}:{empty_range:?}:{x}")
+empty_range[2] = 4
+println("comprehension fill={empty_range:?}")
+var many = {n in range [1, 4096] | n}
+println("comprehension large={many.len()}:{many[4095]}")
+var safe = {denominator in (0, 1, 2, 3) if denominator != 0 and denominator < 3 | 12 / denominator}
+println("comprehension filtered={safe:?}")
+var int nested_total = 0
+for result in {amount in {source in [1, 2, 3, 4] if source > 1 | source * 2} if amount % 4 == 0 or amount == 6 | amount + 1}
+    nested_total += result
+end for
+var rows = {row in (2, 9) | {col in (3, 1) | row * 10 + col}}
+var mixed[] = [1, "yes", false]
+var same = {element in mixed | element}
+println("comprehension nested={nested_total}:{rows:?}:{same:?}")
+
+goto ready
+var int state = 5
+@ready
+state = 7
+println("goto={state}")
+
+fs..write_text("target/e2e/fio_probe.txt", "hello")
+println("fio={fs..exists("target/e2e/fio_probe.txt")}: {fs..read_text("target/e2e/fio_probe.txt")}")
+

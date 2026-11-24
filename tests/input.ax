@@ -1,0 +1,4 @@
+var int age = input("Age: {{}}")
+var real width, height = input("Size for {age}: {{}}{{}}")
+println(" => {age}, {width:.2r}, {height:.2r}")
+
