@@ -846,7 +846,7 @@ impl Compiler {
         expected: Option<&Ty>,
         pos: Pos,
     ) -> Result<Value> {
-        let (element, bound) = if let Some(Ty::Array(e, n)) = expected {
+        let (declared, bound) = if let Some(Ty::Array(e, n)) = expected {
             (Some(e.as_ref()), *n)
         } else {
             (None, None)
@@ -859,6 +859,41 @@ impl Compiler {
                 format!("array has {} elements. Expected {n}", elems.len()),
             ));
         }
+        // One annotated element types the whole array; two different
+        // annotations in the same array are a type error.
+        let mut tagged: Option<Ty> = None;
+        for expr in elems {
+            let Some(annotation) = tagged_type(expr) else {
+                continue;
+            };
+            match &tagged {
+                Some(previous) if previous.nominal() != annotation.nominal() => {
+                    return Err(Error::new(
+                        expr.pos,
+                        format!(
+                            "the array elements are both {} and {}",
+                            previous.describe(),
+                            annotation.describe()
+                        ),
+                    ));
+                }
+                _ => tagged = Some(annotation),
+            }
+        }
+        if let Some(annotation) = &tagged
+            && let Some(declared) = declared
+            && declared.nominal() != annotation.nominal()
+        {
+            return Err(Error::new(
+                pos,
+                format!(
+                    "cannot initialize {} with {} elements",
+                    declared.describe(),
+                    annotation.describe()
+                ),
+            ));
+        }
+        let element = declared.or(tagged.as_ref());
         let mut inferred = None;
         let mut shape = None;
         let mut members = vec![];
@@ -1727,4 +1762,16 @@ fn pieces(text: &syntax::TextLiteral, pos: Pos) -> Result<Vec<Piece>> {
         parts.push(Piece::Text(literal));
     }
     Ok(parts)
+}
+
+/// The type named by an explicit literal annotation (`1u8`) inside an
+/// expression, looking through parentheses and unary operators. An explicit
+/// `as` cast is a conversion, not an annotation.
+fn tagged_type(e: &Expr) -> Option<Ty> {
+    match &e.kind {
+        E::Number(raw) => number_suffix(raw).map(|(_, ty)| ty),
+        E::Group(inner) => tagged_type(inner),
+        E::Unary(_, inner) => tagged_type(inner),
+        _ => None,
+    }
 }
