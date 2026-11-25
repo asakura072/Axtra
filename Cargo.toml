@@ -20,21 +20,13 @@ panic = "abort"
 # `cargo build --release` also produces the runtime archive that the compiler
 # links into every program, so the runtime and its dependencies are compiled for
 # size even though the compiler itself keeps the default optimisation level.
-[profile.release.package.axrt]
-opt-level = "z"
 
-[profile.release.package.num-bigint]
-opt-level = "z"
 
-[profile.release.package.num-integer]
-opt-level = "z"
 
-[profile.release.package.num-traits]
-opt-level = "z"
 
 [profile.runtime-release]
 inherits = "release"
-opt-level = "z"
+opt-level = 3
 lto = "thin"
 panic = "abort"
 
