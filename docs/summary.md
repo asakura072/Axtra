@@ -1,10 +1,10 @@
-# 从项目开始到现在的变化总结
+# 本阶段改动总结：性能、运行时与语言特性
 
-本文记录这一阶段的工作：性能工程、运行时修复、语言特性、构建体积，以及被否决并在中途撤销的两次语法实验。数字均为本机实测（i9-13900HX，Windows 11，clang 18）。
+Axtra 项目本身早于本文件记录的这轮协作。这里只整理**本阶段**（从性能调查开始到现在）的改动：做了什么、为什么、结果如何，以及被否决并撤销的尝试。数字均为本机实测（i9-13900HX，Windows 11，clang 18），并注明测量前提（预热、链接方式、运行时构建档位），因为同一程序在不同前提下差别很大。
 
 ## 一、性能工程（原生后端）
 
-起点：解释执行的运行时 + 全装箱值，`3x+1` 在一秒内只能跑到约 3.4 万，C 版本到 660 万。
+本阶段起点：解释执行的运行时 + 全装箱值，`3x+1` 在一秒内只能跑到约 3.4 万，C 版本到 660 万。
 
 | 改动 | 结果 |
 | --- | --- |
@@ -99,6 +99,7 @@ for int i in [1, 5]            // 数组遍历，元素类型 int
 
 原生类程序的体积只比最小档大 25–30%，运行时密集程序的速度则完全恢复。
 
+测量提醒：这些程序第一次启动会带上 Defender 扫描和页缓存的开销（同一程序首跑可能慢 3–10 倍），比较时必须先跑一两次再计时；`--static-crt` 与默认动态 CRT 的产物也不可直接比较。
 
 ## 五、被撤销的两次实验
 
@@ -122,7 +123,7 @@ for int i in [1, 5]            // 数组遍历，元素类型 int
 当前提交历史（旧 → 新）：
 
 ```
-02738c6  Axtra compiler source
+02738c6  Axtra compiler source                       ← 接入 git 时的纯源码基线
 3dced4a  Remove array size limits and skip deep copy for freshly allocated arrays
 2692da7  Restore native array/record optimizations while keeping size-limit and copy fixes
 64b4292  Heap-back memory aggregates and drop per-element copies on array reads/writes
@@ -133,6 +134,12 @@ b12a048  Allow element types on array iteration and reject mismatched literal su
 3a19a89  Build the runtime for size in the default release profile
 85637d8  Add a runtime build against a freshly compiled std for smaller programs
 ea01cd6  Track the READMEs and the docs directory
+996feb4  Document the version control setup in the summary and both READMEs
+3a6be73  Drop the repository section from both READMEs
+e4c4e25  Collect periodically in the cache-free Collatz example   ← 该 workaround 已被 4754042 的编译器修复取代
+4754042  Keep a native result when a function returns a literal
+8e84cd5  Compile the runtime at opt-level 3 and keep the size win from the trimmed std
+f5d907a  Document the size and runtime speed decoupling
 ```
 
 约定：
@@ -146,12 +153,20 @@ ea01cd6  Track the READMEs and the docs directory
 
 - `examples/3x+1_test3.ax` 重写为**不使用数组和结构体**的版本：两个标量全局 + 标量返回，记录序列与 C 版本逐项一致；
 - 结构体版本保留在 `target/collatz-1s/3x+1_test3_struct.ax`；
-- `examples/stress/` 下新增 5 个大数组测试程序（定长/结构体/动态，含期望输出）；
-- 验证手段：`scripts/test.ps1`（6 个本机程序 + 26 条诊断）、`cargo test`（9 个单元测试）。
+- `examples/stress/` 下新增 5 个大数组测试程序（定长/结构体/动态/100M 字节，含期望输出）；
+- `target/collatz-1s/` 下保留本阶段用到的微基准：`arr*`（数组读写）、`op-*`（运算/长度）、`page-*`（结构体字段）、`t1`–`t5` 与 `copy-test`（值语义）、`call-cost`/`call-scalar`（调用开销）。
+
+复现方式：
+
+```powershell
+.\scripts\test.ps1                        # 端到端测试与诊断检查
+cargo test --release                      # 编译器单元测试
+.\scripts\build-runtime-min.ps1 -Install  # 重建按体积裁剪的运行时
+```
 
 ## 八、现状与未完成
 
-已启用：原生标量/记录/数组、ABI、堆上大数组、无整体复制、数字后缀、range 类型规则、数组标注规则、体积优化。
+已启用：原生标量/记录/数组、ABI、堆上大数组、无整体复制、数字后缀、range 类型规则、数组标注规则、函数字面量返回值保持原生、运行时按 `opt-level = 3` 编译并配合 build-std 裁剪体积。
 
 未启用或未完成：
 
