@@ -488,9 +488,9 @@ impl Parser {
             }
         } else if self.eat_word("range") {
             self.range(declared)?
-        } else if declared.is_some() && (self.symbol("[") || self.symbol("(")) {
-            // `for u64 i in [1, 1000000]` is a range even without the keyword.
-            self.range(declared)?
+        } else if declared.is_some() {
+            // A `[...]` is an array literal; a numeric range needs `range`.
+            return self.error("an element type needs `range [start, end)`");
         } else {
             Iter::Array(self.expr(0)?)
         };
