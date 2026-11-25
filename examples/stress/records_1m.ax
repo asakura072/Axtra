@@ -1,0 +1,19 @@
+// 结构体数组：1,000,000 个 Point，逐元素写入再读取。
+// 期望输出：sum=1499998500000
+struct Point
+    i64 x
+    i64 y
+end struct
+
+var Point points[1000000]
+
+for i in range [0, 1000000)
+    points[i] = { x: i, y: i * 2 }
+end for
+
+var i64 sum = 0
+for i in range [0, 1000000)
+    sum += points[i].x + points[i].y
+end for
+
+println("sum={sum}")

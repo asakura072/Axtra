@@ -552,8 +552,8 @@ impl Writer {
         }
     }
 
-    /// Array updates write into the target slot's storage: the parent value is
-    /// copied in (value semantics) and the selected element is replaced.
+    /// Array updates write into the target slot's storage: a copy fills the
+    /// whole array, while an indexed store replaces one element in place.
     fn native_array_store(&mut self, op: u32, target: Slot, args: [Arg; 3], kind: u32) {
         let (element, _) = array_kind(&self.types, kind).expect("array kind");
         let size = self.types.layout(kind).map_or(0, |(_, size)| size);
@@ -564,23 +564,23 @@ impl Writer {
                 let name = self.native_name(target);
                 self.instruction(format_args!("store {ty} zeroinitializer, ptr {name}"));
             }
-            COPY | SET_FIXED => {
+            COPY => {
                 let raw = self.load_native(args[0]);
                 let source = self.pointer_operand(&raw);
                 self.used_memcpy = true;
                 self.instruction(format_args!(
                     "call void @llvm.memcpy.p0.p0.i64({destination}, {source}, i64 {size}, i1 false)"
                 ));
-                if op == SET_FIXED {
-                    let index = self.native_index(args[1]);
-                    let array_ty = self.type_of(kind);
-                    let element_ty = self.type_of(element);
-                    let address = self.result(format_args!(
-                        "getelementptr {array_ty}, {destination}, i64 0, i64 {index}"
-                    ));
-                    let value = self.load_native(args[2]);
-                    self.instruction(format_args!("store {element_ty} {value}, ptr {address}"));
-                }
+            }
+            SET_FIXED => {
+                let index = self.native_index(args[1]);
+                let array_ty = self.type_of(kind);
+                let element_ty = self.type_of(element);
+                let address = self.result(format_args!(
+                    "getelementptr {array_ty}, {destination}, i64 0, i64 {index}"
+                ));
+                let value = self.load_native(args[2]);
+                self.instruction(format_args!("store {element_ty} {value}, ptr {address}"));
             }
             _ => unreachable!("unsupported native array opcode {op}"),
         }

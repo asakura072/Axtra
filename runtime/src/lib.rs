@@ -1233,9 +1233,23 @@ pub extern "C" fn ax_pending() -> u32 {
     u32::from(runtime().pending.is_some())
 }
 
+/// Zeroed storage for a memory-backed aggregate (arrays and the records that
+/// contain them). These values are larger than the machine stack allows, so the
+/// compiler asks the runtime for a heap block instead of an `alloca`.
 #[unsafe(no_mangle)]
-pub extern "C" fn ax_matches(text: *const u8, size: u64) -> u32 {
-    let kind = read_text(text, size);
+pub extern "C" fn ax_alloc_zeroed(size: u64) -> *mut u8 {
+    if size == 0 {
+        return std::ptr::null_mut();
+    }
+    let Ok(layout) = std::alloc::Layout::from_size_align(size as usize, 8) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the layout is non-zero and properly aligned.
+    unsafe { std::alloc::alloc_zeroed(layout) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_matches(text: *const u8, size: u64) -> u32 {    let kind = read_text(text, size);
     let s = runtime();
     u32::from(s.pending.as_ref().is_some_and(|err| {
         kind == err.kind

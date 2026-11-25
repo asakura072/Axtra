@@ -1,0 +1,14 @@
+// 非定长数组：按下标写入自动增长到 1,000,000，再求和。
+// 期望输出：sum=500000500000
+var i64 a[]
+
+for i in range [0, 1000000)
+    a[i] = i + 1
+end for
+
+var i64 sum = 0
+for i in range [0, 1000000)
+    sum += a[i]
+end for
+
+println("sum={sum}")

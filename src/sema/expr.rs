@@ -141,6 +141,13 @@ impl Compiler {
                     self.global_access.insert(var.slot, name.clone());
                 }
                 self.warnings[var.warning].used = true;
+                // Scalars are snapshotted so a later write to the variable
+                // cannot change a value that is still in use. Aggregates are
+                // memory-backed and can be large, so they are read in place and
+                // copied only where ownership actually requires it.
+                if matches!(var.ty, Ty::Array(..) | Ty::Record(..)) {
+                    return Ok(Value::new(var.slot, var.ty.clone()));
+                }
                 let snapshot = l.temp();
                 l.set(snapshot, var.slot.into());
                 Ok(Value::new(snapshot, var.ty.clone()))

@@ -1,0 +1,14 @@
+// 固定长度 u32 数组：10,000,000 个元素（约 40 MB 原生存储）。
+// 期望输出：sum=149999995000000
+var u32 a[10000000]
+
+for i in range [0, 10000000)
+    a[i] = (i * 3 + 1) as u32
+end for
+
+var u64 sum = 0
+for i in range [0, 10000000)
+    sum += a[i] as u64
+end for
+
+println("sum={sum}")

@@ -533,8 +533,17 @@ impl Writer {
             .collect();
         for (index, &kind) in slots.iter().enumerate() {
             if kind != 0 && !self.native_temps[index] && !globals.contains(&index) {
-                let ty = self.type_of(kind);
-                self.instruction(format_args!("%n{index} = alloca {ty}"));
+                // Memory-backed aggregates are far too large for the machine
+                // stack, so they get their storage from the runtime heap.
+                if crate::ir::native::is_memory(&self.types, kind) {
+                    let size = self.types.layout(kind).map_or(0, |(_, size)| size);
+                    self.instruction(format_args!(
+                        "%n{index} = call ptr @ax_alloc_zeroed(i64 {size})"
+                    ));
+                } else {
+                    let ty = self.type_of(kind);
+                    self.instruction(format_args!("%n{index} = alloca {ty}"));
+                }
             }
         }
         if needs_runtime {
@@ -886,7 +895,8 @@ pub fn emit(
          declare i32 @ax_truth(i64)\n\
          declare i32 @ax_pending()\n\
          declare i32 @ax_matches(ptr, i64)\n\
-         declare i32 @ax_finish()\n\n",
+         declare i32 @ax_finish()\n\
+         declare ptr @ax_alloc_zeroed(i64)\n\n",
         );
     } else if runtime == RuntimeKind::WindowsOutput {
         output.push_str("declare i32 @ax_windows_stdout(ptr, i64, ptr, i64)\n");
