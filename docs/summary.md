@@ -127,6 +127,7 @@ ea01cd6  Track the READMEs and the docs directory
 未启用或未完成：
 
 - **原生全局**仍保守（只有 main 内、未被共享的全局才原生），因此 `3x+1` 的缓存表若用数组仍是装箱路径；
+- **`check_range` 的标量仍是装箱路径**：`steps` / `record` 的比较走运行时 `ax_compare_fixed`，每次 `collatz` 调用都会分配一个运行时值（实测约 45 MB/s）。`examples/3x+1_test3.ax` 因此每 4096 次迭代调用一次 `collect()`，内存稳定在 6 MB；真正的修复是让这些标量走原生比较；
 - **地址链（place）后端**已实现但语义层未启用，`cache[k].entries[j]` 这类多级访问仍走整值读写；
 - **P4 帧消除**：纯标量函数仍在建帧；
 - **跨 Rust 与程序 IR 的 LTO** 未接通；

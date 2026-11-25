@@ -32,7 +32,14 @@ end def
 // 检查 (start, last] 里的奇数是否有更长的序列；1 找到更长，0 没有。
 def int check_range(i64 start, i64 last, u32 record)
     var i64 num = start | 1
+    var u64 pending = 0
     while num <= last
+        // 每次 collatz 都会分配运行时值，这个循环可以跑上亿次，所以定期回收。
+        pending += 1
+        if pending == 4096
+            collect()
+            pending = 0
+        end if
         val steps = collatz(num as u64)
         if g_peak == 0
             (-1)
@@ -48,7 +55,13 @@ end def
 def search(i64 limit)
     var i64 n = 1
     var u32 record = 0
+    var u64 pending = 0
     while n < limit
+        pending += 1
+        if pending == 4096
+            collect()
+            pending = 0
+        end if
         val steps = collatz(n as u64)
         if g_peak == 0
             ()
