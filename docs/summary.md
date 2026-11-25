@@ -77,13 +77,27 @@ for int i in [1, 5]            // 数组遍历，元素类型 int
 
 | 改动 | 结果（`examples/3x+1.ax`） |
 | --- | --- |
-| release profile 体积优化（`opt-level="z"`、`lto="thin"`、`panic="abort"`，运行时及其依赖按体积编译） | 437 KB → 269 KB |
+| release profile 体积优化（`lto="thin"`、`panic="abort"`） | 437 KB → 269 KB |
 | `scripts/build-runtime-min.ps1`：nightly `-Zbuild-std` 重编标准库 + `panic=immediate-abort` | 269 KB → **156 KB** |
 | 同上 + `--static-crt`（不依赖 VCRUNTIME140/UCRT） | 397 KB → **285 KB** |
 
-相关提交：`3a19a89`、`85637d8`。
+相关提交：`3a19a89`、`85637d8`、`8e84cd5`。
 
-体积优化的代价：`call-cost` 基准（200 万次结构体返回调用）从约 1.7 s 变成约 3.7 s，原因是运行时改按 `opt-level = "z"` 编译、且 LTO 更保守。需要优先速度时，可去掉 `Cargo.toml` 里 `[profile.release.package.axrt]` 的 `opt-level` 覆盖并重新构建运行时。
+### 体积与运行时速度的解耦（`8e84cd5`）
+
+曾经把 `axrt` 也按 `opt-level="z"` 编译，结果体积只小 3–4%，但运行时密集的基准（`call-cost`，200 万次调用）从 1.7 s 掉到 4–5 s。逐项排查后确认：`lto` 与 `panic` 都不影响速度，只有 `opt-level="z"` 作用在 `axrt` 上会让热点函数慢 2.5–3 倍；真正把体积做小的是 build-std 裁剪 std 与 `immediate-abort`。
+
+现在 `axrt` 用 `opt-level = 3`，体积仍靠 build-std 与 `immediate-abort` 保持：
+
+| 指标 | z（旧） | **当前配置** | 纯 release |
+| --- | --- | --- | --- |
+| `3x+1_test3.ax` | 61 KB | **80 KB** | 191 KB |
+| `3x+1.ax` | 156 KB | **256 KB** | — |
+| `call-cost` | 3.9–5.7 s | **1.6 s** | 1.7 s |
+| `fixed_u32_1m` | 40 KB | 48 KB | — |
+| `arr7` | 15 ms | 12 ms | 12 ms |
+
+原生类程序的体积只比最小档大 25–30%，运行时密集程序的速度则完全恢复。
 
 
 ## 五、被撤销的两次实验
