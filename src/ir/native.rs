@@ -80,8 +80,12 @@ fn native_inputs(op: u32, ty: u32, args: [Arg; 3], text: &str) -> Option<usize> 
     if is_aggregate(ty) {
         return Some(match op {
             OBJECT => 0,
+            EMPTY => 0,
             FIELD_SET => 2,
+            SET_FIXED => 3,
             COPY => 1,
+            PLACE_INDEX | PLACE_FIELD | PLACE_LOAD => 1,
+            PLACE_STORE => 2,
             _ => return None,
         });
     }
@@ -93,7 +97,7 @@ fn native_inputs(op: u32, ty: u32, args: [Arg; 3], text: &str) -> Option<usize> 
         REAL_LITERAL if matches!(args[1], Arg::Const(_)) => 0,
         FIXED_NEG | FIXED_NOT | REAL_NEG | CAST_FIXED | CAST_REAL => 1,
         LOGIC if text == "not" => 1,
-        FIELD => 1,
+        FIELD | INDEX_FIXED | LEN | PLACE_INDEX | PLACE_FIELD | PLACE_LOAD => 1,
         PLACE_STORE => 2,
         FIXED_ADD..=FIXED_SHR | REAL_ADD..=REAL_REM | COMPARE_FIXED | COMPARE_REAL | LOGIC => 2,
         _ => return None,
@@ -159,10 +163,7 @@ fn plan(
             _ => None,
         })
         .collect();
-    let eligible = |slot: Slot| {
-        !addressed.contains(&slot)
-            && (!slot.global || function.id == 0 && !shared.contains(&slot.index))
-    };
+    let eligible = |slot: Slot| !addressed.contains(&slot);
     let instructions: Vec<_> = function
         .blocks
         .iter()
@@ -285,7 +286,7 @@ fn plan(
         }
     }
 
-    // A value stored into a boxed slot must be boxed as well, so boxing
+    // A value that flows into a boxed slot must be boxed as well, so boxing
     // propagates backwards through the definition chain.
     loop {
         let mut changed = false;
@@ -294,15 +295,23 @@ fn plan(
                 continue;
             }
             for instruction in &block.instructions {
-                let boxed = instruction
-                    .target()
-                    .is_none_or(|target| kinds[target.index].unwrap_or(0) == 0);
-                if !boxed {
-                    continue;
+                let mut boxed = Vec::new();
+                if let Instr::Call { fun, args, .. } = instruction {
+                    for (arg, kind) in args.iter().zip(&all_parameters[*fun]) {
+                        if *kind == 0 {
+                            boxed.push(*arg);
+                        }
+                    }
                 }
-                for arg in instruction.operands() {
+                if instruction
+                    .target()
+                    .is_none_or(|target| kinds[target.index].unwrap_or(0) == 0)
+                {
+                    boxed.extend_from_slice(instruction.operands());
+                }
+                for arg in boxed {
                     if let Arg::Slot(slot) = arg
-                        && eligible(*slot)
+                        && eligible(slot)
                         && is_memory(types, kinds[slot.index].unwrap_or(0))
                     {
                         kinds[slot.index] = Some(0);
@@ -315,23 +324,6 @@ fn plan(
             break;
         }
     }
-    // Memory-backed globals still need a proper global owner; keep them boxed
-    // for now so large arrays never get boxed element by element.
-    for (block, live_block) in function.blocks.iter().zip(live) {
-        if !*live_block {
-            continue;
-        }
-        for instruction in &block.instructions {
-            for arg in instruction.operands() {
-                if let Arg::Slot(slot) = arg
-                    && slot.global
-                    && is_memory(types, kinds[slot.index].unwrap_or(0))
-                {
-                    kinds[slot.index] = Some(0);
-                }
-            }
-        }
-    }
     // Address values always use the pointer representation.
     for block in &function.blocks {
         for instruction in &block.instructions {
@@ -341,11 +333,6 @@ fn plan(
             {
                 kinds[target.index] = Some(NATIVE_POINTER);
             }
-        }
-    }
-    for kind in kinds.iter_mut() {
-        if is_aggregate(kind.unwrap_or(0)) {
-            *kind = Some(0);
         }
     }
     kinds.into_iter().map(|ty| ty.unwrap_or(0)).collect()
@@ -376,7 +363,7 @@ pub(super) fn plan_program(
     types: &TypeTable,
 ) -> (Vec<Vec<u32>>, Vec<u32>) {
     let shared = shared_globals(functions, live);
-    let by_value = |ty: u32| native_scalar(ty);
+    let by_value = |ty: u32| native_scalar(ty) || is_record(types, ty);
     let mut parameters: Vec<Vec<u32>> = functions
         .iter()
         .map(|f| f.arg_types.iter().map(|&ty| if by_value(ty) { ty } else { 0 }).collect())
