@@ -488,11 +488,10 @@ impl Parser {
             }
         } else if self.eat_word("range") {
             self.range(declared)?
-        } else if declared.is_some() {
-            // A `[...]` is an array literal; a numeric range needs `range`.
-            return self.error("an element type needs `range [start, end)`");
         } else {
-            Iter::Array(self.expr(0)?)
+            // `[...]` is an array literal: `for int i in [1, 5]` walks two
+            // elements, while `for i in range [1, 5)` walks a numeric range.
+            Iter::Array(self.expr(0)?, declared)
         };
         self.open("for", pos)?;
         let body = self.body()?;
@@ -976,7 +975,7 @@ impl Parser {
             let iter = Box::new(if self.eat_word("range") {
                 self.range(None)?
             } else {
-                Iter::Array(self.expression(0, true)?)
+                Iter::Array(self.expression(0, true)?, None)
             });
             self.lines();
             let filter = if self.eat_word("if") {

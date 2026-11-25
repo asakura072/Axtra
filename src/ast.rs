@@ -89,7 +89,8 @@ pub struct Function {
 
 #[derive(Clone, Debug)]
 pub enum Iter {
-    Array(Expr),
+    /// Array iteration, with an optional element type (`for int x in [...]`).
+    Array(Expr, Option<TypeName>),
     Range {
         /// `for u64 i in [0, 10)` pins the counter type explicitly.
         ty: Option<TypeName>,

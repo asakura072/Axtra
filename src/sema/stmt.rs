@@ -620,6 +620,21 @@ impl Compiler {
         if got.ty == Ty::Void {
             return Err(Error::new(pos, "a procedure cannot initialize a variable"));
         }
+        // A literal that names its own type (`1000u16`) must agree with the
+        // declared type instead of being silently narrowed.
+        if let (Some(declared), Some(expr)) = (&ty, &d.value)
+            && let Some(tagged) = part_suffix(expr)
+            && tagged.nominal() != declared.nominal()
+        {
+            return Err(Error::new(
+                expr.pos,
+                format!(
+                    "cannot initialize {} with a {} literal",
+                    declared.describe(),
+                    tagged.describe()
+                ),
+            ));
+        }
         let declared = got.ty.nominal();
         self.bind_value(
             l,
@@ -1051,14 +1066,50 @@ impl Compiler {
         let exit = l.block();
         let mut scope = env.clone();
         let (item, step): (Value, Option<LoopStep>) = match iter {
-            Iter::Array(expr) => {
-                let array = self.expression(l, env, expr, None)?;
+            Iter::Array(expr, spec) => {
+                let expected = match spec {
+                    Some(spec) => {
+                        let element = self.resolve_type(spec, env, pos, false)?;
+                        Some(Ty::Array(Box::new(element), None))
+                    }
+                    None => None,
+                };
+                let array = self.expression(l, env, expr, expected.as_ref())?;
                 let Ty::Array(elem, _) = array.ty else {
                     return Err(Error::new(
                         expr.pos,
                         "for expects an array, a range or an iterator",
                     ));
                 };
+                if let Some(Ty::Array(element, _)) = &expected {
+                    if element.nominal() != elem.nominal() {
+                        return Err(Error::new(
+                            expr.pos,
+                            format!(
+                                "the array holds {}, not {}",
+                                elem.describe(),
+                                element.describe()
+                            ),
+                        ));
+                    }
+                    // `for int i in [1u8, 2u8]` names two different types.
+                    if let E::Array(items) = &expr.kind {
+                        for item in items {
+                            if let Some(tagged) = part_suffix(item)
+                                && tagged.nominal() != element.nominal()
+                            {
+                                return Err(Error::new(
+                                    item.pos,
+                                    format!(
+                                        "the loop element is {}, but this element is {}",
+                                        element.describe(),
+                                        tagged.describe()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
                 let index = l.temp();
                 let zero = self.literal(l, env, INT_T, "0", pos)?;
                 let one = self.literal(l, env, INT_T, "1", pos)?;
@@ -1678,7 +1729,7 @@ fn part_suffix(e: &crate::ast::Expr) -> Option<Ty> {
         E::Number(raw) => super::expr::number_suffix(raw).map(|(_, ty)| ty),
         E::Group(inner) => part_suffix(inner),
         E::Unary(_, inner) => part_suffix(inner),
-        E::Cast(inner, _) => part_suffix(inner),
+        E::Cast(..) => None,
         _ => None,
     }
 }
