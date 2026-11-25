@@ -96,6 +96,9 @@ fn scalar(name: &str) -> Option<Ty> {
 struct Value {
     arg: Arg,
     ty: Ty,
+    /// The value was just allocated here and no binding refers to it, so it can
+    /// be stored without a defensive copy.
+    fresh: bool,
 }
 
 impl Value {
@@ -103,6 +106,14 @@ impl Value {
         Self {
             arg: arg.into(),
             ty,
+            fresh: false,
+        }
+    }
+    fn fresh(arg: impl Into<Arg>, ty: Ty) -> Self {
+        Self {
+            arg: arg.into(),
+            ty,
+            fresh: true,
         }
     }
     fn null() -> Self {
@@ -837,7 +848,7 @@ impl Compiler {
             Ty::Array(elem, size) => {
                 let zero = self.zero_value(l, env, elem, pos, active)?;
                 let array = Ty::Array(Box::new(zero.ty), *size);
-                Ok(l.value(
+                let value = l.value(
                     EMPTY,
                     [
                         size.map_or(u64::MAX, |n| n as u64).into(),
@@ -845,8 +856,9 @@ impl Compiler {
                         1.into(),
                     ],
                     "",
-                    array,
-                ))
+                    array.clone(),
+                );
+                Ok(Value::fresh(value.arg, array))
             }
             Ty::Record(name, args, known) => {
                 if !active.insert(name.clone()) {

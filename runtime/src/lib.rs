@@ -21,7 +21,6 @@ use number::{Number, Ratio};
 type Handle = u64;
 type FaultResult<T> = Result<T, Fault>;
 type ArrayParts<'a> = (&'a Rc<Vec<Handle>>, Option<usize>, Handle);
-const ARRAY_LIMIT: usize = 1_000_000;
 const FALSE_HANDLE: Handle = u64::MAX - 1;
 const TRUE_HANDLE: Handle = u64::MAX;
 
@@ -492,9 +491,6 @@ impl State {
     /// shared store is cloned once, then updated in place from then on.
     #[inline(never)]
     fn store_element(&mut self, array: Handle, at: usize, value: Handle) -> FaultResult<Handle> {
-        if at >= ARRAY_LIMIT {
-            return Err(Fault::new("IndexError", "array index is out of range"));
-        }
         let Some(index) = array.checked_sub(1).map(|i| i as usize) else {
             return Err(Fault::new("ValueError", "expected an array"));
         };
@@ -508,7 +504,9 @@ impl State {
             }) => (*bound, *zero, values.get(at).copied()),
             _ => return Err(Fault::new("ValueError", "expected an array")),
         };
-        if at >= bound.unwrap_or(ARRAY_LIMIT) {
+        if let Some(bound) = bound
+            && at >= bound
+        {
             return Err(Fault::new("IndexError", "array index is out of range"));
         }
         if current == Some(value) {
@@ -586,9 +584,6 @@ impl State {
         };
         let values = Rc::get_mut(values)
             .ok_or_else(|| Fault::new("ValueError", "array accumulator is shared"))?;
-        if values.len() >= ARRAY_LIMIT {
-            return Err(Fault::new("IndexError", "array exceeds the size limit"));
-        }
         values.push(value);
         Ok(0)
     }
@@ -948,9 +943,6 @@ impl State {
                     Some(a as usize)
                 };
                 let length = if c == 0 { 0 } else { bound.unwrap_or(0) };
-                if length > ARRAY_LIMIT {
-                    return Err(Fault::new("IndexError", "array exceeds the size limit"));
-                }
                 Ok(self.allocate(Value::Array {
                     values: Rc::new(vec![b; length]),
                     bound,

@@ -637,6 +637,9 @@ impl Compiler {
     /// Gives a stored aggregate its own handle so that a later in-place update
     /// of one binding cannot be observed through another binding.
     fn own(&self, l: &mut Lower, value: Value) -> Value {
+        if value.fresh {
+            return value;
+        }
         if matches!(value.ty, Ty::Array(..) | Ty::Record(..)) {
             l.value(COPY, [value.arg, 0.into(), 0.into()], "", value.ty)
         } else {
