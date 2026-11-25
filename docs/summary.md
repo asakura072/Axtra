@@ -80,14 +80,47 @@ for int i in [1, 5]            // 数组遍历，元素类型 int
 
 原因：写法一旦强制，就会牵出"返回值没有名称"等例外；规则不统一反而更混乱，因此恢复原状。
 
-## 六、示例与验证
+## 六、版本控制
+
+这一阶段开始时项目没有版本库，改动无法回滚——中途一次失败的重构只能靠对话记录逐条逆向恢复。之后补上了 git：
+
+| 步骤 | 内容 |
+| --- | --- |
+| 初始化 | `git init` 并首次提交；当时把目录里的二进制也带了进去（52 个文件，仓库 75 MB） |
+| 收紧范围 | 删除 `tests/axrt.lib`（13 MB）和全部 `.exe`，重建历史只留源码（38 个文件，仓库 0.15 MB） |
+| 纳入文档 | 更新 README 后，把 `README.md`、`README.en.md`、`docs/` 从 `.gitignore` 移出并提交 |
+
+当前提交历史（旧 → 新）：
+
+```
+02738c6  Axtra compiler source
+3dced4a  Remove array size limits and skip deep copy for freshly allocated arrays
+2692da7  Restore native array/record optimizations while keeping size-limit and copy fixes
+64b4292  Heap-back memory aggregates and drop per-element copies on array reads/writes
+a96d48d  Add literal type suffixes, typed for-ranges, and widened range inference
+de929f5  Require the range keyword for numeric ranges
+b12a048  Allow element types on array iteration and reject mismatched literal suffixes
+27f2903  Type whole array literals from a single annotated element
+3a19a89  Build the runtime for size in the default release profile
+85637d8  Add a runtime build against a freshly compiled std for smaller programs
+ea01cd6  Track the READMEs and the docs directory
+```
+
+约定：
+
+- 仓库只跟踪源码与文档；`target/`、`*.exe`、`*.lib`、`*.obj`、`.axc-*/` 等构建产物由 `.gitignore` 排除；
+- 每次改动前先提交，出问题用 `git reset --hard <提交>` 回到已知可用状态；
+- 文档与源码一起提交，避免文档落后于实现；
+- 需要反复试验的语法方案先单独提交，否决后可以整条提交回退（见上一节）。
+
+## 七、示例与验证
 
 - `examples/3x+1_test3.ax` 重写为**不使用数组和结构体**的版本：两个标量全局 + 标量返回，记录序列与 C 版本逐项一致；
 - 结构体版本保留在 `target/collatz-1s/3x+1_test3_struct.ax`；
 - `examples/stress/` 下新增 5 个大数组测试程序（定长/结构体/动态，含期望输出）；
 - 验证手段：`scripts/test.ps1`（6 个本机程序 + 26 条诊断）、`cargo test`（9 个单元测试）。
 
-## 七、现状与未完成
+## 八、现状与未完成
 
 已启用：原生标量/记录/数组、ABI、堆上大数组、无整体复制、数字后缀、range 类型规则、数组标注规则、体积优化。
 
