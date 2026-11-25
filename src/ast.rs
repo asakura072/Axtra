@@ -91,6 +91,8 @@ pub struct Function {
 pub enum Iter {
     Array(Expr),
     Range {
+        /// `for u64 i in [0, 10)` pins the counter type explicitly.
+        ty: Option<TypeName>,
         left: Expr,
         right: RangeEnd,
         step: Option<Expr>,
@@ -110,6 +112,15 @@ pub enum RangeEnd {
     Finite(Expr),
     Omitted,
     Infinity,
+}
+
+impl RangeEnd {
+    pub fn expr(&self) -> Option<&Expr> {
+        match self {
+            RangeEnd::Finite(e) => Some(e),
+            RangeEnd::Omitted | RangeEnd::Infinity => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

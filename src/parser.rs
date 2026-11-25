@@ -454,6 +454,11 @@ impl Parser {
 
     fn for_stmt(&mut self, pos: Pos) -> Result<StmtKind> {
         self.need_word("for")?;
+        let declared = if self.looks_typed() {
+            Some(self.ty()?)
+        } else {
+            None
+        };
         let name = self.name()?;
         self.need_word("in")?;
         let iter = if self.symbol("{") && self.word_at(1) == Some("var") {
@@ -482,7 +487,10 @@ impl Parser {
                 }),
             }
         } else if self.eat_word("range") {
-            self.range()?
+            self.range(declared)?
+        } else if declared.is_some() && (self.symbol("[") || self.symbol("(")) {
+            // `for u64 i in [1, 1000000]` is a range even without the keyword.
+            self.range(declared)?
         } else {
             Iter::Array(self.expr(0)?)
         };
@@ -492,7 +500,7 @@ impl Parser {
         Ok(StmtKind::For(name, Box::new(iter), body))
     }
 
-    fn range(&mut self) -> Result<Iter> {
+    fn range(&mut self, ty: Option<TypeName>) -> Result<Iter> {
         let left_open = self.eat("(");
         if !left_open {
             self.need("[")?;
@@ -516,6 +524,7 @@ impl Parser {
             self.need("]")?;
         }
         Ok(Iter::Range {
+            ty,
             left,
             right,
             step,
@@ -965,7 +974,7 @@ impl Parser {
             self.need_word("in")?;
             self.lines();
             let iter = Box::new(if self.eat_word("range") {
-                self.range()?
+                self.range(None)?
             } else {
                 Iter::Array(self.expression(0, true)?)
             });

@@ -1074,13 +1074,70 @@ impl Compiler {
                 (item, Some(LoopStep::Advance(index, one, INT_T)))
             }
             Iter::Range {
+                ty: spec,
                 left,
                 right,
                 step,
                 left_open,
                 right_open,
             } => {
-                let left = self.expression(l, env, left, None)?;
+                let declared = match spec {
+                    Some(spec) => Some(self.resolve_type(spec, env, pos, false)?),
+                    None => None,
+                };
+                if let Some(declared) = &declared
+                    && !declared.numeric()
+                {
+                    return Err(Error::new(pos, "a range counter must be numeric"));
+                }
+                // `[1, 100u8]` and `[1u8, 100u8]` both choose u8; two different
+                // suffixes are a type error.
+                let suffix = match &declared {
+                    Some(_) => None,
+                    None => {
+                        let mut found: Option<Ty> = None;
+                        for part in [Some(left), right.expr(), step.as_ref()] {
+                            let Some(part) = part else { continue };
+                            let Some(tagged) = part_suffix(part) else {
+                                continue;
+                            };
+                            match &found {
+                                Some(previous) if previous.code() != tagged.code() => {
+                                    return Err(Error::new(
+                                        pos,
+                                        "range endpoints and step need the same type",
+                                    ));
+                                }
+                                _ => found = Some(tagged),
+                            }
+                        }
+                        found
+                    }
+                };
+                // A literal that does not fit the `int` width widens the whole
+                // range, so `[0, 10000000000]` still runs.
+                let expected = declared.clone().or(suffix).or_else(|| {
+                    let mut real = false;
+                    let mut bits = 0;
+                    for part in [Some(left), right.expr(), step.as_ref()] {
+                        if let Some(part) = part {
+                            real |= part_is_real(part);
+                            bits = bits.max(part_bits(part));
+                        }
+                    }
+                    if real {
+                        Some(Ty::Scalar(R64))
+                    } else if bits > 32 {
+                        Some(Ty::Scalar(if bits > 64 { I128 } else { I64 }))
+                    } else {
+                        None
+                    }
+                });
+                let left = self.expression(l, env, left, expected.as_ref())?;
+                let left = match &expected {
+                    Some(expected) => self.convert(l, env, left, expected, pos, false)?,
+                    None => left,
+                };
                 let ty = left.ty.clone();
                 if !ty.numeric() {
                     return Err(Error::new(pos, "range endpoints must be numeric"));
@@ -1095,16 +1152,27 @@ impl Compiler {
                 } else {
                     self.literal(l, env, ty.clone(), "1", pos)?
                 };
-                if stride.ty.nominal() != ty.nominal()
-                    || right
-                        .as_ref()
-                        .is_some_and(|r| r.ty.nominal() != ty.nominal())
-                {
-                    return Err(Error::new(
-                        pos,
-                        "range endpoints and step need the same type",
-                    ));
+                // The endpoints widen to a common numeric type, so `[1, 1e10)`
+                // and `[0i32, n]` (n: i64) both work.
+                let mut common = ty.clone();
+                for part in right.iter().chain(std::iter::once(&stride)) {
+                    let Some(widened) = widen_numeric(&common, &part.ty) else {
+                        return Err(Error::new(
+                            pos,
+                            "range endpoints and step need the same type",
+                        ));
+                    };
+                    common = widened;
                 }
+                let (mut left, mut right, mut stride) = (left, right, stride);
+                if common.nominal() != ty.nominal() {
+                    left = self.convert(l, env, left, &common, pos, false)?;
+                    right = right
+                        .map(|part| self.convert(l, env, part, &common, pos, false))
+                        .transpose()?;
+                    stride = self.convert(l, env, stride, &common, pos, false)?;
+                }
+                let ty = common;
                 if fixed_integer(ty.code())
                     && !matches!(ty.code(), I128 | U128)
                     && let Some(right) = right
@@ -1601,4 +1669,119 @@ fn verify_loop(before: &Scope, after: &Scope, pos: Pos) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The type named by a literal suffix anywhere inside a range endpoint
+/// (`100u8`), looking through parentheses, unary operators and casts.
+fn part_suffix(e: &crate::ast::Expr) -> Option<Ty> {
+    match &e.kind {
+        E::Number(raw) => super::expr::number_suffix(raw).map(|(_, ty)| ty),
+        E::Group(inner) => part_suffix(inner),
+        E::Unary(_, inner) => part_suffix(inner),
+        E::Cast(inner, _) => part_suffix(inner),
+        _ => None,
+    }
+}
+
+/// The common numeric type of two range parts, widening as needed.
+fn widen_numeric(a: &Ty, b: &Ty) -> Option<Ty> {
+    let (ca, cb) = (a.code(), b.code());
+    if ca == cb {
+        return Some(Ty::Scalar(ca));
+    }
+    if matches!(ca, R32 | R64) || matches!(cb, R32 | R64) {
+        return Some(Ty::Scalar(if ca == R32 && cb == R32 { R32 } else { R64 }));
+    }
+    let bits = |code: u32| match code {
+        I8 | U8 => 8,
+        I16 | U16 => 16,
+        I32 | U32 => 32,
+        I64 | U64 => 64,
+        I128 | U128 => 128,
+        _ => 0,
+    };
+    let signed = |code: u32| matches!(code, I8 | I16 | I32 | I64 | I128);
+    let (ba, bb) = (bits(ca), bits(cb));
+    if ba == 0 || bb == 0 {
+        return None;
+    }
+    let code = if signed(ca) == signed(cb) {
+        let width = ba.max(bb);
+        if signed(ca) {
+            match width {
+                8 => I8,
+                16 => I16,
+                32 => I32,
+                64 => I64,
+                _ => I128,
+            }
+        } else {
+            match width {
+                8 => U8,
+                16 => U16,
+                32 => U32,
+                64 => U64,
+                _ => U128,
+            }
+        }
+    } else {
+        let signed_bits = if signed(ca) { ba } else { bb };
+        let unsigned_bits = if signed(ca) { bb } else { ba };
+        let width = if signed_bits > unsigned_bits {
+            signed_bits
+        } else {
+            signed_bits * 2
+        };
+        match width {
+            8 => I8,
+            16 => I16,
+            32 => I32,
+            64 => I64,
+            _ => I128,
+        }
+    };
+    Some(Ty::Scalar(code))
+}
+fn part_is_real(e: &crate::ast::Expr) -> bool {
+    match &e.kind {
+        E::Number(raw) => {
+            let body = super::expr::number_suffix(raw).map_or(raw.as_str(), |(body, _)| body);
+            body.contains('.') || body.contains(['e', 'E'])
+        }
+        E::Group(inner) => part_is_real(inner),
+        E::Unary(_, inner) => part_is_real(inner),
+        E::Cast(inner, _) => part_is_real(inner),
+        _ => false,
+    }
+}
+
+/// How many bits a range literal needs: 32 for `int`, 64 or 128 for larger
+/// values, 0 when the part is not a literal.
+fn part_bits(e: &crate::ast::Expr) -> u32 {
+    let raw = match &e.kind {
+        E::Number(raw) => raw,
+        E::Group(inner) => return part_bits(inner),
+        E::Unary(_, inner) => return part_bits(inner),
+        E::Cast(inner, _) => return part_bits(inner),
+        _ => return 0,
+    };
+    let body = super::expr::number_suffix(raw).map_or(raw.as_str(), |(body, _)| body);
+    if body.contains(['e', 'E']) {
+        return 128;
+    }
+    let (digits, radix) = if let Some(rest) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        (rest, 16)
+    } else if let Some(rest) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
+        (rest, 2)
+    } else if let Some(rest) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
+        (rest, 8)
+    } else {
+        (body, 10)
+    };
+    match u128::from_str_radix(digits, radix) {
+        Ok(value) if value <= i32::MAX as u128 => 32,
+        Ok(value) if value <= i64::MAX as u128 => 64,
+        Ok(_) => 128,
+        Err(_) => 0,
+    }
 }

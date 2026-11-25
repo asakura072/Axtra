@@ -91,12 +91,35 @@ impl Compiler {
 
         match &e.kind {
             E::Number(raw) => {
-                let real = validate_number(raw, pos)?;
-                let ty = expected
-                    .filter(|t| t.numeric() && (!real || !t.integer()))
-                    .cloned()
-                    .unwrap_or(Ty::Scalar(if real { R64 } else { I32 }));
-                self.literal(l, env, ty, raw, pos)
+                // A trailing type suffix pins the literal's type everywhere:
+                // `1000u16`, `3.14r32`, `0xFFu8`.
+                let (body, suffix) = match number_suffix(raw) {
+                    Some((body, ty)) => (body, Some(ty)),
+                    None => (raw.as_str(), None),
+                };
+                let real = validate_number(body, pos)?;
+                let ty = match suffix {
+                    Some(suffix) => {
+                        if real != matches!(suffix.code(), R32 | R64) {
+                            return Err(Error::new(
+                                pos,
+                                format!("literal {raw} does not match its type suffix"),
+                            ));
+                        }
+                        suffix
+                    }
+                    None => expected
+                        .filter(|t| t.numeric() && (!real || !t.integer()))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            Ty::Scalar(if real {
+                                R64
+                            } else {
+                                integer_literal_type(body).unwrap_or(I32)
+                            })
+                        }),
+                };
+                self.literal(l, env, ty, body, pos)
             }
             E::Text(t) => self.template(l, env, &pieces(t, pos)?, pos),
             E::Char(c) => self.literal(l, env, Ty::Scalar(CHAR), &c.to_string(), pos),
@@ -141,11 +164,11 @@ impl Compiler {
                     self.global_access.insert(var.slot, name.clone());
                 }
                 self.warnings[var.warning].used = true;
-                // Scalars are snapshotted so a later write to the variable
-                // cannot change a value that is still in use. Aggregates are
-                // memory-backed and can be large, so they are read in place and
-                // copied only where ownership actually requires it.
-                if matches!(var.ty, Ty::Array(..) | Ty::Record(..)) {
+                // Scalars and records are snapshotted so a later write to the
+                // variable cannot change a value that is still in use. Arrays
+                // are memory-backed and can be very large, so they are read in
+                // place and copied only where ownership requires it.
+                if matches!(var.ty, Ty::Array(..)) {
                     return Ok(Value::new(var.slot, var.ty.clone()));
                 }
                 let snapshot = l.temp();
@@ -1546,7 +1569,58 @@ fn division_syntax(e: &Expr) -> bool {
     }
 }
 
+/// The narrowest signed integer type that holds an integer literal, so a plain
+/// literal stays `int` (i32) until it needs more room.
+fn integer_literal_type(text: &str) -> Option<u32> {
+    let (digits, radix) = if let Some(rest) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))
+    {
+        (rest, 16)
+    } else if let Some(rest) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+        (rest, 2)
+    } else if let Some(rest) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O")) {
+        (rest, 8)
+    } else {
+        (text, 10)
+    };
+    let value = u128::from_str_radix(digits, radix).ok()?;
+    Some(if value <= i32::MAX as u128 {
+        I32
+    } else if value <= i64::MAX as u128 {
+        I64
+    } else {
+        I128
+    })
+}
+
+/// Splits a trailing type suffix such as the `u8` in `1000u8` or the `r32` in
+/// `3.14r32`. The suffix is part of the literal token, so the numeric body is
+/// what the value parser sees.
+pub(super) fn number_suffix(raw: &str) -> Option<(&str, Ty)> {
+    const SUFFIXES: [(&str, u32); 10] = [
+        ("u16", U16),
+        ("u32", U32),
+        ("u64", U64),
+        ("i16", I16),
+        ("i32", I32),
+        ("i64", I64),
+        ("u8", U8),
+        ("i8", I8),
+        ("r32", R32),
+        ("r64", R64),
+    ];
+    for (text, code) in SUFFIXES {
+        if let Some(body) = raw.strip_suffix(text)
+            && body.chars().any(|c| c.is_ascii_digit())
+            && !body.ends_with(['e', 'E'])
+        {
+            return Some((body, Ty::Scalar(code)));
+        }
+    }
+    None
+}
+
 pub(super) fn validate_number(raw: &str, pos: Pos) -> Result<bool> {
+    let raw = number_suffix(raw).map_or(raw, |(body, _)| body);
     let bad = || Error::new(pos, format!("invalid numeric literal {raw}"));
     if raw.contains('_') {
         let (body, _) = syntax::radix_literal(raw).ok_or_else(bad)?;
