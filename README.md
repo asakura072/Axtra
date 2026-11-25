@@ -412,7 +412,3 @@ Second line""")
 
 编译错误和警告会显示文件位置、源码行和标记。移动、泛型实例化、可选字段与块对齐等错误还会标出相关位置。字符串插值内的错误指向原源码中的表达式。
 
-## 仓库
-
-仓库只跟踪源码与文档，`target/`、`*.exe`、`*.lib`、`*.obj`、`.axc-*/` 等构建产物由 `.gitignore` 排除。每次改动前先提交一次，出问题可以用 `git reset --hard <提交>` 回到已知可用状态。阶段性变化见 [docs/summary.md](docs/summary.md)，后端设计见 [docs/native-backend.md](docs/native-backend.md)。
-

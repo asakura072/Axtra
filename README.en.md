@@ -408,7 +408,3 @@ The implementation covers single-file projects. Prebuilt files and system librar
 The script compiles and runs native programs, checks their results, and verifies diagnostics for type errors, invalid moves, access to absent optional fields, and misaligned block endings.
 
 Errors and warnings show the file location, source line, and a marker. Diagnostics for moves, generic instantiation, optional fields, and block alignment also point to related locations. Errors in string interpolation point to the expression in the original source.
-
-## Repository
-
-The repository tracks sources and documentation only; `target/`, `*.exe`, `*.lib`, `*.obj`, and `.axc-*/` are excluded by `.gitignore`. Commit before each change so `git reset --hard <commit>` can return to a known-good state. See [docs/summary.md](docs/summary.md) for the staged changes and [docs/native-backend.md](docs/native-backend.md) for the backend design.
