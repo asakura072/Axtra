@@ -402,6 +402,13 @@ pub(super) fn plan_program(
                 .zip(blocks)
                 .filter(|(_, live)| **live)
                 .all(|(block, _)| match block.end {
+                    // A literal return keeps the native result: the emitter
+                    // writes the constant in the result's integer type.
+                    End::Return(Arg::Const(_))
+                        if fixed_integer(native) || matches!(native, BOOL | CHAR) =>
+                    {
+                        true
+                    }
                     End::Return(Arg::Slot(slot)) if !slot.global => {
                         plans[function.id][slot.index] == native
                     }

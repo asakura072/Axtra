@@ -709,10 +709,11 @@ impl Writer {
                 }
                 End::Return(arg) => {
                     let native = self.native_results[function.id];
-                    let result = if native == 0 {
-                        self.load(*arg)
-                    } else {
-                        self.load_native(*arg)
+                    let result = match (native, arg) {
+                        // A literal result is materialised in the native type.
+                        (native, Arg::Const(value)) if native != 0 => format!("{value}"),
+                        (0, arg) => self.load(*arg),
+                        (_, arg) => self.load_native(*arg),
                     };
                     if needs_runtime {
                         let symbol = if self.addressed {
