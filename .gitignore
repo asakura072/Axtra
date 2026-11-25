@@ -9,6 +9,3 @@
 *.o
 /examples/3x+1
 .axc-*/
-/README.md
-/README.en.md
-/docs/
