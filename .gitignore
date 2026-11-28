@@ -1,5 +1,19 @@
-/target/
-/build/target-archive/
+# Ignore new files and directories at the root unless explicitly allowed.
+/*
+!/.gitignore
+!/Cargo.lock
+!/Cargo.toml
+!/LICENSE
+!/README.md
+!/README.en.md
+!/build.rs
+!/ax/
+!/docs/
+!/runtime/
+!/scripts/
+!/src/
+
+# Build artifacts inside project directories.
 *.exe
 *.pdb
 *.lib
@@ -9,24 +23,3 @@
 *.a
 *.o
 .axc-*/
-
-# Local tests, examples, and their generated programs.
-/tests/
-/examples/
-/3x+1_test3.ax
-/prime.ax
-/print.ax
-/print.c
-/print_msvc.c
-/test*.ax
-/*.wasm
-/3x+1
-/3x+1_3
-/3x+1_test3
-/prime
-/print
-/print_msvc
-/printc
-/printc_3
-/test
-/test2
