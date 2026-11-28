@@ -1,7 +1,0 @@
-var i64 a[1000000]
-
-for i in range [0, 1000000)
-	a[i] = i + 1
-end for
-
-println("{a}")

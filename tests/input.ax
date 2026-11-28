@@ -1,5 +1,0 @@
-var int age = input("Age: {{}}")
-print("Size for {age}: ")
-var real width, height = input("{{}}{{}}")
-println(" => {age}, {width:.2r}, {height:.2r}")
-
