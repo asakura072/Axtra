@@ -1,4 +1,4 @@
-param([string]$Compiler)
+param([string]$Compiler, [string]$Interpreter)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -8,20 +8,36 @@ try {
         cargo build --locked --workspace
         if ($LASTEXITCODE -ne 0) { throw 'Compiler build failed.' }
         $Compiler = if ($IsWindows) { 'target/debug/axc.exe' } else { 'target/debug/axc' }
+        if (-not $Interpreter) {
+            $Interpreter = if ($IsWindows) { 'target/debug/axtra.exe' } else { 'target/debug/axtra' }
+        }
     }
     $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
-    $directory = Join-Path $root 'target/e2e'
+    if ($Interpreter) { $Interpreter = (Resolve-Path -LiteralPath $Interpreter).Path }
+    $relativeDirectory = 'target/build/e2e'
+    $directory = Join-Path $root $relativeDirectory
     New-Item -ItemType Directory -Force -Path $directory | Out-Null
     $suffix = if ($IsWindows) { '.exe' } else { '' }
 
-    function Assert-Program([string]$Name, [string]$Fixture, [string[]]$Expected, [string]$InputLine) {
+    function Assert-Program([string]$Name, [string]$Fixture, [string[]]$Expected, [string]$InputLine, [string[]]$ProgramArgs = @()) {
         $source = Join-Path $directory "$Name.ax"
         $binary = Join-Path $directory "$Name$suffix"
         Copy-Item -LiteralPath $Fixture -Destination $source
         & $Compiler $source
         if ($LASTEXITCODE -ne 0) { throw "Compilation failed for $Name." }
-        $actual = if ($InputLine) { $InputLine | & $binary } else { & $binary }
-        if ($LASTEXITCODE -ne 0) { throw "Execution failed for $Name." }
+        Push-Location -LiteralPath $directory
+        try {
+            $actual = if ($InputLine) { $InputLine | & $binary @ProgramArgs } else { & $binary @ProgramArgs }
+            if ($LASTEXITCODE -ne 0) { throw "Execution failed for $Name. Output: $($actual -join ' | ')" }
+            if ($Interpreter) {
+                $interpreted = if ($InputLine) { $InputLine | & $Interpreter $source @ProgramArgs } else { & $Interpreter $source @ProgramArgs }
+                if ($LASTEXITCODE -ne 0 -or ($interpreted -join [char]10) -cne ($Expected -join [char]10)) {
+                    throw "Interpreter failed for $Name. Expected $($Expected -join ' | '). Actual $($interpreted -join ' | ')."
+                }
+            }
+        } finally {
+            Pop-Location
+        }
         if (($actual -join [char]10) -cne ($Expected -join [char]10)) {
             throw "Output mismatch for $Name. Expected $($Expected -join ' | '). Actual $($actual -join ' | ')."
         }
@@ -34,6 +50,12 @@ try {
         if ($LASTEXITCODE -eq 0 -or -not $diagnostic.Contains($Expected) -or
             $diagnostic -notmatch '(?m)^\s*-->' -or $diagnostic -notmatch '(?m)^\s*\|\s*\^') {
             throw "Expected diagnostic for $Name. Actual: $diagnostic"
+        }
+        if ($Interpreter) {
+            $interpreted = & $Interpreter $source 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or ($interpreted -creplace '^axtra:', 'axc:') -cne $diagnostic) {
+                throw "Interpreter diagnostic differs for $Name. Actual: $interpreted"
+            }
         }
     }
 
@@ -73,6 +95,7 @@ try {
         'after=0.666666'
         'wide-real=1.000000000000000000000000000000001'
         'raw \n text'
+        'dotted radix=2730.6875'
         'mixed comparisons=true:true:false:true:true'
         'mixed integers=18446744073709551614:3000000007:6148914691:340282366920938463463374607431768211456:false'
         'mixed precision=false:true:7.5:100000000000000000007:29/4:true'
@@ -81,8 +104,32 @@ try {
         'native division error=division by zero'
         'native shift error=invalid shift count'
         'nullable argument=4:null'
+        'native power=39:36893488147419103233:1'
+        'native power error=negative exponent for a fixed-width integer'
+        'quad=-2.625:-1.25:27.5625:true:true'
+        'quad division caught'
+        'integer power=-125:-1/125:0'
+        'decimal quotient and remainder=3.75:1.5:-1.5:1.5'
+        'decimal mixed radix=0.4125:5/16'
+        'decimal even=1.2:1.4:0'
+        'decimal terminating=0.125'
+        'decimal zero caught'
     )
     Assert-Program 'input' 'tests/input.ax' @('Age: Size for 31:  => 31, 1.25, 3.00') '31 1.25 3'
+    Assert-Program 'println' 'tests/println.ax' @('first', '', 'last')
+    Assert-Program 'format' 'tests/format.ax' @('raw {unknown_name} {{}}', '{value}=12')
+    Assert-Program 'output' 'tests/output.ax' @('line 界🙂', 'AB', 'CB', 'tail')
+    if ($IsWindows) {
+        Assert-Program 'system' 'tests/system-windows.ax' @('os', 'system API')
+    } elseif ($IsLinux) {
+        Assert-Program 'system' 'tests/system-linux.ax' @('os', 'system API')
+    } elseif ($IsMacOS) {
+        Assert-Program 'system' 'tests/system-macos.ax' @('os', 'system API')
+    }
+    if ($IsWindows -or $IsLinux -or $IsMacOS) {
+        Assert-Program 'system-target' 'tests/system-target.ax' @('system target')
+    }
+    Assert-Program 'boolean' 'tests/boolean.ax' @('true:false:false:true') 'True FALSE'
     Assert-Program 'aggregate' 'tests/aggregate.ax' @(
         'Counter(13): true, fill={ mark: "", n: 0 }'
         'fixed=2, sine=0'
@@ -96,6 +143,16 @@ try {
         'fio=true: hello'
     )
 
+    Assert-Program 'multi' 'tests/multi.ax' @(
+        'literal=hello:5:true'
+        'simultaneous=12:32'
+        'swap=32:12'
+        'call=hello:2:true:2'
+        'array swap=3:1'
+        'divmod=-3:-2:2:5/3:-3:-1.5'
+        'divmod zero'
+        'unchanged on failure=32:12'
+    )
     Assert-Program 'pointer' 'tests/pointer.ax' @(
         'scalar=10:15:true:true'
         'casts=25:true'
@@ -110,10 +167,54 @@ try {
         'cast multiplication=6'
     )
 
+    Assert-Program 'cli' 'tests/cli.ax' @(
+        'process=a b.txt:explicit output.txt:a b.out:true:255:-42:true:7:a b.txt'
+        'copy=null, item=31'
+        'names=2:0:0:1:2:404:Ada:Red'
+        'shadow=6:0'
+        'explicit=-data.txt:-data.out:3:1:false:false'
+        'invalid=invalid value for max_count: "256"'
+        'duplicate=option --verbose was supplied more than once'
+        'assertion caught'
+    ) -ProgramArgs @('a b.txt','-o','explicit output.txt','--max-count=255','-d','-42','-v')
+
+    $cli = Join-Path $directory "cli$suffix"
+    $helpText = & $cli --help
+    if ($LASTEXITCODE -ne 0 -or $helpText[0] -cne 'Usage: cli <input> [options]') {
+        throw 'CLI help failed without a positional argument.'
+    }
+    $joinedHelp = $helpText -join [char]10
+    foreach ($option in '-o, --output', '--max-count', '--item-31', '-d, --delta', '-v, --verbose', '-h, --help') {
+        if (-not $joinedHelp.Contains($option)) { throw "Missing CLI help for $option." }
+    }
+    $shortHelp = & $cli -h
+    if ($LASTEXITCODE -ne 0 -or ($shortHelp -join [char]10) -cne $joinedHelp) {
+        throw 'Short CLI help differs from --help.'
+    }
+    $positionalHelp = & $cli '--' '--help'
+    if ($LASTEXITCODE -ne 0 -or $positionalHelp[0] -cnotlike 'process=--help:--help.out:*') {
+        throw 'CLI help after -- was not interpreted as an input path.'
+    }
+
+    $missing = & $cli --verbose 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0 -or $missing -notmatch 'ArgumentError: missing required argument input') {
+        throw "Missing CLI argument diagnostic failed: $missing"
+    }
+
+    Assert-Program 'stdlib' 'tests/stdlib.ax' @(
+        'duration seconds'
+        'math and layout'
+        'file and streams'
+        'tcp and udp'
+        'process and environment'
+        'worker fault'
+        'threads and sync'
+    )
+
     $outputSource = Join-Path $directory "output-source$suffix"
     $outputCode = 'println("custom output ready")'
     Set-Content -LiteralPath $outputSource -Value $outputCode -Encoding utf8
-    $relativeOutput = 'target/e2e/custom output/tools/smoke.bin'
+    $relativeOutput = "$relativeDirectory/custom output/tools/smoke.bin"
     & $Compiler $outputSource -o $relativeOutput
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$relativeOutput$suffix" -PathType Leaf)) {
         throw 'Relative output path or automatic executable suffix failed.'
@@ -189,6 +290,7 @@ end if'
 end def
 def main()
     emit()
+    println()
     println("{{}}")
 end def'
             & $standaloneCompiler $smallSource -O0
@@ -203,7 +305,7 @@ end def'
             try {
                 $actual = $process.StandardOutput.ReadToEnd()
                 $process.WaitForExit()
-                $expected = "Hi 你好 🙂" + [char]10 + '{}' + [char]10
+                $expected = "Hi 你好 🙂" + [char]10 + [char]10 + '{}' + [char]10
                 if ($process.ExitCode -ne 0 -or $actual -cne $expected) {
                     throw 'Redirected literal output did not preserve UTF-8 and newlines.'
                 }
@@ -216,6 +318,12 @@ end def'
     }
 
     Assert-Diagnostic 'mixed_nonnumeric' ('i32 a = 4', 'val b = "five"', 'println("{a + b}")' -join [char]10) 'mixed types i32 and str'
+    Assert-Diagnostic 'system_missing_use' 'val _pid = winapi.kernel32.GetCurrentProcessId()' 'requires use'
+    if ($IsWindows) {
+        Assert-Diagnostic 'system_wrong_target' 'use lxapi.libc.gettid' 'unavailable for the windows target'
+        Assert-Diagnostic 'system_shadowed_os' ('val os = "windows"', 'if os == "linux"', '    use lxapi.libc.gettid', 'end if' -join [char]10) 'unavailable for the windows target'
+        Assert-Diagnostic 'system_raw_pointer' ('use winapi.kernel32.QueryPerformanceCounter', 'val _read = QueryPerformanceCounter(null)' -join [char]10) 'requires an unsafe block'
+    }
     Assert-Diagnostic 'move' ('var a = "text"', 'val mv b = a', 'println("{a}")' -join [char]10) 'a was moved'
     Assert-Diagnostic 'no_precision' 'Decimal x = 1/3' 'Decimal requires a preceding prec'
     Assert-Diagnostic 'real_context' 'var n = 3.0 / 4.0' 'needs an expected result type'
@@ -244,7 +352,12 @@ println("{combine("a", "b")}")' 'while instantiating combine'
     Assert-Diagnostic 'unbounded_comprehension' 'var _values = {n in range [0,) | n}' 'array comprehensions require a finite range'
     Assert-Diagnostic 'comprehension_scope' 'var _values = {n in range [0, 1] | n}
 println("{n}")' 'unknown variable n'
-    Assert-Diagnostic 'comprehension_filter_type' 'var _values = {n in (1, 2) if n | n}' 'expected bool'
+    Assert-Diagnostic 'comprehension_filter_type' 'var _values = {n in [1, 2] if n | n}' 'expected bool'
+    Assert-Diagnostic 'stored_multi' 'val data = ("hello", 5, true)' 'multiple values require'
+    Assert-Diagnostic 'multi_arity' 'val (a, b) = (1, 2, 3)' 'expected 2 values, got 3'
+    Assert-Diagnostic 'multi_immutable' ('val (a, b) = (1, 2)', '(a, b) = (2, 1)' -join [char]10) 'a is immutable'
+    Assert-Diagnostic 'multi_result_arity' ('def (int, bool) broken()', '    ((1, true, 3))', 'end def' -join [char]10) 'expected 2 values, got 3'
+    Assert-Diagnostic 'multi_result_scalar' 'val result = divmod(7, 2)' 'multiple return values must be received together'
 
     Assert-Diagnostic 'safe_dereference' ('var i32 n = 1', 'var p = &n', 'println("{*p}")' -join [char]10) 'requires an unsafe block'
     Assert-Diagnostic 'safe_offset' ('var i32 n = 1', 'var p = &n', 'var _q = p + 1' -join [char]10) 'requires an unsafe block'
@@ -263,7 +376,131 @@ unsafe
 end unsafe
 *p = 3' 'requires an unsafe block'
 
-    Write-Output '6 native programs, 26 compiler diagnostics, and output path, runtime-free, literal output, and dead-code checks passed.'
+    Assert-Diagnostic 'legacy_dot' 'val _x = std..math..sin(0)' 'use . for namespace and member access'
+    Assert-Diagnostic 'duplicate_import' ('use std.math.sin', 'use std.math.sin' -join [char]10) 'duplicate name sin in this scope'
+    Assert-Diagnostic 'import_conflict' ('use std.math.sin as sine', 'val sine = 1' -join [char]10) 'duplicate name sine in this scope'
+    Assert-Diagnostic 'reserved_std' 'val std = 1' 'std is a reserved name'
+    Assert-Diagnostic 'bad_cli_schema' ('ProgramArgs =', '    flag alpha', '        short "x"', '    end flag', '    flag beta', '        short "x"', '    end flag', 'end' -join [char]10) 'duplicate short option -x'
+    Assert-Diagnostic 'cli_needs_schema' 'val _a = parse_args()' 'parse_args expects a named CLI configuration'
+    Assert-Diagnostic 'thread_global_access' 'val u64 global = 1
+def u64 worker()
+    (global)
+end def
+val _worker = tspawn(worker)' 'a thread entry or its callees access file-scope variables'
+    Assert-Diagnostic 'layout_unknown_field' 'struct Pair
+    u32 size
+end struct
+val _bytes = offset_of(Pair, missing)' 'unknown field missing'
+
+    Write-Output 'Native programs, compiler diagnostics, system API imports, and compiler CLI checks passed.'
+    if ($Interpreter) {
+        $standalone = Join-Path $directory 'standalone-axtra'
+        New-Item -ItemType Directory -Force -Path $standalone | Out-Null
+        $runner = Join-Path $standalone "axtra$suffix"
+        Copy-Item -LiteralPath $Interpreter -Destination $runner -Force
+        $source = Join-Path $standalone 'direct.ax'
+        Set-Content -LiteralPath $source -Encoding utf8 -Value 'val i32 n = 7
+println("{n + 1}")
+exit(n)'
+        $toolPath = $env:PATH
+        Push-Location -LiteralPath $standalone
+        try {
+            $env:PATH = $standalone
+            $direct = & $runner $source
+            if ($LASTEXITCODE -ne 7 -or $direct -cne '8') {
+                throw 'Standalone interpreter output or exit code differs.'
+            }
+        } finally {
+            $env:PATH = $toolPath
+            Pop-Location
+        }
+        if (@(Get-ChildItem -LiteralPath $standalone -Force -Name | Where-Object { $_ -ne "axtra$suffix" -and $_ -ne 'direct.ax' }).Count) {
+            throw 'Interpreter left an output file alongside the source.'
+        }
+        $scriptHelp = & $Interpreter (Join-Path $directory 'cli.ax') --help
+        if ($LASTEXITCODE -ne 0 -or ($scriptHelp -join [char]10) -cne $joinedHelp) {
+            throw 'Interpreter did not pass --help through to the program.'
+        }
+        $command = & $Interpreter -c 'println("{args()[0]}")' '--script-option'
+        if ($LASTEXITCODE -ne 0 -or $command -cne '--script-option') {
+            throw 'Interpreter -c did not execute source or forward arguments.'
+        }
+        $stdin = 'println("piped source")' | & $Interpreter -
+        if ($LASTEXITCODE -ne 0 -or $stdin -cne 'piped source') { throw 'Interpreter - failed.' }
+        $stdin = 'println("implicit source")' | & $Interpreter
+        if ($LASTEXITCODE -ne 0 -or $stdin -cne 'implicit source') { throw 'Implicit stdin source failed.' }
+        $help = & $Interpreter -h | Out-String
+        if ($LASTEXITCODE -ne 0 -or $help -cnotmatch '^Usage: axtra ' -or $help -notmatch '-c code') {
+            throw 'Interpreter help is missing the axtra command or its options.'
+        }
+        $version = & $Interpreter -V
+        if ($LASTEXITCODE -ne 0 -or $version -cnotmatch '^axtra \d+\.\d+\.\d+') {
+            throw "Interpreter version did not identify axtra. Actual: $version"
+        }
+        $promptSource = Join-Path $directory 'output-prompt.ax'
+        Set-Content -LiteralPath $promptSource -Encoding utf8 -Value 'val answer = input("ready{{}}")
+print("again")
+val next = io.read_line("stdin")
+println("{answer}:{next}")'
+        $promptBinary = Join-Path $directory "output-prompt$suffix"
+        & $Compiler $promptSource -o $promptBinary
+        if ($LASTEXITCODE) { throw 'Output prompt compilation failed.' }
+        foreach ($promptRunner in $promptBinary, $Interpreter) {
+            $start = [Diagnostics.ProcessStartInfo]::new($promptRunner)
+            if ($promptRunner -eq $Interpreter) { $start.ArgumentList.Add($promptSource) }
+            $start.UseShellExecute = $false
+            $start.RedirectStandardInput = $true
+            $start.RedirectStandardOutput = $true
+            $process = [Diagnostics.Process]::Start($start)
+            try {
+                foreach ($word in 'ready', 'again') {
+                    $chars = [char[]]::new(5)
+                    $task = $process.StandardOutput.ReadBlockAsync($chars, 0, $chars.Length)
+                    if (-not $task.Wait(5000) -or ($chars -join '') -cne $word) {
+                        throw "Missing prompt before input from $promptRunner."
+                    }
+                    $process.StandardInput.WriteLine('yes')
+                }
+                $process.StandardInput.Close()
+                if (-not $process.WaitForExit(5000) -or $process.ExitCode -ne 0 -or
+                    $process.StandardOutput.ReadLine() -cne 'yes:yes') {
+                    throw "Output prompt input did not finish for $promptRunner."
+                }
+            } finally {
+                if (-not $process.HasExited) { $process.Kill() }
+                $process.Dispose()
+            }
+        }
+        $repl = @(
+            'help'
+            'help()'
+            'println("once")'
+            'def int twice(int value)'
+            '    (value * 2)'
+            'end def'
+            'n += 1'
+            'var rejected = unknown_value'
+            'assert(false)'
+            'twice(n)'
+            'exit()'
+            'println("after exit")'
+        ) | & $Interpreter -i -c 'var n = 6' 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0 -or ([regex]::Matches($repl, 'once')).Count -ne 1 -or
+            $repl -notmatch '\.\.\. ' -or $repl -notmatch '>>> 14' -or
+            $repl -notmatch 'unknown variable unknown_value' -or $repl -notmatch 'AssertionError' -or
+            ([regex]::Matches($repl, 'Enter exit or exit\(\)')).Count -ne 2 -or $repl -match 'after exit') {
+            throw "Interactive session did not retain state or recover from errors. Actual: $repl"
+        }
+        foreach ($quit in 'exit', 'exit(0)', 'exit(7)') {
+            $status = if ($quit -ceq 'exit(7)') { 7 } else { 0 }
+            $output = @($quit, 'println("after exit")') | & $Interpreter -i 2>&1 | Out-String
+            if ($LASTEXITCODE -ne $status -or $output -match 'after exit|error:') {
+                throw "Interactive $quit failed. Actual: $output"
+            }
+        }
+        Write-Output 'Interpreted programs, matching diagnostics, system APIs, standalone execution, and interpreter CLI checks passed.'
+        Write-Output 'Interactive state, multiline input, error recovery, -c, -i, -h, and piped source passed.'
+    }
 } finally {
     Pop-Location
 }

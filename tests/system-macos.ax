@@ -1,0 +1,12 @@
+use posix.unistd
+use macapi.mach.mach_absolute_time
+use macapi.mach.uint64_t
+
+assert(getpid() as u64 == pcurrent_id())
+val uint64_t earlier = mach_absolute_time()
+assert(mach_absolute_time() as u64 >= earlier as u64)
+var u8 data[] = [111, 115, 10]
+unsafe
+    assert(write(1, &data[0] as const_void_ptr, 3) as isize == 3)
+end unsafe
+println("system API")

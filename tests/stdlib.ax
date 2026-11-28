@@ -1,0 +1,170 @@
+def u64 worker(u64 conduit)
+    send(conduit, "worker")
+    (19)
+end def
+
+def fail_in_worker()
+    assert(false)
+end def
+
+struct Pair
+    u8 first
+    u32 second
+end struct
+
+def main()
+    use std.math.pi as circle_pi
+    use math.e as euler
+    use std.math as numbers
+    assert(pi == 3.141592653589793 and e == 2.718281828459045)
+    assert(pi == circle_pi and e == euler)
+    if true
+        val pi = 4
+        val e = 5
+        assert(pi == 4 and e == 5)
+        assert(math.pi == circle_pi and math.e == euler)
+        if true
+            val math = { pi: 6, e: 7 }
+            assert(math.pi == 6 and math.e == 7)
+            assert(std.math.pi == circle_pi and std.math.e == euler)
+            assert(numbers.pi == circle_pi and numbers.e == euler)
+        end if
+    end if
+    val start = monotonic()
+    sleep(0.015)
+    sleep_until(now() - 1.0)
+    assert(elapsed(start) >= 0.015)
+    assert(utc_time(0.0) == "1970-01-01T00:00:00Z")
+    assert(timestamp(3.25) == 3.25)
+    try
+        sleep(-0.1)
+        assert(false)
+    except ValueError
+        println("duration seconds")
+    end try
+
+    val sin = 7
+    assert(sin == 7)
+    assert(math.sin(0) == 0)
+    if true
+        val math = { sin: 9 }
+        assert(math.sin == 9)
+        assert(std.math.sin(0) == 0)
+    end if
+    assert(math.trig.cosh(0) == 1)
+    assert(log(81, 3) == 4)
+    assert(sum([1, 2, 3]) == 6)
+    assert(mean([1, 2, 3]) == 2)
+    assert(median([9, 2, 6, 7]) == 6.5)
+    assert(variance([1, 3]) == 1)
+    assert(std.math.stats.std_dev([1, 3]) == 1)
+    assert(size_of(u32) == 4)
+    assert(size_of(r32) == 4)
+    assert(size_of(char) == 4)
+    assert(size_of(u8[4]) == 4)
+    assert(size_of(u8*) == size_of(usize))
+    val u8 elements[] = [21]
+    assert(size_of(elements[0]) == 1)
+    assert(align_of(Pair) == 4)
+    assert(offset_of(Pair, second) == 4)
+    assert(size_of(Pair) == 8)
+    println("math and layout")
+
+    val folder = "stdlib-io"
+    create_dirs(folder)
+    val path = file.join(folder, "bytes.bin")
+    val handle = fcreate(path)
+    fwrite_all(handle, [0, 128, 255])
+    assert(ftell(handle) == 3)
+    assert(fseek(handle, 0) == 0)
+    val data = fread(handle, 2)
+    assert(data.len() == 2 and data[0] == 0 and data[1] == 128)
+    val rest = fread_all(handle)
+    assert(rest.len() == 1 and rest[0] == 255)
+    fflush(handle)
+    fclose(handle)
+    try
+        fclose(handle)
+        assert(false)
+    except ResourceError
+        assert(true)
+    end try
+    assert(file.metadata(path).size == 3)
+    assert(is_file(path) and is_dir(folder))
+    assert(extension(path) == "bin" and filename(path) == "bytes.bin")
+    assert(read_dir(folder).len() == 1)
+    remove_file(path)
+    remove_dir(folder)
+    io.write_line("stdout", "file and streams")
+    flush("stdout")
+
+    val listener = tcp_listen("127.0.0.1:0")
+    val outgoing = tcp_connect(local_address(listener))
+    val incoming = accept(listener)
+    set_timeout(incoming, 0.5)
+    assert(nwrite(outgoing, [65]) == 1)
+    assert(net.read(incoming, 1)[0] == 65)
+    assert(remote_address(incoming) == local_address(outgoing))
+    shutdown(outgoing, "write")
+    assert(nread(incoming, 1).len() == 0)
+    net.close(outgoing)
+    nclose(incoming)
+    nclose(listener)
+    val source = udp_bind("127.0.0.1:0")
+    val destination = udp_bind("127.0.0.1:0")
+    set_timeout(destination, 0.5)
+    assert(send_to(source, [200], local_address(destination)) == 1)
+    val packet = recv_from(destination, 16)
+    assert(packet.data[0] == 200 and packet.address == local_address(source))
+    nclose(source)
+    nclose(destination)
+    assert(resolve("127.0.0.1").len() == 1)
+    println("tcp and udp")
+
+    set_env("AXTRA_STDLIB_TEST", "visible")
+    assert(env.get("AXTRA_STDLIB_TEST") == "visible")
+    assert(current_dir() != null and temp_dir() != null)
+    val child = pspawn("pwsh", ["-NoProfile", "-Command", "exit 7"])
+    assert(pcurrent_id() > 0)
+    assert(wait(child) == 7)
+    assert(exit_code(child) == 7)
+    pclose(child)
+    remove_env("AXTRA_STDLIB_TEST")
+    assert(get_env("AXTRA_STDLIB_TEST") == null)
+    println("process and environment")
+
+    val channel_id = channel()
+    assert(try_receive(channel_id) == null)
+    val thread_id = tspawn(worker, channel_id)
+    assert(receive(channel_id) == "worker")
+    assert(thread.join(thread_id) == 19)
+    close_channel(channel_id)
+    assert(receive(channel_id) == null)
+    close_sync(channel_id)
+    val failure = tspawn(fail_in_worker)
+    try
+        val _code = tjoin(failure)
+        assert(false)
+    except AssertionError
+        println("worker fault")
+    end try
+    val lock_id = mutex()
+    assert(try_lock(lock_id))
+    unlock(lock_id)
+    lock(lock_id)
+    unlock(lock_id)
+    close_sync(lock_id)
+    val readers = rwlock()
+    read_lock(readers)
+    unlock(readers)
+    write_lock(readers)
+    unlock(readers)
+    close_sync(readers)
+    val permits = semaphore(1)
+    acquire(permits)
+    release(permits)
+    close_sync(permits)
+    assert(tcurrent_id() > 0)
+    tyield()
+    println("threads and sync")
+end def

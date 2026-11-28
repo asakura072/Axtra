@@ -27,6 +27,7 @@ impl Compiler {
         match ty {
             Ty::Scalar(code @ (I8..=U128 | R32 | R64 | BOOL | CHAR)) => Ok(*code),
             Ty::Pointer(_) => Ok(NATIVE_POINTER),
+            Ty::System(kind) => self.native_type(&kind.representation(self), pos),
             _ => Err(Error::new(
                 pos,
                 format!("{} has no native pointer layout", ty.describe()),

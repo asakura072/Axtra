@@ -8,9 +8,16 @@ description = "The Axtra language compiler"
 unicode-width = "=0.2.2"
 
 [workspace]
-members = ["runtime"]
-default-members = [".", "runtime"]
+members = ["ax", "ax/runtime", "runtime"]
+default-members = [".", "ax", "runtime"]
 resolver = "3"
+
+[workspace.dependencies]
+num-bigint = "=0.5.1"
+num-integer = "=0.1.46"
+num-traits = "=0.2.19"
+rustc_apfloat = "=0.2.3"
+libc = "=0.2.189"
 
 [profile.release]
 strip = "debuginfo"

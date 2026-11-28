@@ -1,18 +1,28 @@
 #[path = "../../src/abi.rs"]
 mod abi;
+mod cli;
 mod fixed;
+#[cfg(feature = "interpreter")]
+pub mod interpreter;
 mod literal;
 mod number;
+mod output;
 mod pointer;
+mod standard;
+#[path = "../../src/system_apis.rs"]
+mod system_apis;
+mod system;
+#[cfg(windows)]
+mod windows_console;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io;
 use std::rc::Rc;
 
 use num_bigint::BigInt;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::{One, ToPrimitive, Zero};
 
 use abi::*;
 use fixed::Fixed;
@@ -36,6 +46,7 @@ enum Value {
     Bool(bool),
     Pointer(usize),
     Char(char),
+    Cli(Rc<cli::ParsedArgs>),
     Array {
         values: Rc<Vec<Handle>>,
         bound: Option<usize>,
@@ -104,21 +115,28 @@ struct State {
     regions: pointer::Regions,
     pending: Option<Fault>,
     input: VecDeque<String>,
+    process_args: cli::ProcessArgs,
+    cli_schemas: Option<std::collections::HashMap<(usize, usize), Rc<cli::Schema>>>,
+    byte_cache: std::cell::RefCell<Option<standard::ByteCache>>,
     booleans: Booleans,
 }
 
 struct RuntimeCell(std::cell::UnsafeCell<Option<State>>);
 
-// Axtra programs are single-threaded, so one global state replaces the
-// thread-local cell that used to cost a dynamic TLS lookup per operation.
+// The main thread owns this state. Spawned workers use independent states.
 unsafe impl Sync for RuntimeCell {}
 
 static RUNTIME: RuntimeCell = RuntimeCell(std::cell::UnsafeCell::new(None));
 
 #[inline(always)]
 fn runtime() -> &'static mut State {
-    // Single-threaded access; the reference never aliases another live one.
+    let worker = standard::worker_state();
+    // The main state belongs to the main thread. Each worker registers its
+    // own state before running any generated Axtra instructions.
     unsafe {
+        if let Some(state) = worker.as_mut() {
+            return state;
+        }
         let slot = &mut *RUNTIME.0.get();
         if slot.is_none() {
             *slot = Some(State::default());
@@ -212,6 +230,7 @@ impl State {
                     todo.extend(fields.iter().map(|(_, h)| *h).filter(|h| *h != 0))
                 }
                 Value::Enum { value, .. } if *value != 0 => todo.push(*value),
+                Value::Cli(args) => todo.extend(args.handles().filter(|h| *h != 0)),
                 _ => {}
             }
         }
@@ -224,6 +243,10 @@ impl State {
                     self.free.push(index);
                 }
             }
+        }
+        let cache = self.byte_cache.get_mut();
+        if cache.as_ref().is_some_and(standard::ByteCache::expired) {
+            *cache = None;
         }
     }
 
@@ -334,6 +357,12 @@ impl State {
                 return Err(Fault::new("ValueError", "a struct needs :? or to_str()"));
             }
             Value::Enum { value, .. } => self.display(*value, "")?,
+            Value::Cli(_) => {
+                return Err(Fault::new(
+                    "ValueError",
+                    "format the fields of a parsed argument result",
+                ));
+            }
             _ => unreachable!("scalar already formatted"),
         };
         Ok(text)
@@ -343,14 +372,10 @@ impl State {
         let (ty, prec) = number::context(context);
         let value = match ty {
             STR => Value::Text(text.into()),
-            BOOL => {
-                let b = match text {
-                    "true" | "1" => true,
-                    "false" | "0" => false,
-                    _ => return Err(Fault::new("ValueError", "expected true or false")),
-                };
-                Value::Bool(b)
-            }
+            BOOL => Value::Bool(
+                literal::boolean_text(text)
+                    .ok_or_else(|| Fault::new("ValueError", "expected true or false"))?,
+            ),
             CHAR => {
                 let mut chars = text.chars();
                 let c = chars
@@ -359,7 +384,7 @@ impl State {
                     .ok_or_else(|| Fault::new("ValueError", "expected one character"))?;
                 Value::Char(c)
             }
-            _ => Value::Number(number::coerce(number::read_ratio(text)?, ty, prec)?),
+            _ => Value::Number(number::read_number(text, ty, prec)?),
         };
         Ok(self.allocate(value))
     }
@@ -397,6 +422,10 @@ impl State {
                 .ok_or_else(|| Fault::new("ValueError", "value is not a Unicode scalar"))?;
             return Ok(self.allocate(Value::Char(c)));
         }
+        if ty == INTEGER && let Value::Number(Number::Exact(ratio, _)) = value {
+            let integer = ratio.trunc();
+            return Ok(self.allocate_integer(integer));
+        }
         Ok(self.allocate(Value::Number(number::cast(self.number(a)?, ty, prec)?)))
     }
 
@@ -408,7 +437,10 @@ impl State {
         if a == 0 || b == 0 {
             return Ok(0);
         }
-        let value = number::binary(op, self.number(a)?, self.number(b)?, ty, prec)?;
+        let value = match (self.value(a), self.value(b)) {
+            (Some(Value::Number(a)), Some(Value::Number(b))) => number::binary(op, a, b, ty, prec),
+            _ => number::binary(op, &self.number(a)?, &self.number(b)?, ty, prec),
+        }?;
         Ok(self.allocate(Value::Number(value)))
     }
 
@@ -582,6 +614,10 @@ impl State {
                 "expected a dynamic array accumulator",
             ));
         };
+        let cache = self.byte_cache.get_mut();
+        if cache.as_ref().is_some_and(|entry| entry.has_storage(values)) {
+            *cache = None;
+        }
         let values = Rc::get_mut(values)
             .ok_or_else(|| Fault::new("ValueError", "array accumulator is shared"))?;
         values.push(value);
@@ -596,11 +632,13 @@ impl State {
                 return Err(Fault::new("InputError", "invalid input pattern"));
             }
             let part = self.word(*id)?;
-            write_stdout(&part, false).map_err(|e| Fault::new("InputError", e.to_string()))?;
+            let error = |e: io::Error| Fault::new("InputError", e.to_string());
+            output::text(true, &part, false).map_err(error)?;
             if i as u64 == count {
                 break;
             }
             while self.input.is_empty() {
+                output::flush_pending().map_err(error)?;
                 let mut line = String::new();
                 let size = io::stdin()
                     .read_line(&mut line)
@@ -643,6 +681,13 @@ impl State {
             FLOOR => Unary(f64::floor),
             CEIL => Unary(f64::ceil),
             ROUND => Unary(f64::round),
+            SINH => Unary(f64::sinh),
+            COSH => Unary(f64::cosh),
+            TANH => Unary(f64::tanh),
+            TRUNC => Unary(f64::trunc),
+            LOG => Binary(f64::log),
+            LOG2 => Unary(f64::log2),
+            HYPOT => Binary(f64::hypot),
             POW => Binary(f64::powf),
             MIN => Binary(f64::min),
             MAX => Binary(f64::max),
@@ -702,6 +747,32 @@ impl State {
     ) -> FaultResult<Handle> {
         match OP {
             ADDRESS..=PTR_CAST => self.pointer_operation::<OP>(a, b, c, text),
+            CLI_PARSE => self.parse_cli::<false>(a, b, text),
+            CLI_PARSE_PROCESS => self.parse_cli::<true>(a, b, text),
+            CLI_GET => self.cli_get(a, b as usize, c),
+            CLI_DEFAULT => self.cli_default(a, b as usize, c),
+            ENV_ARGS => self.raw_args(),
+            STD_ASSERT => {
+                if !self.truth(a) {
+                    return Err(Fault::new("AssertionError", "assertion failed"));
+                }
+                Ok(0)
+            }
+            REPLACE_EXTENSION => {
+                let path = self.word(a)?;
+                let extension = self.word(b)?;
+                if extension.chars().any(std::path::is_separator) {
+                    return Err(Fault::new(
+                        "ValueError",
+                        "file extension cannot contain a path separator",
+                    ));
+                }
+                let mut path = std::path::PathBuf::from(path.as_ref());
+                if !path.set_extension(extension.as_ref()) {
+                    return Err(Fault::new("ValueError", "path has no file name"));
+                }
+                Ok(self.allocate(Value::Text(Rc::from(path.to_str().expect("UTF-8 path")))))
+            }
             INTEGER_LITERAL => {
                 let (digits, base) = literal::radix(text).expect("validated integer radix");
                 let value = BigInt::parse_bytes(digits.as_bytes(), base)
@@ -852,7 +923,7 @@ impl State {
                 };
                 Ok(self.allocate(Value::Text(formatted.into())))
             }
-            BOOL_LITERAL => Ok(self.allocate(Value::Bool(matches!(text, "true" | "1")))),
+            BOOL_LITERAL => Ok(self.allocate(Value::Bool(literal::boolean_text(text).unwrap_or(false)))),
             CHAR_LITERAL => Ok(self.allocate(Value::Char(
                 text.chars().next().expect("validated character literal"),
             ))),
@@ -866,7 +937,7 @@ impl State {
                 };
                 Ok(self.allocate(Value::Bool(result)))
             }
-            CHECK_NULL => Ok(self.allocate(Value::Bool((a == 0 || b == 0) == (text == "null==")))),
+            CHECK_NULL => Ok(self.allocate(Value::Bool((a == 0 && b == 0) == (text == "null==")))),
             COMPARE_FIXED | COMPARE_SCALAR => {
                 let order = if OP == COMPARE_FIXED {
                     self.compare_fixed(a, b)
@@ -906,6 +977,20 @@ impl State {
                     .map_err(str::to_owned)?;
                 Ok(self.allocate(Value::Number(Number::Fixed(result))))
             }
+            INTEGER_POW => {
+                if a == 0 || b == 0 {
+                    return Ok(0);
+                }
+                let power = Ratio::integer_power(self.exact_integer(a)?, self.exact_integer(b)?)?;
+                let ty = (c & 255) as u32;
+                // A nonintegral reciprocal from integer operands has numerator ±1.
+                let power = if ty == INTEGER && !power.den.is_one() {
+                    Ratio::int(0)
+                } else {
+                    power
+                };
+                Ok(self.allocate(Value::Number(Number::Exact(power, ty))))
+            }
             FORMAT_FIXED => {
                 let text = self.display_fixed(a)?;
                 Ok(self.allocate(Value::Text(text.into())))
@@ -936,6 +1021,19 @@ impl State {
                 Ok(self.allocate(Value::Number(value)))
             }
             BINARY => self.binary(text, a, b, c),
+            DIVMOD => {
+                if a == 0 || b == 0 {
+                    return Ok(self.std_record(&[("0", 0), ("1", 0)]));
+                }
+                let (ty, prec) = number::context(c);
+                let (q, r) = match (self.value(a), self.value(b)) {
+                    (Some(Value::Number(a)), Some(Value::Number(b))) => number::divmod(a, b, ty, prec),
+                    _ => number::divmod(&self.number(a)?, &self.number(b)?, ty, prec),
+                }?;
+                let q = self.allocate(Value::Number(q));
+                let r = self.allocate(Value::Number(r));
+                Ok(self.std_record(&[("0", q), ("1", r)]))
+            }
             EMPTY => {
                 let bound = if a == u64::MAX {
                     None
@@ -1052,6 +1150,7 @@ impl State {
             PRINT_LITERAL => write_output(text, false),
             INPUT => self.input(a, b),
             SIN..=MAX => self.math::<OP>(a, b),
+            SINH..=HOME_DIR => self.standard::<OP>(a, b, c),
             READ_TEXT..=EXISTS => self.fio::<OP>(a, b),
             RAISE => Err(Fault::new("ValueError", text)),
             CATCH => match self.pending.take() {
@@ -1087,19 +1186,8 @@ fn format_places(spec: &str) -> Option<u32> {
         .filter(|p| *p <= 10_000)
 }
 
-#[inline(never)]
-fn write_stdout(text: &str, newline: bool) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    (if newline {
-        writeln!(stdout, "{text}")
-    } else {
-        write!(stdout, "{text}")
-    })
-    .and_then(|()| stdout.flush())
-}
-
 fn write_output(text: &str, newline: bool) -> FaultResult<Handle> {
-    write_stdout(text, newline).map_err(|e| Fault::new("IoError", e.to_string()))?;
+    output::text(true, text, newline).map_err(|e| Fault::new("IoError", e.to_string()))?;
     Ok(0)
 }
 
@@ -1202,6 +1290,26 @@ macro_rules! export_runtime_entries {
 
 runtime_entries!(export_runtime_entries);
 
+macro_rules! export_native_math_entry {
+    (llvm($name:literal, $arity:literal)) => {};
+    (rust($symbol:ident, $function:ident, 1)) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $symbol(a: f64) -> f64 { a.$function() }
+    };
+    (rust($symbol:ident, $function:ident, 2)) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $symbol(a: f64, b: f64) -> f64 { a.$function(b) }
+    };
+}
+
+macro_rules! export_native_math {
+    ($($op:ident => $kind:ident($($args:tt)*),)*) => {
+        $(export_native_math_entry!($kind($($args)*));)*
+    };
+}
+
+native_math_entries!(export_native_math);
+
 type Operation = fn(&mut State, Handle, Handle, Handle, &str) -> FaultResult<Handle>;
 
 #[inline(never)]
@@ -1261,9 +1369,13 @@ pub extern "C" fn ax_matches(text: *const u8, size: u64) -> u32 {    let kind = 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ax_finish() -> i32 {
+    let flush = output::flush_pending();
     let s = runtime();
     if let Some(err) = s.pending.take() {
         eprintln!("{}: {}", err.kind, err.message);
+        1
+    } else if let Err(error) = flush {
+        eprintln!("IoError: {error}");
         1
     } else {
         0

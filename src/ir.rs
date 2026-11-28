@@ -5,13 +5,30 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::abi::*;
+use crate::system_apis::system_apis;
+
+macro_rules! declare_system_symbols {
+    ($($module:ident($platform:ident, $library:literal, $cfg:meta, $abi:literal, [$($link:tt)*]) {
+        types [$($type:ident),*];
+        $($id:literal $adapter:ident $name:ident($($arg:ident: $param:ident),*) -> $result:ident;)*
+    })*) => {
+        fn system_symbol(op: u32) -> Option<&'static str> {
+            match op {
+                $($($id => Some(stringify!($adapter)),)*)*
+                _ => None,
+            }
+        }
+    };
+}
+
+system_apis!(declare_system_symbols);
 
 macro_rules! declare_runtime_symbols {
     ($($op:ident => $entry:ident,)*) => {
         fn runtime_symbol(op: u32) -> &'static str {
             match op {
                 $($op => stringify!($entry),)*
-                _ => unreachable!("unknown runtime opcode {op}"),
+                _ => system_symbol(op).unwrap_or_else(|| unreachable!("unknown runtime opcode {op}")),
             }
         }
     };
@@ -45,6 +62,9 @@ impl From<u64> for Arg {
 }
 
 pub type BlockId = usize;
+
+/// Local slots use a distinct index range in semantic IR.
+pub const LOCAL_BASE: usize = 1 << 12;
 
 /// Identifies a value type in the emitted module. Scalar codes keep their ABI
 /// numbers; aggregates are interned above [`TYPE_AGGREGATE_BASE`].
@@ -165,6 +185,13 @@ pub enum Instr {
 }
 
 impl Instr {
+    fn worker(&self) -> Option<usize> {
+        match self {
+            Self::Op { op: TSPAWN, args: [Arg::Const(id), ..], .. } => Some(*id as usize),
+            _ => None,
+        }
+    }
+
     fn target(&self) -> Option<Slot> {
         match self {
             Self::Op { target, .. } | Self::Call { target, .. } | Self::Set(target, _) => {
@@ -198,6 +225,34 @@ impl Instr {
     }
 }
 
+pub(crate) fn thread_uses_globals(functions: &[Function], worker: usize) -> bool {
+    fn global(arg: Arg) -> bool {
+        matches!(arg, Arg::Slot(slot) | Arg::Frame(slot) if slot.global)
+    }
+
+    let mut pending = vec![worker];
+    let mut visited = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) { continue; }
+        for block in &functions[id].blocks {
+            for instruction in &block.instructions {
+                if instruction.target().is_some_and(|slot| slot.global)
+                    || instruction.operands().iter().copied().any(global)
+                {
+                    return true;
+                }
+                if let Instr::Call { fun, .. } = instruction {
+                    pending.push(*fun);
+                }
+            }
+            if matches!(block.end, End::Return(arg) | End::Branch(arg, ..) if global(arg)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn pure_operation(op: u32, args: &[Arg; 3], text: &str) -> bool {
     let fixed_integer = |context: Arg| {
         matches!(context, Arg::Const(bits)
@@ -211,7 +266,8 @@ pub fn pure_operation(op: u32, args: &[Arg; 3], text: &str) -> bool {
         | COMPARE_SCALAR | COMPARE_FIXED | REAL_LITERAL | REAL_ADD | REAL_SUB | REAL_MUL
         | REAL_DIV | REAL_REM | REAL_POW | REAL_NEG | COMPARE_REAL | INTEGER_LITERAL
         | INTEGER_ADD | INTEGER_SUB | INTEGER_MUL | INTEGER_AND | INTEGER_OR | INTEGER_XOR
-        | INTEGER_NEG | INTEGER_NOT | COMPARE_INTEGER => true,
+        | INTEGER_NEG | INTEGER_NOT | COMPARE_INTEGER | CLI_GET | CLI_DEFAULT
+        | LAYOUT_SIZE | LAYOUT_ALIGN | LAYOUT_OFFSET => true,
         BINARY => {
             matches!(
                 text,
@@ -279,7 +335,6 @@ impl Function {
     pub fn slot(&mut self, global: bool) -> Slot {
         // Globals keep low indices so a per-function local index can never
         // collide with one; locals start above the reserved range.
-        const LOCAL_BASE: usize = 1 << 12;
         let index = if global {
             self.globals += 1;
             self.globals - 1
@@ -351,6 +406,8 @@ struct Writer {
     slot_values: HashMap<Slot, String>,
     lines: String,
     strings: BTreeMap<String, usize>,
+    math_symbols: BTreeMap<&'static str, usize>,
+    integer_power_widths: BTreeSet<u32>,
     runtime_call_symbols: BTreeSet<&'static str>,
     value: usize,
     continuation: usize,
@@ -576,6 +633,33 @@ impl Writer {
                 match instr {
                     Instr::Op {
                         target,
+                        op: op @ (LAYOUT_SIZE | LAYOUT_ALIGN | LAYOUT_OFFSET),
+                        args: [Arg::Const(kind), Arg::Const(field), _],
+                        ..
+                    } => {
+                        if !used(*target) { continue; }
+                        let ty = match *kind as u32 {
+                            R32 => "float".to_owned(),
+                            CHAR => "i32".to_owned(),
+                            kind => self.type_of(kind),
+                        };
+                        let pointer = match *op {
+                            LAYOUT_SIZE => format!("getelementptr ({ty}, ptr null, i32 1)"),
+                            LAYOUT_ALIGN => format!("getelementptr ({{ i8, {ty} }}, ptr null, i32 0, i32 1)"),
+                            LAYOUT_OFFSET => format!("getelementptr ({ty}, ptr null, i32 0, i32 {field})"),
+                            _ => unreachable!(),
+                        };
+                        let value = format!("ptrtoint (ptr {pointer} to i64)");
+                        if self.native_kind((*target).into()) == U64 {
+                            self.store_native(*target, &value);
+                        } else {
+                            self.used_native_box = true;
+                            let boxed = self.result(format_args!("call i64 @ax_box_native(i64 {value}, i32 {U64})"));
+                            self.store(*target, &boxed);
+                        }
+                    }
+                    Instr::Op {
+                        target,
                         op,
                         args,
                         ty,
@@ -614,7 +698,10 @@ impl Writer {
                         catch,
                     } => {
 
-                        let [a, b, c] = args.map(|arg| self.load(arg));
+                        let [mut a, b, c] = args.map(|arg| self.load(arg));
+                        if let Some(id) = instr.worker() {
+                            a = format!("ptrtoint (ptr @ax_worker{id} to i64)");
+                        }
                         let text = self.string(text);
                         let symbol = runtime_symbol(*op);
                         self.runtime_call_symbols.insert(symbol);
@@ -744,6 +831,7 @@ impl Writer {
 pub struct Module {
     pub text: String,
     pub runtime: RuntimeKind,
+    pub runtime_symbols: BTreeSet<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -777,6 +865,9 @@ fn reachable(functions: &[Function], literal_output: RuntimeKind) -> (Vec<Vec<bo
             runtime = RuntimeKind::Full;
         }
         for instruction in &block.instructions {
+            if let Some(worker) = instruction.worker() {
+                pending.push((worker, 0));
+            }
             match instruction {
                 Instr::Op { op, catch, .. } => {
                     let needed = if *op == PRINT_LITERAL && *catch == Some(1) {
@@ -819,6 +910,7 @@ pub fn emit(
     types: &TypeTable,
     literal_output: RuntimeKind,
     optimize: bool,
+    wasi: bool,
 ) -> Module {
     let reads = optimize.then(|| {
         optimize::fold_branches(functions);
@@ -878,6 +970,32 @@ pub fn emit(
             writer.function(fun, live, runtime, reads.as_deref(), slots);
         }
     }
+    let workers: BTreeSet<_> = functions.iter().zip(&live_blocks)
+        .flat_map(|(fun, live)| fun.blocks.iter().zip(live))
+        .filter(|(_, live)| **live)
+        .flat_map(|(block, _)| block.instructions.iter().filter_map(Instr::worker))
+        .collect();
+    let mut unbox_worker_result = false;
+    for id in workers {
+        writeln!(writer.lines, "define internal i64 @ax_worker{id}(i64 %argument) {{").unwrap();
+        let argument = match writer.native_parameters[id].as_slice() {
+            [] => "",
+            [U64] => "i64 %argument",
+            [0] => {
+                writeln!(writer.lines, "  %boxed = call i64 @ax_box_native(i64 %argument, i32 {U64})").unwrap();
+                writer.used_native_box = true;
+                "i64 %boxed"
+            }
+            _ => unreachable!("unsupported worker ABI"),
+        };
+        writeln!(writer.lines, "  %value = call i64 @ax_f{id}({argument})").unwrap();
+        if writer.native_results[id] == U64 {
+            writer.lines.push_str("  ret i64 %value\n}\n");
+        } else {
+            writer.lines.push_str("  %raw = call i64 @ax_thread_result(i64 %value)\n  ret i64 %raw\n}\n");
+            unbox_worker_result = true;
+        }
+    }
     let mut output = String::from("; Axtra LLVM module\n");
     for (index, kind) in writer.native_globals.clone() {
         let ty = writer.type_of(kind);
@@ -900,18 +1018,41 @@ pub fn emit(
          declare ptr @ax_alloc_zeroed(i64)\n\n",
         );
     } else if runtime == RuntimeKind::WindowsOutput {
-        output.push_str("declare i32 @ax_windows_stdout(ptr, i64, ptr, i64)\n");
+        output.push_str("declare i32 @ax_windows_stdout(ptr, i64, ptr, i64)\ndeclare i32 @ax_windows_stdout_finish()\n");
     } else if runtime == RuntimeKind::LinuxOutput {
         output.push_str(include_str!("linux_stdout.ll"));
+    }
+    let takes_args = writer.runtime_call_symbols.contains("ax_cli_parse_process")
+        || writer.runtime_call_symbols.contains("ax_env_args");
+    let mut runtime_symbols = writer.runtime_call_symbols.clone();
+    if unbox_worker_result {
+        output.push_str("declare i64 @ax_thread_result(i64)\n");
+        runtime_symbols.insert("ax_thread_result");
+    }
+    if takes_args {
+        output.push_str("declare void @ax_init_args(i32, ptr)\n");
+        runtime_symbols.insert("ax_init_args");
     }
     for symbol in writer.runtime_call_symbols {
         writeln!(output, "declare i64 @{symbol}(i64, i64, i64, ptr, i64)").unwrap();
     }
+    for (symbol, arity) in writer.math_symbols {
+        let args = if arity == 1 { "double" } else { "double, double" };
+        writeln!(output, "declare double @{symbol}({args})").unwrap();
+        if !symbol.starts_with("llvm.") {
+            runtime_symbols.insert(symbol);
+        }
+    }
+    for bits in writer.integer_power_widths {
+        output.push_str(&include_str!("integer_power.ll").replace("WIDTH", &bits.to_string()));
+    }
     if writer.used_native_box {
         output.push_str("declare i64 @ax_box_native(i64, i32)\n");
+        runtime_symbols.insert("ax_box_native");
     }
     if writer.used_wide_box {
         output.push_str("declare i64 @ax_box_wide(i64, i64, i32)\n");
+        runtime_symbols.insert("ax_box_wide");
     }
     if writer.used_memcpy {
         output.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
@@ -941,12 +1082,29 @@ pub fn emit(
     }
     output.push('\n');
     output.push_str(&writer.lines);
-    output.push_str("define i32 @main() {\n");
+    // WASI's CRT selects a different entry symbol according to the signature.
+    let entry = match (wasi, takes_args) {
+        (true, false) => "__main_void",
+        (true, true) => "__main_argc_argv",
+        (false, _) => "main",
+    };
+    if takes_args {
+        writeln!(output, "define i32 @{entry}(i32 %argc, ptr %argv) {{").unwrap();
+        output.push_str("  call void @ax_init_args(i32 %argc, ptr %argv)\n");
+    } else {
+        writeln!(output, "define i32 @{entry}() {{").unwrap();
+    }
     match runtime {
         RuntimeKind::None => output.push_str("  call i64 @ax_f0()\n  ret i32 0\n"),
-        RuntimeKind::WindowsOutput | RuntimeKind::LinuxOutput => output.push_str(
-            "  %raw = call i64 @ax_f0()\n  %status = trunc i64 %raw to i32\n  ret i32 %status\n",
-        ),
+        RuntimeKind::WindowsOutput | RuntimeKind::LinuxOutput => {
+            let finish = if runtime == RuntimeKind::WindowsOutput {
+                "ax_windows_stdout_finish"
+            } else {
+                output.push_str("  call void @ax_linux_stdout_init()\n");
+                "ax_linux_stdout_finish"
+            };
+            writeln!(output, "  %raw = call i64 @ax_f0()\n  %run = trunc i64 %raw to i32\n  %flush = call i32 @{finish}()\n  %status = or i32 %run, %flush\n  ret i32 %status").unwrap();
+        }
         RuntimeKind::Full => output.push_str(
             "  call i64 @ax_f0()\n  %status = call i32 @ax_finish()\n  ret i32 %status\n",
         ),
@@ -955,6 +1113,7 @@ pub fn emit(
     Module {
         text: output,
         runtime,
+        runtime_symbols,
     }
 }
 
@@ -981,7 +1140,7 @@ mod tests {
     fn generated(source: &str) -> String {
         let ast = parser::parse(source).unwrap();
         let (mut functions, types, _) = sema::compile(&ast, usize::BITS).unwrap();
-        emit(&mut functions, &types, RuntimeKind::Full, true).text
+        emit(&mut functions, &types, RuntimeKind::Full, true, false).text
     }
 
     #[test]
@@ -1007,20 +1166,50 @@ mod tests {
     #[test]
     fn importing_library_items_does_not_link_the_rest_of_the_module() {
         let ir = generated(
-            "use std..math..{sin, cos}\nuse std..fio\nprintln(\"{sin(1.0)} {fio..exists(\"example\")}\")",
+            "use std.math.{sin, cos}\nuse std.fio\nprintln(\"{sin(1.0)} {fio.exists(\"example\")}\")",
         );
-        assert!(ir.contains("@ax_math_sin("));
+        assert!(ir.contains("@llvm.sin.f64("));
         assert!(ir.contains("@ax_fio_exists("));
         assert!(ir.contains("@ax_box_native("));
         assert!(ir.contains("@ax_format_real("));
-        for symbol in ["ax_math_cos", "ax_fio_write_text", "ax_fio_read_text"] {
+        for symbol in ["ax_math_sin", "llvm.cos.f64", "ax_math_cos", "ax_fio_write_text", "ax_fio_read_text"] {
             assert!(!ir.contains(&format!("@{symbol}(")), "unused {symbol}");
         }
     }
 
     #[test]
+    fn cli_startup_is_only_linked_for_process_arguments() {
+        let schema = "Settings =\n    flag verbose\n    end flag\nend";
+        let unused = generated(schema);
+        assert!(!unused.contains("@ax_cli_parse"));
+        assert!(!unused.contains("@ax_init_args"));
+
+        let explicit = generated(&format!("{schema}\nval _parsed = parse_args(Settings, [])"));
+        assert!(explicit.contains("@ax_cli_parse("));
+        assert!(!explicit.contains("@ax_init_args"));
+
+        let process = generated(&format!("{schema}\nval _parsed = parse_args(Settings)"));
+        assert!(process.contains("@ax_cli_parse_process("));
+        assert!(process.contains("call void @ax_init_args(i32 %argc, ptr %argv)"));
+        assert!(!generated("std.assert(true)").contains("@ax_std_assert("));
+    }
+
+    #[test]
+    fn wasi_entry_symbol_matches_its_argument_signature() {
+        for (source, entry) in [
+            ("println(\"hello\")", "define i32 @__main_void()"),
+            ("println(\"{env.args():?}\")", "define i32 @__main_argc_argv(i32 %argc, ptr %argv)"),
+        ] {
+            let ast = parser::parse(source).unwrap();
+            let (mut functions, types, _) = sema::compile_for(&ast, 32, "wasm32-wasip1").unwrap();
+            let wasm = emit(&mut functions, &types, RuntimeKind::Full, true, true).text;
+            assert!(wasm.contains(entry));
+        }
+    }
+
+    #[test]
     fn fixed_array_uses_fixed_indexing_and_formatting() {
-        let ir = generated("var int values[] = (1, 2)\nvalues[3] = 8\nprintln(\"{values:?}\")");
+        let ir = generated("var int values[] = [1, 2]\nvalues[3] = 8\nprintln(\"{values:?}\")");
         assert!(ir.contains("@ax_array_set_fixed("));
         assert!(ir.contains("@ax_format_fixed_array("));
         assert!(!ir.contains("@ax_array_set("));

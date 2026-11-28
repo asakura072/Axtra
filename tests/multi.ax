@@ -1,0 +1,45 @@
+var calls = 0
+
+def (str, i32, bool) parse()
+    calls += 1
+    (("hello", calls, true))
+end def
+
+def (str, i32, bool) forward()
+    (parse())
+end def
+
+val (word, count, ok) = ("hello", 5, true)
+println("literal={word}:{count}:{ok}")
+var (a, b) = (32, 20)
+(a, b) = (a - b, a)
+println("simultaneous={a}:{b}")
+(a, b) = (b, a)
+println("swap={a}:{b}")
+
+var (text, n, valid) = forward()
+(text, n, valid) = parse()
+println("call={text}:{n}:{valid}:{calls}")
+
+var (left, right) = ([1, 2], [3, 4])
+(left, right) = (right, left)
+println("array swap={left[0]}:{right[0]}")
+
+val (iq, ir) = divmod(-17, 5)
+val Fraction frac = 17 / 3
+val (fq, fr) = math.divmod(frac, 2)
+prec 8
+val Decimal decimal = -7.5
+val (dq, dr) = std.math.divmod(decimal, 2)
+println("divmod={iq}:{ir}:{fq}:{fr}:{dq}:{dr}")
+try
+    val (_, _) = divmod(7, 0)
+except DivisionByZero
+    println("divmod zero")
+end try
+
+try
+    (a, b) = (0, 1 / (0 as int))
+except DivisionByZero
+    println("unchanged on failure={a}:{b}")
+end try

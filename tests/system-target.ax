@@ -1,0 +1,50 @@
+use std.sys as target
+use std.sys.compiler as target_compiler
+
+var str selected
+if os == "windows" and (target_compiler == "msvc" or target_compiler == "gnu")
+    use winapi.kernel32.GetCurrentProcessId
+    assert(GetCurrentProcessId() as u64 == pcurrent_id())
+    selected = "windows"
+else if sys.os == "linux"
+    use lxapi.libc.gettid
+    use posix.unistd.getpid
+    assert(getpid() as u64 == pcurrent_id())
+    assert(gettid() as i32 > 0)
+    selected = "linux"
+else if not (target.os != "macos")
+    use macapi.mach.mach_absolute_time
+    assert(mach_absolute_time() as u64 > 0)
+    selected = "macos"
+else
+    selected = "unknown"
+end if
+
+assert(selected == std.sys.os)
+assert(arch == target.arch and compiler == target_compiler)
+
+if true
+    val os = "local-os"
+    val arch = "local-arch"
+    val compiler = "local-compiler"
+    assert(os == "local-os" and arch == "local-arch" and compiler == "local-compiler")
+    assert(sys.os == selected and sys.arch == target.arch and sys.compiler == target_compiler)
+    if true
+        val sys = { os: "field-os", arch: "field-arch", compiler: "field-compiler" }
+        assert(sys.os == "field-os" and sys.arch == "field-arch" and sys.compiler == "field-compiler")
+        assert(std.sys.os == selected and std.sys.arch == target.arch and std.sys.compiler == target_compiler)
+    end if
+end if
+
+def str choose(bool prefer_runtime)
+    if prefer_runtime
+        ("runtime")
+    else if std.sys.os != "unknown"
+        (os)
+    else
+        ("unknown")
+    end if
+end def
+
+assert(choose(true) == "runtime" and choose(false) == os)
+println("system target")

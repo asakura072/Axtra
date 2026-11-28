@@ -1,10 +1,17 @@
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 
 use num_bigint::{BigInt, Sign};
 use num_integer::Integer as _;
 use num_traits::{One, Signed, ToPrimitive, Zero};
+use rustc_apfloat::{Float, ieee::Quad};
 
 use crate::abi::*;
+
+#[path = "decimal.rs"]
+mod decimal;
+#[path = "quad.rs"]
+mod quad;
+use decimal::Decimal;
 
 pub type NumericResult<T> = Result<T, String>;
 
@@ -17,9 +24,18 @@ pub struct Ratio {
 impl Ratio {
     pub fn new(mut num: BigInt, mut den: BigInt) -> Self {
         debug_assert!(!den.is_zero());
+        if den.is_one() {
+            return Self::int(num);
+        }
+        if num.is_zero() {
+            return Self::int(num);
+        }
         if den.is_negative() {
             num = -num;
             den = -den;
+        }
+        if den.is_one() || num.magnitude().is_one() {
+            return Self { num, den };
         }
         let gcd = num.gcd(&den);
         Self {
@@ -82,14 +98,23 @@ impl Ratio {
     }
 
     pub fn compare(&self, b: &Self) -> Ordering {
+        if self.den == b.den {
+            return self.num.cmp(&b.num);
+        }
         (&self.num * &b.den).cmp(&(&b.num * &self.den))
     }
 
     pub fn add(&self, b: &Self) -> Self {
+        if self.den == b.den {
+            return Self::new(&self.num + &b.num, self.den.clone());
+        }
         Self::new(&self.num * &b.den + &b.num * &self.den, &self.den * &b.den)
     }
 
     pub fn sub(&self, b: &Self) -> Self {
+        if self.den == b.den {
+            return Self::new(&self.num - &b.num, self.den.clone());
+        }
         Self::new(&self.num * &b.den - &b.num * &self.den, &self.den * &b.den)
     }
 
@@ -100,13 +125,30 @@ impl Ratio {
     pub fn div(&self, b: &Self) -> NumericResult<Self> {
         if b.num.is_zero() {
             Err("division by zero".into())
+        } else if self.den == b.den {
+            Ok(Self::new(self.num.clone(), b.num.clone()))
         } else {
             Ok(Self::new(&self.num * &b.den, &self.den * &b.num))
         }
     }
 
+    pub fn rem(&self, b: &Self) -> NumericResult<Self> {
+        if b.num.is_zero() {
+            return Err("division by zero".into());
+        }
+        if self.den == b.den {
+            return Ok(Self::new(&self.num % &b.num, self.den.clone()));
+        }
+        let numerator = (&self.num * &b.den) % (&b.num * &self.den);
+        Ok(Self::new(numerator, &self.den * &b.den))
+    }
+
     pub fn trunc(&self) -> BigInt {
-        &self.num / &self.den
+        if self.den.is_one() {
+            self.num.clone()
+        } else {
+            &self.num / &self.den
+        }
     }
 
     fn scale(base: u32, place: i32) -> Self {
@@ -148,17 +190,21 @@ impl Ratio {
         }
     }
 
-    pub fn round(&self, digits: u32, base: u32, min_place: Option<i32>) -> Self {
+    #[cfg(test)]
+    fn round(&self, digits: u32, base: u32) -> Self {
         if self.num.is_zero() {
             return self.clone();
         }
         let place = self.exponent(base).saturating_sub(digits as i32 - 1);
-        let scale = Self::scale(base, min_place.map_or(place, |min| min.max(place)));
+        let scale = Self::scale(base, place);
         let x = self.div(&scale).unwrap().rounded_integer();
         Self::int(x).mul(&scale)
     }
 
     pub fn power(&self, exponent: &Self, prec: (u32, u32)) -> NumericResult<Self> {
+        if self.den.is_one() && exponent.den.is_one() {
+            return Self::integer_power(&self.num, &exponent.num);
+        }
         let magnitude = exponent.num.abs().to_u32().ok_or("exponent is too large")?;
         if magnitude == 0 {
             return Ok(Self::int(1));
@@ -174,14 +220,17 @@ impl Ratio {
         if self.num.is_negative() && degree % 2 == 0 {
             return Err("even root of a negative number".into());
         }
-        if u64::from(magnitude).saturating_mul(self.num.bits().max(self.den.bits())) > 16_000_000 {
-            return Err("power exceeds the numeric resource limit".into());
-        }
+        Self::check_power_size(magnitude, self.num.bits().max(self.den.bits()))?;
+        // Raising coprime integers to a positive power keeps them coprime.
         let (p, q) = (self.num.pow(magnitude), self.den.pow(magnitude));
         let power = if exponent.num.is_negative() {
-            Self::new(q, p)
+            if p.is_negative() {
+                Self { num: -q, den: -p }
+            } else {
+                Self { num: q, den: p }
+            }
         } else {
-            Self::new(p, q)
+            Self { num: p, den: q }
         };
         if degree == 1 || power.num.is_zero() {
             return Ok(power);
@@ -210,6 +259,34 @@ impl Ratio {
             root = -root;
         }
         Ok(Self::int(root).mul(&Self::scale(base, place)))
+    }
+
+    pub fn integer_power(base: &BigInt, exponent: &BigInt) -> NumericResult<Self> {
+        let magnitude = exponent
+            .magnitude()
+            .to_u32()
+            .ok_or("exponent is too large")?;
+        if exponent.is_negative() && base.is_zero() {
+            return Err("division by zero".into());
+        }
+        Self::check_power_size(magnitude, base.bits().max(1))?;
+        let power = base.pow(magnitude);
+        if exponent.is_negative() {
+            let (sign, denominator) = power.into_parts();
+            Ok(Self {
+                num: BigInt::from(if sign == Sign::Minus { -1 } else { 1 }),
+                den: BigInt::from_biguint(Sign::Plus, denominator),
+            })
+        } else {
+            Ok(Self::int(power))
+        }
+    }
+
+    fn check_power_size(magnitude: u32, bits: u64) -> NumericResult<()> {
+        if u64::from(magnitude).saturating_mul(bits) > 16_000_000 {
+            return Err("power exceeds the numeric resource limit".into());
+        }
+        Ok(())
     }
 
     pub fn fixed(&self, places: u32) -> String {
@@ -263,13 +340,32 @@ pub enum Number {
     Fixed(crate::fixed::Fixed),
     Exact(Ratio, u32),
     Float(f64, u32),
+    Quad(Quad),
+    Decimal(Decimal),
 }
 
 impl Number {
+    fn quad(value: Quad) -> Self {
+        if value.is_finite() {
+            Self::Quad(if value.is_zero() { Quad::ZERO } else { value })
+        } else {
+            let value = if value.is_nan() {
+                f64::NAN
+            } else if value.is_negative() {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+            Self::Float(value, R128)
+        }
+    }
+
     pub fn ty(&self) -> u32 {
         match self {
             Self::Fixed(n) => n.ty,
             Self::Exact(_, ty) | Self::Float(_, ty) => *ty,
+            Self::Quad(_) => R128,
+            Self::Decimal(_) => DECIMAL,
         }
     }
 
@@ -279,6 +375,31 @@ impl Number {
             Self::Fixed(n) => Ok(Ratio::int(n.bits)),
             Self::Exact(v, _) => Ok(v.clone()),
             Self::Float(v, _) => Ratio::float(*v),
+            Self::Quad(v) => Ok(quad::to_ratio(*v)),
+            Self::Decimal(v) => Ok(v.to_ratio()),
+        }
+    }
+
+    fn ratio_view(&self) -> NumericResult<Cow<'_, Ratio>> {
+        match self {
+            Self::Exact(value, _) => Ok(Cow::Borrowed(value)),
+            _ => self.ratio().map(Cow::Owned),
+        }
+    }
+
+    fn scaled_decimal(&self, radix: u32) -> Option<(Cow<'_, BigInt>, i32)> {
+        match self {
+            Self::Decimal(value) => value.scaled(radix).map(|(n, exp)| (Cow::Borrowed(n), exp)),
+            Self::Exact(value, _) if value.den.is_one() => Some((Cow::Borrowed(&value.num), 0)),
+            Self::Fixed(value) => {
+                let integer = if value.signed() {
+                    BigInt::from(value.bits as i128)
+                } else {
+                    BigInt::from(value.bits)
+                };
+                Some((Cow::Owned(integer), 0))
+            }
+            _ => None,
         }
     }
 
@@ -288,15 +409,28 @@ impl Number {
             Self::Fixed(n) => n.bits as f64,
             Self::Exact(v, _) => v.as_f64(),
             Self::Float(v, _) => *v,
+            Self::Quad(v) => quad::to_ratio(*v).as_f64(),
+            Self::Decimal(v) => v.to_ratio().as_f64(),
         }
     }
 
     pub fn integer(&self) -> NumericResult<BigInt> {
-        Ok(self.ratio()?.trunc())
+        match self {
+            Self::Decimal(value) => Ok(value.trunc()),
+            _ => Ok(self.ratio()?.trunc()),
+        }
     }
 
     pub fn compare(&self, other: &Self) -> Option<Ordering> {
-        match (self.ratio(), other.ratio()) {
+        if let (Self::Quad(a), Self::Quad(b)) = (self, other) {
+            return a.partial_cmp(b);
+        }
+        if let (Self::Decimal(a), Self::Decimal(b)) = (self, other)
+            && let Some(ordering) = a.compare(b)
+        {
+            return Some(ordering);
+        }
+        match (self.ratio_view(), other.ratio_view()) {
             (Ok(a), Ok(b)) => Some(a.compare(&b)),
             (Ok(_), Err(_)) => 0.0f64.partial_cmp(&other.real()),
             (Err(_), Ok(_)) => self.real().partial_cmp(&0.0),
@@ -311,10 +445,16 @@ impl Number {
                 _ => n.display(),
             },
             Self::Float(x, ty) => display_real(*x, *ty, places),
-            Self::Exact(x, ty) => match places {
+            Self::Decimal(x) => x.display(places),
+            Self::Quad(x) => {
+                let value = quad::to_ratio(*x);
+                match places {
+                    Some(p) => value.fixed(p),
+                    None => value.decimal_display(Some(36)),
+                }
+            }
+            Self::Exact(x, _) => match places {
                 Some(p) => x.fixed(p),
-                None if *ty == R128 => x.decimal_display(Some(36)),
-                None if *ty == DECIMAL => x.decimal_display(None),
                 None if x.den.is_one() => x.num.to_string(),
                 None => format!("{}/{}", x.num, x.den),
             },
@@ -349,38 +489,10 @@ pub fn coerce(ratio: Ratio, ty: u32, (digits, base): (u32, u32)) -> NumericResul
     let out = match ty {
         R32 => Number::Float(f64::from(ratio.as_f64() as f32), ty),
         R64 => Number::Float(ratio.as_f64(), ty),
-        R128 => {
-            if !ratio.num.is_zero() && ratio.exponent(2) > 16383 {
-                return Ok(Number::Float(
-                    if ratio.num.is_negative() {
-                        f64::NEG_INFINITY
-                    } else {
-                        f64::INFINITY
-                    },
-                    ty,
-                ));
-            }
-            let rounded = ratio.round(113, 2, Some(-16494));
-            if rounded.num.bits() > 16384 && rounded.den.is_one() {
-                return Ok(Number::Float(
-                    if rounded.num.is_negative() {
-                        f64::NEG_INFINITY
-                    } else {
-                        f64::INFINITY
-                    },
-                    ty,
-                ));
-            }
-            Number::Exact(rounded, ty)
-        }
+        R128 => Number::quad(quad::from_ratio(ratio)),
         INTEGER => Number::Exact(Ratio::int(ratio.trunc()), ty),
         FRACTION => Number::Exact(ratio, ty),
-        DECIMAL => {
-            if digits == 0 {
-                return Err("Decimal requires prec".into());
-            }
-            Number::Exact(ratio.round(digits, base, None), ty)
-        }
+        DECIMAL => Number::Decimal(Decimal::from_ratio(ratio, (digits, base))?),
         _ => {
             let (width, _) = int_width(ty).ok_or("invalid numeric type")?;
             let bits = ratio
@@ -398,12 +510,46 @@ pub fn cast(value: Number, ty: u32, prec: (u32, u32)) -> NumericResult<Number> {
     if value.ty() == ty {
         return Ok(value);
     }
+    if ty == R128
+        && let Number::Fixed(n) = value
+    {
+        let value = if n.signed() {
+            Quad::from_i128(n.bits as i128)
+        } else {
+            Quad::from_u128(n.bits)
+        };
+        return Ok(Number::quad(value.value));
+    }
     if matches!(ty, R32 | R64 | R128)
         && matches!(value, Number::Float(x, _) if !x.is_finite() || x == 0.0)
     {
         return Ok(Number::Float(value.real(), ty));
     }
+    if ty == INTEGER
+        && let Number::Decimal(value) = value
+    {
+        return Ok(Number::Exact(Ratio::int(value.trunc()), INTEGER));
+    }
     coerce(value.ratio()?, ty, prec)
+}
+
+pub fn read_number(text: &str, ty: u32, prec: (u32, u32)) -> NumericResult<Number> {
+    if ty == DECIMAL && !text.contains('/') {
+        let (coefficient, exponent, radix) = read_scaled(text)?;
+        if radix == prec.1 || exponent == 0 {
+            return Ok(Number::Decimal(Decimal::round(
+                coefficient,
+                exponent,
+                prec,
+            )?));
+        }
+        return coerce(
+            Ratio::int(coefficient).mul(&Ratio::scale(radix, exponent as i32)),
+            ty,
+            prec,
+        );
+    }
+    coerce(read_ratio(text)?, ty, prec)
 }
 
 pub fn read_ratio(text: &str) -> NumericResult<Ratio> {
@@ -411,6 +557,12 @@ pub fn read_ratio(text: &str) -> NumericResult<Ratio> {
     if let Some((p, q)) = text.split_once('/') {
         return read_ratio(p)?.div(&read_ratio(q)?);
     }
+    let (coefficient, exponent, radix) = read_scaled(text)?;
+    Ok(Ratio::int(coefficient).mul(&Ratio::scale(radix, exponent as i32)))
+}
+
+fn read_scaled(text: &str) -> NumericResult<(BigInt, i64, u32)> {
+    let text = text.trim();
     let (sign, text) = if let Some(t) = text.strip_prefix('-') {
         (Sign::Minus, t)
     } else {
@@ -439,10 +591,33 @@ pub fn read_ratio(text: &str) -> NumericResult<Ratio> {
     let n = num_bigint::BigUint::parse_bytes(digits.as_bytes(), base)
         .ok_or("invalid numeric literal")?;
     let positive = i32::try_from(tail.len()).map_err(|_| "literal is too large")?;
-    Ok(Ratio::int(BigInt::from_biguint(sign, n)).mul(&Ratio::scale(base, exp - positive)))
+    let exponent = exp
+        .checked_sub(positive)
+        .ok_or("literal exponent is out of range")?;
+    Ok((BigInt::from_biguint(sign, n), i64::from(exponent), base))
 }
 
 pub fn unary(op: &str, a: Number, ty: u32, prec: (u32, u32)) -> NumericResult<Number> {
+    if ty == DECIMAL
+        && let Number::Decimal(ref value) = a
+        && let Some((coefficient, exponent)) = value.scaled(prec.1)
+    {
+        let coefficient = if op == "-" {
+            -coefficient
+        } else {
+            coefficient.clone()
+        };
+        return Ok(Number::Decimal(Decimal::round(
+            coefficient,
+            i64::from(exponent),
+            prec,
+        )?));
+    }
+    if ty == R128
+        && let Number::Quad(value) = a
+    {
+        return Ok(Number::quad(if op == "-" { -value } else { value }));
+    }
     if matches!(ty, R32 | R64) {
         let n = a.real();
         return Ok(Number::Float(if op == "-" { -n } else { n }, ty));
@@ -457,11 +632,107 @@ pub fn unary(op: &str, a: Number, ty: u32, prec: (u32, u32)) -> NumericResult<Nu
     coerce(ratio, ty, prec)
 }
 
-pub fn binary(op: &str, a: Number, b: Number, ty: u32, prec: (u32, u32)) -> NumericResult<Number> {
+pub fn divmod(a: &Number, b: &Number, ty: u32, prec: (u32, u32)) -> NumericResult<(Number, Number)> {
+    if fixed_integer(ty) && let (Number::Fixed(a), Number::Fixed(b)) = (a, b) {
+        if b.bits == 0 {
+            return Err("division by zero".into());
+        }
+        let (quotient, remainder) = if a.signed() {
+            let (a, b) = (a.bits as i128, b.bits as i128);
+            let q = a.wrapping_div(b);
+            (q as u128, a.wrapping_sub(q.wrapping_mul(b)) as u128)
+        } else {
+            let q = a.bits / b.bits;
+            (q, a.bits - q * b.bits)
+        };
+        let fixed = |n| Number::Fixed(crate::fixed::Fixed::new(n, ty));
+        return Ok((fixed(quotient), fixed(remainder)));
+    }
+    let integer = |q| Number::Exact(Ratio::int(q), INTEGER);
+    if ty == DECIMAL && let (Some((a, a_exp)), Some((b, b_exp))) =
+        (a.scaled_decimal(prec.1), b.scaled_decimal(prec.1))
+    {
+        let (q, r) = Decimal::divmod((&a, a_exp), (&b, b_exp), prec)?;
+        return Ok((integer(q), Number::Decimal(r)));
+    }
+    let (a, b) = (a.ratio_view()?, b.ratio_view()?);
+    if b.num.is_zero() {
+        return Err("division by zero".into());
+    }
+    let (q, r) = if a.den == b.den {
+        let (q, r) = a.num.div_rem(&b.num);
+        (q, Ratio::new(r, a.den.clone()))
+    } else {
+        let (q, r) = (&a.num * &b.den).div_rem(&(&b.num * &a.den));
+        (q, Ratio::new(r, &a.den * &b.den))
+    };
+    Ok((integer(q), coerce(r, ty, prec)?))
+}
+
+pub fn binary(
+    op: &str,
+    a: &Number,
+    b: &Number,
+    ty: u32,
+    prec: (u32, u32),
+) -> NumericResult<Number> {
+    if ty == DECIMAL
+        && matches!(op, "+" | "-" | "*" | "/" | "%")
+        && let (Some((a, a_exp)), Some((b, b_exp))) =
+            (a.scaled_decimal(prec.1), b.scaled_decimal(prec.1))
+    {
+        return Ok(Number::Decimal(Decimal::binary(
+            op,
+            (&a, a_exp),
+            (&b, b_exp),
+            prec,
+        )?));
+    }
+    if ty == R128
+        && let (Number::Quad(a), Number::Quad(b)) = (a, b)
+        && matches!(op, "+" | "-" | "*" | "/" | "%")
+    {
+        if matches!(op, "/" | "%") && b.is_zero() {
+            return Err("division by zero".into());
+        }
+        let value = match op {
+            "+" => *a + *b,
+            "-" => *a - *b,
+            "*" => *a * *b,
+            "/" => *a / *b,
+            "%" => a.c_fmod(*b),
+            _ => unreachable!(),
+        };
+        return Ok(Number::quad(value.value));
+    }
+    if ty == R128
+        && op == "**"
+        && let (Number::Quad(a), Number::Quad(b)) = (a, b)
+    {
+        let one = Quad::from_u128(1).value;
+        let two = Quad::from_u128(2).value;
+        let value = if b.is_zero() {
+            Some(one)
+        } else if *b == one {
+            Some(*a)
+        } else if *b == two {
+            Some((*a * *a).value)
+        } else if *b == -one {
+            if a.is_zero() {
+                return Err("division by zero".into());
+            }
+            Some((one / *a).value)
+        } else {
+            None
+        };
+        if let Some(value) = value {
+            return Ok(Number::quad(value));
+        }
+    }
     if matches!(ty, R32 | R64)
         || (ty == R128
-            && (!a.real().is_finite() && matches!(a, Number::Float(..))
-                || !b.real().is_finite() && matches!(b, Number::Float(..))))
+            && (matches!(a, Number::Float(value, _) if !value.is_finite())
+                || matches!(b, Number::Float(value, _) if !value.is_finite())))
     {
         let (a, b) = (a.real(), b.real());
         let x = match op {
@@ -478,16 +749,13 @@ pub fn binary(op: &str, a: Number, b: Number, ty: u32, prec: (u32, u32)) -> Nume
             ty,
         ));
     }
-    let (a, b) = (a.ratio()?, b.ratio()?);
+    let (a, b) = (a.ratio_view()?, b.ratio_view()?);
     let out = match op {
         "+" => a.add(&b),
         "-" => a.sub(&b),
         "*" => a.mul(&b),
         "/" => a.div(&b)?,
-        "%" => {
-            let q = a.div(&b)?.trunc();
-            a.sub(&Ratio::int(q).mul(&b))
-        }
+        "%" => a.rem(&b)?,
         "**" => a.power(
             &b,
             if ty == R128 {

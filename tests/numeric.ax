@@ -35,6 +35,8 @@ println("after={rounded + rounded}")
 var r128 precise = 1.000000000000000000000000000000001
 println("wide-real={precise:.33r}")
 println(r#tag"raw \n text"#tag)
+val real custom_radix = aaa.b_16
+println("dotted radix={custom_radix}")
 
 val u64 unsigned = 18446744073709551615
 val i64 negative = -1
@@ -76,4 +78,61 @@ except ValueError as error
     println("native shift error={error}")
 end try
 println("nullable argument={add_one(3)}:{add_one(null as int)}")
+
+def i64 fixed_power(i64 base, i64 exponent)
+    (base ** exponent)
+end def
+val i8 narrow_base = -9
+val i8 narrow_exponent = 3
+val u128 wide_base = 18446744073709551617
+val u128 wide_exponent = 2
+println("native power={narrow_base ** narrow_exponent}:{wide_base ** wide_exponent}:{fixed_power(0, 0)}")
+try
+    val _bad_power = fixed_power(2, -1)
+except ValueError as error
+    println("native power error={error}")
+end try
+
+val r128 quad = -5.25
+val r128 divisor = 2.0
+val r128 quad_result = quad / divisor
+val Integer exact_one = 1
+val Integer subnormal_scale = exact_one << 16494
+val Fraction minimum = exact_one / subnormal_scale
+val Fraction half_minimum = minimum / 2
+val r128 minimum_r128 = minimum as r128
+val r128 half_minimum_r128 = half_minimum as r128
+println("quad={quad_result}:{quad % divisor}:{quad ** divisor}:{minimum_r128 > 0}:{half_minimum_r128 == 0}")
+try
+    val r128 _quad_division = quad / (0.0 as r128)
+except DivisionByZero
+    println("quad division caught")
+end try
+
+val Integer big_base = -5
+val Integer big_exponent = 3
+val Fraction big_reciprocal = big_base ** (-big_exponent)
+println("integer power={(big_base ** big_exponent) as Integer}:{big_reciprocal}:{(big_base ** (-big_exponent)) as Integer}")
+
+prec 12
+val Decimal dividend = 7.5
+val Decimal decimal_divisor = 2
+println("decimal quotient and remainder={dividend / decimal_divisor}:{dividend % decimal_divisor}:{(-dividend) % decimal_divisor}:{dividend % (-decimal_divisor)}")
+prec 3, 2
+val Decimal radix_two_third = 1 / 3
+prec 5
+val Decimal decimal_tenth = 0.1
+println("decimal mixed radix={radix_two_third + decimal_tenth}:{radix_two_third as Fraction}")
+prec 2
+val Decimal decimal_tie_down = 1.25
+val Decimal decimal_tie_up = 1.35
+println("decimal even={decimal_tie_down}:{decimal_tie_up}:{decimal_tie_down - decimal_tie_down}")
+prec 100000
+val Decimal terminating = 1 / 8
+println("decimal terminating={terminating}")
+try
+    val _decimal_zero = terminating % (0 as Decimal)
+except DivisionByZero
+    println("decimal zero caught")
+end try
 

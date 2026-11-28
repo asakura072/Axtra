@@ -49,13 +49,7 @@ fn constant_truth(mut source: Arg, instructions: &[Instr]) -> Option<bool> {
                 text,
                 catch: None,
                 ..
-            } => {
-                return match text.as_str() {
-                    "true" | "1" => Some(true),
-                    "false" | "0" => Some(false),
-                    _ => None,
-                };
-            }
+            } => return crate::literal::boolean_text(text),
             _ => return None,
         }
     }

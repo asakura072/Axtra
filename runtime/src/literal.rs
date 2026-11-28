@@ -1,3 +1,19 @@
+pub fn boolean(word: &str) -> Option<bool> {
+    match word {
+        "true" | "True" | "TRUE" => Some(true),
+        "false" | "False" | "FALSE" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn boolean_text(text: &str) -> Option<bool> {
+    match text {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => boolean(text),
+    }
+}
+
 #[inline(never)]
 pub fn radix(text: &str) -> Result<(&str, u32), &'static str> {
     if let Some((digits, suffix)) = text.rsplit_once('_') {

@@ -7,12 +7,13 @@ pub struct Pos {
     pub col: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Error {
     pub pos: Pos,
     pub message: String,
     pub related: Vec<(Pos, String)>,
     pub help: Option<String>,
+    pub incomplete: bool,
 }
 
 impl Error {
@@ -22,6 +23,7 @@ impl Error {
             message: message.into(),
             related: vec![],
             help: None,
+            incomplete: false,
         }
     }
 
@@ -32,6 +34,11 @@ impl Error {
 
     pub fn help(mut self, message: impl Into<String>) -> Self {
         self.help = Some(message.into());
+        self
+    }
+
+    pub(crate) fn at_eof(mut self, incomplete: bool) -> Self {
+        self.incomplete = incomplete;
         self
     }
 }
@@ -57,13 +64,14 @@ pub fn normalize(source: &str) -> Cow<'_, str> {
 pub struct TextLiteral {
     pub text: String,
     openings: Vec<(usize, Pos)>,
+    pub(crate) template_only: bool,
 }
 
 impl From<String> for TextLiteral {
     fn from(text: String) -> Self {
         Self {
             text,
-            openings: vec![],
+            ..Self::default()
         }
     }
 }
@@ -88,8 +96,10 @@ pub enum Token {
     Num(String),
     Text(TextLiteral),
     Char(char),
+    Bool(bool),
     Symbol(&'static str),
     Line,
+    Error(Error),
     Eof,
 }
 
@@ -97,6 +107,7 @@ pub enum Token {
 pub struct At {
     pub token: Token,
     pub pos: Pos,
+    pub(crate) offset: usize,
 }
 
 pub fn radix_literal(s: &str) -> Option<(&str, u32)> {
@@ -119,15 +130,25 @@ pub fn radix_literal(s: &str) -> Option<(&str, u32)> {
     (count > 0 && periods <= 1).then_some((digits, base))
 }
 
-struct Lexer {
-    input: Vec<char>,
+struct Lexer<'a> {
+    input: &'a [char],
     next: usize,
     pos: Pos,
     continued: Option<Pos>,
     tokens: Vec<At>,
 }
 
-impl Lexer {
+impl<'a> Lexer<'a> {
+    fn new(input: &'a [char], next: usize, pos: Pos) -> Self {
+        Self {
+            input,
+            next,
+            pos,
+            continued: None,
+            tokens: vec![],
+        }
+    }
+
     fn ch(&self, offset: usize) -> Option<char> {
         self.input.get(self.next + offset).copied()
     }
@@ -164,6 +185,7 @@ impl Lexer {
             self.tokens.push(At {
                 token: Token::Line,
                 pos,
+                offset: self.next - 1,
             });
         }
     }
@@ -189,7 +211,7 @@ impl Lexer {
                 }
             }
         }
-        Err(Error::new(start, "unterminated block comment"))
+        Err(Error::new(start, "unterminated block comment").at_eof(true))
     }
 
     fn raw(&mut self, start: Pos) -> Result<TextLiteral> {
@@ -223,10 +245,16 @@ impl Lexer {
             }
             output.text.push(c);
         }
-        Err(Error::new(start, "unterminated raw string"))
+        Err(Error::new(start, "unterminated raw string").at_eof(true))
     }
 
-    fn quoted(&mut self, mark: char, multiline: bool, start: Pos) -> Result<TextLiteral> {
+    fn quoted(
+        &mut self,
+        mark: char,
+        multiline: bool,
+        start: Pos,
+        template: bool,
+    ) -> Result<TextLiteral> {
         self.skip(if multiline { 3 } else { 1 });
         let mut out = TextLiteral::default();
         while let Some(c) = self.ch(0) {
@@ -234,17 +262,19 @@ impl Lexer {
                 self.skip(3);
                 return Ok(out);
             }
-            if mark == '"' && self.starts("{{") {
+            if template && self.starts("{{") {
                 self.skip(2);
                 out.text.push_str("{{");
                 continue;
             }
-            if mark == '"' && c == '{' {
-                let from = self.next;
+            if c == '{' {
                 out.opening(Pos {
                     line: self.pos.line,
                     col: self.pos.col + 1,
                 });
+            }
+            if template && c == '{' {
+                let from = self.next;
                 self.interpolation()?;
                 out.text.extend(&self.input[from..self.next]);
                 continue;
@@ -283,7 +313,7 @@ impl Lexer {
             }
             out.text.push(decoded);
         }
-        Err(Error::new(start, "unterminated quoted literal"))
+        Err(Error::new(start, "unterminated quoted literal").at_eof(multiline))
     }
 
     fn interpolation(&mut self) -> Result<()> {
@@ -296,7 +326,7 @@ impl Lexer {
                     self.raw(self.pos)?;
                 }
                 '"' | '\'' => {
-                    self.quoted(c, self.starts("\"\"\""), self.pos)?;
+                    self.quoted(c, self.starts("\"\"\""), self.pos, false)?;
                 }
                 '/' if self.starts("//") => {
                     while self.ch(0).is_some_and(|ch| ch != '\n') {
@@ -332,7 +362,10 @@ impl Lexer {
         while self.ch(0).is_some_and(|c| c == '_' || c.is_alphanumeric()) {
             self.take();
         }
-        if self.ch(0) == Some('.') && self.ch(1).is_some_and(|c| c.is_ascii_alphanumeric()) {
+        if numeric
+            && self.ch(0) == Some('.')
+            && self.ch(1).is_some_and(|c| c.is_ascii_alphanumeric())
+        {
             let mut tail = self.next + 1;
             while self
                 .input
@@ -342,10 +375,9 @@ impl Lexer {
                 tail += 1;
             }
             let full: String = self.input[start..tail].iter().collect();
-            if (numeric && self.ch(1).is_some_and(|c| c.is_ascii_digit()))
+            if self.ch(1).is_some_and(|c| c.is_ascii_digit())
                 || radix_literal(&full).is_some()
-                || (numeric
-                    && (full.starts_with("0x") || full.starts_with("0X"))
+                || ((full.starts_with("0x") || full.starts_with("0X"))
                     && self.ch(1).is_some_and(|c| c.is_ascii_hexdigit()))
             {
                 self.skip(tail - self.next);
@@ -363,14 +395,16 @@ impl Lexer {
                 text.push(self.take().unwrap());
             }
         }
-        if numeric || (text.contains('.') && radix_literal(&text).is_some()) {
+        if numeric {
             Token::Num(text)
+        } else if let Some(value) = crate::literal::boolean(&text) {
+            Token::Bool(value)
         } else {
             Token::Word(text)
         }
     }
 
-    fn lex(mut self) -> Result<Vec<At>> {
+    fn scan(&mut self) -> Result<()> {
         const SYMBOLS: &[&str] = &[
             "**=", "<<=", ">>=", "==", "!=", "<=", ">=", "++", "--", "**", "<<", ">>", "+=", "-=",
             "*=", "/=", "%=", "&=", "|=", "^=", "..", "(", ")", "{", "}", "[", "]", ";", ",", ":",
@@ -378,6 +412,7 @@ impl Lexer {
         ];
         while let Some(c) = self.ch(0) {
             let pos = self.pos;
+            let offset = self.next;
             if c == '\n' {
                 self.take();
                 self.line(pos);
@@ -411,9 +446,9 @@ impl Lexer {
             let token = if self.starts("r\"") || self.starts("r#") {
                 Token::Text(self.raw(pos)?)
             } else if c == '"' {
-                Token::Text(self.quoted('"', self.starts("\"\"\""), pos)?)
+                Token::Text(self.quoted('"', self.starts("\"\"\""), pos, false)?)
             } else if c == '\'' {
-                let s = self.quoted('\'', false, pos)?;
+                let s = self.quoted('\'', false, pos, false)?;
                 let mut chars = s.text.chars();
                 let only = chars
                     .next()
@@ -433,26 +468,39 @@ impl Lexer {
                 self.skip(symbol.len());
                 Token::Symbol(symbol)
             };
-            self.tokens.push(At { token, pos });
+            self.tokens.push(At { token, pos, offset });
         }
         if let Some(pos) = self.continued {
-            return Err(Error::new(pos, "line continuation reaches end of file"));
+            return Err(Error::new(pos, "line continuation reaches end of file").at_eof(true));
         }
-        self.tokens.push(At {
-            token: Token::Eof,
-            pos: self.pos,
-        });
-        Ok(self.tokens)
+        Ok(())
     }
 }
 
-pub fn lex(source: &str, start: Pos) -> Result<Vec<At>> {
-    Lexer {
-        input: normalize(source).chars().collect(),
-        next: 0,
-        pos: start,
-        continued: None,
-        tokens: vec![],
+pub(crate) fn lex(input: &[char], offset: usize, pos: Pos) -> Vec<At> {
+    let mut lexer = Lexer::new(input, offset, pos);
+    if let Err(error) = lexer.scan() {
+        lexer.tokens.push(At {
+            pos: error.pos,
+            token: Token::Error(error),
+            offset: lexer.next,
+        });
     }
-    .lex()
+    lexer.tokens.push(At {
+        token: Token::Eof,
+        pos: lexer.pos,
+        offset: lexer.next,
+    });
+    lexer.tokens
+}
+
+pub(crate) fn quoted_template(
+    input: &[char],
+    offset: usize,
+    pos: Pos,
+) -> Result<(TextLiteral, usize, Pos)> {
+    let mut lexer = Lexer::new(input, offset, pos);
+    let mut literal = lexer.quoted('"', lexer.starts("\"\"\""), pos, true)?;
+    literal.template_only = true;
+    Ok((literal, lexer.next, lexer.pos))
 }

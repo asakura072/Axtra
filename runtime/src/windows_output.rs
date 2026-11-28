@@ -1,39 +1,90 @@
 #![no_std]
 
+mod windows_console;
+
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::ptr::null_mut;
+use core::slice;
+use windows_console::{ConsoleStream, STD_ERROR, STD_OUTPUT};
 
-type Handle = *mut c_void;
-
-const STD_OUTPUT: u32 = -11_i32 as u32;
-const STD_ERROR: u32 = -12_i32 as u32;
-const INVALID_HANDLE: Handle = -1_isize as Handle;
-const ERROR_INVALID_HANDLE: u32 = 6;
+const CAPACITY: usize = 8192;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetStdHandle(kind: u32) -> Handle;
-    fn GetLastError() -> u32;
-    fn GetConsoleMode(handle: Handle, mode: *mut u32) -> i32;
-    fn WriteConsoleW(
-        handle: Handle,
-        buffer: *const u16,
-        units: u32,
-        written: *mut u32,
-        reserved: *mut c_void,
-    ) -> i32;
-    fn WriteFile(
-        handle: Handle,
-        buffer: *const c_void,
-        bytes: u32,
-        written: *mut u32,
-        overlapped: *mut c_void,
-    ) -> i32;
+    fn RtlCopyMemory(destination: *mut c_void, source: *const c_void, size: usize);
+}
+
+struct Output {
+    stream: ConsoleStream,
+    initialized: bool,
+    len: usize,
+    buffer: [u8; CAPACITY],
+}
+
+impl Output {
+    fn write(&self, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            let Ok(n) = self.stream.write_bytes(bytes) else {
+                return false;
+            };
+            if n == 0 || n > bytes.len() {
+                return false;
+            }
+            // The progress check above bounds the new slice.
+            bytes = unsafe { bytes.get_unchecked(n..) };
+        }
+        true
+    }
+
+    fn flush(&mut self) -> bool {
+        let n = core::mem::take(&mut self.len);
+        self.write(unsafe { self.buffer.get_unchecked(..n) })
+    }
+
+    fn buffer(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > CAPACITY - self.len && !self.flush() {
+            return false;
+        }
+        if bytes.len() >= CAPACITY {
+            return self.write(bytes);
+        }
+        // The buffer is private, and the capacity check makes the copy fit.
+        unsafe {
+            RtlCopyMemory(
+                self.buffer.as_mut_ptr().add(self.len).cast(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+            );
+        }
+        self.len += bytes.len();
+        true
+    }
+}
+
+struct LocalOutput(UnsafeCell<Output>);
+
+// The lightweight output backend can run only on its one entry thread.
+unsafe impl Sync for LocalOutput {}
+
+static OUTPUT: LocalOutput = LocalOutput(UnsafeCell::new(Output {
+    stream: ConsoleStream::EMPTY,
+    initialized: false,
+    len: 0,
+    buffer: [0; CAPACITY],
+}));
+
+fn status(ok: bool) -> u32 {
+    if ok {
+        return 0;
+    }
+    let error = ConsoleStream::new(STD_ERROR);
+    let _ = error.write_bytes(b"IoError: could not write to stdout\n");
+    1
 }
 
 /// # Safety
 /// Nonempty buffers point to immutable compiler-emitted globals. The wide length
-/// is in UTF-16 code units.
+/// is in UTF-16 code units. Calls come from a single thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ax_windows_stdout(
     utf8: *const u8,
@@ -44,56 +95,27 @@ pub unsafe extern "C" fn ax_windows_stdout(
     if bytes == 0 {
         return 0;
     }
-    let handle = unsafe { GetStdHandle(STD_OUTPUT) };
-    if handle.is_null() {
-        return 0;
+    let output = unsafe { &mut *OUTPUT.0.get() };
+    if !output.initialized {
+        output.stream = ConsoleStream::new(STD_OUTPUT);
+        output.initialized = true;
     }
-    let ok = if handle == INVALID_HANDLE {
-        unsafe { GetLastError() == ERROR_INVALID_HANDLE }
+    if output.stream.terminal {
+        status(
+            output
+                .stream
+                .write_wide(unsafe { slice::from_raw_parts(utf16, units) })
+                .is_ok(),
+        )
     } else {
-        let mut mode = 0;
-        if unsafe { GetConsoleMode(handle, &mut mode) } != 0 {
-            write_chunks(handle, utf16.cast(), units, true)
-        } else {
-            write_chunks(handle, utf8, bytes, false)
-        }
-    };
-    if ok {
-        return 0;
+        status(output.buffer(unsafe { slice::from_raw_parts(utf8, bytes) }))
     }
-    let error = unsafe { GetStdHandle(STD_ERROR) };
-    if !error.is_null() && error != INVALID_HANDLE {
-        let message = b"IoError: could not write to stdout\n";
-        write_chunks(error, message.as_ptr(), message.len(), false);
-    }
-    1
 }
 
-fn write_chunks(handle: Handle, mut data: *const u8, mut remaining: usize, wide: bool) -> bool {
-    while remaining != 0 {
-        let mut written = 0;
-        let mut count = remaining.min(4096) as u32;
-        let success = if wide {
-            let pointer = data.cast::<u16>();
-            if (count as usize) < remaining {
-                // A chunk boundary must not split a surrogate pair.
-                let last = unsafe { pointer.wrapping_add(count.wrapping_sub(1) as usize).read() };
-                if (0xD800..=0xDBFF).contains(&last) {
-                    count = count.wrapping_sub(1);
-                }
-            }
-            unsafe { WriteConsoleW(handle, pointer, count, &mut written, null_mut()) }
-        } else {
-            unsafe { WriteFile(handle, data.cast(), count, &mut written, null_mut()) }
-        };
-        if success == 0 {
-            return unsafe { GetLastError() == ERROR_INVALID_HANDLE };
-        }
-        if written == 0 || written > count {
-            return false;
-        }
-        remaining = remaining.wrapping_sub(written as usize);
-        data = data.wrapping_add((written as usize) << usize::from(wide));
-    }
-    true
+/// # Safety
+/// Called from the same single entry thread as ax_windows_stdout.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ax_windows_stdout_finish() -> u32 {
+    let output = unsafe { &mut *OUTPUT.0.get() };
+    status(output.flush())
 }

@@ -1,5 +1,5 @@
 // Axtra language tour
-use std..math..sin as sine
+use std.math.sin as sine
 
 tparam T
 def T identity(T value)

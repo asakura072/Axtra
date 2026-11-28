@@ -2,23 +2,39 @@
 
 [English](README.en.md)
 
-Axtra 是一门静态类型语言。编译器 axc 由 Rust 编写，将源文件直接降低为 LLVM IR，再为目标平台生成原生可执行文件。语言运行时和随附标准库也由 Rust 编写。高精度有理数和实数运算使用 Rust 的 num-bigint、num-integer 和 num-traits。
+Axtra 是一门静态类型语言。编译器 axc 由 Rust 编写，将源文件直接降低为 LLVM IR，再为目标平台生成原生可执行文件。语言运行时和随附标准库也由 Rust 编写。高精度有理数运算使用 num-bigint、num-integer 和 num-traits，`r128` 的基本浮点运算使用 Rust 的 rustc_apfloat。
 
 ## 开始使用
 
-预编译发行目录里的 axc 和 runtime 目录需要放在一起。本机编译需要能够链接本机程序的 Clang。交叉编译需要 Zig 和对应目标的预编译 Rust 运行时。Windows MSVC 目标使用 Windows SDK 和系统链接库。
+预编译发行包中的 `axc` 和运行时静态库放在同一个目录。本机编译需要能够链接本机程序的 Clang。交叉编译需要 Zig 和对应目标的预编译 Rust 运行时。Windows MSVC 目标使用 Windows SDK 和系统链接库。
 
 从源码构建需要 Rust 和 Cargo。
 
     cargo build --locked --workspace
+    .\target\debug\axtra.exe .\examples\main.ax
     .\target\debug\axc.exe .\examples\main.ax
     .\examples\main.exe
+
+`axtra` 在当前进程内解释执行 Axtra 源码。发行包中的 `axtra` 已内置运行时，可以单独使用。它无需安装 Rust、LLVM 或 Clang，也不会为源码生成可执行文件。
+
+| 命令 | 用途 |
+| --- | --- |
+| `axtra` | 在终端打开交互会话，也可接收管道送入的源码 |
+| `axtra examples/main.ax` | 运行源文件 |
+| `axtra -c 'println("Hi")'` | 运行命令行提供的源码 |
+| `axtra -` | 从标准输入读取源码 |
+| `axtra -i examples/main.ax` | 运行源文件后进入交互会话 |
+| `axtra -h` / `axtra -V` | 显示帮助或版本 |
+
+交互会话保留变量和函数，直接输入表达式会显示结果。`...` 提示符表示需要继续输入，例如用 `end def` 结束函数定义。单独输入 `help` 或 `help()` 查看帮助，输入 `exit`、`exit()` 或发送 EOF 退出。Axtra 标准库的 `exit(code)` 用指定退出码结束进程。源文件、`-c` 的代码或单独的 `-` 之后的参数会原样传给 Axtra 程序，例如 `axtra tests/cli.ax --help` 会显示该程序的帮助。
 
 在 Linux 或 macOS 上，把示例命令里的反斜杠换成斜杠，并省略 .exe。编译器按文件内容解析，接受任意源文件后缀。单文件的顶层语句是程序入口。若文件只有声明，也可用无参数 def main() 作为入口。
 
     axc <源文件> [--output/-o <输出路径>] [--target/-t <目标>] [-O0|-O1|-O2|-O3] [--static-crt]
 
-默认用 -O2，无调试信息。省略 -o 时，生成的文件位于源文件同一目录，使用去掉原后缀的文件名，Windows 目标加 .exe。如果默认输出会与源文件同名，生成文件追加 .out 或 .out.exe。
+默认用 `-O2`，无调试信息。省略 `-t` 时编译本机目标。显式指定时，使用 `rustc --print target-list` 中的 Rust 目标名，交叉链接所需的 Zig 目标名由 axc 转换。
+
+省略 `-o` 时，生成文件位于源文件同一目录。Windows 目标使用 `.exe` 后缀，WASI 使用 `.wasm`，其余目标移除原后缀。如果输出路径会覆盖源文件，axc 在源文件名后加 `.out` 和对应的目标后缀。
 
 本机 Windows MSVC 目标默认和 Rust 一样动态链接 Windows CRT。运行这类程序需要目标机器安装相应的 Visual C++ 运行库。需要把 CRT 打包进可执行文件时可用 `--static-crt`。
 
@@ -53,12 +69,22 @@ Axtra 是一门静态类型语言。编译器 axc 由 Rust 编写，将源文件
 
 ## 发行与交叉编译
 
-以下命令将原生编译器和 Windows、Linux 运行时整理进 target/dist。额外目标使用 Rust 的目标三元组，需预先安装该目标的 Rust 标准库。
+以下命令将本机编译器和 Windows、Linux 运行时整理进 `target/dist`。额外目标使用完整的 Rust 目标名，需预先安装对应的 Rust 标准库。
 
     .\scripts\package.ps1 -Target x86_64-unknown-linux-musl
-    .\target\dist\axc.exe .\examples\main.ax -t x86_64-linux-musl -O3
+    .\target\dist\axc.exe .\examples\main.ax -t x86_64-unknown-linux-musl -O3
 
-AXC_CLANG 和 AXC_ZIG 可指定对应工具的路径。AXC_RUNTIME_DIR 可指向另一个预编译运行时根目录。根目录下按 Rust 目标三元组分目录，MSVC 目标使用 axrt.lib，其他目标使用 libaxrt.a。
+WebAssembly 目前支持 WASI Preview 1。以下命令构建运行时并生成 `tests/ln.wasm`。
+
+    rustup target add wasm32-wasip1
+    .\scripts\package.ps1 -Target wasm32-wasip1
+    .\target\dist\axc.exe .\tests\ln.ax -t wasm32-wasip1
+
+运行时构建缓存和端到端测试产物集中在 `target/build`。直接用 Cargo 构建时，调试和发布产物分别在 `target/debug` 和 `target/release`。
+
+本机归档使用 `axrt.lib`（MSVC）或 `libaxrt.a`。同架构的 Windows MSVC 与 Linux musl 使用这两个文件名并排存放。其他交叉目标的文件名附带完整的 Rust 目标名，例如 `libaxrt-x86_64-unknown-linux-gnu.a`。
+
+`AXC_CLANG` 和 `AXC_ZIG` 可指定对应工具的路径。`AXC_RUNTIME_DIR` 可指定另一个存放归档的目录。
 
 ### 体积
 
@@ -69,7 +95,7 @@ AXC_CLANG 和 AXC_ZIG 可指定对应工具的路径。AXC_RUNTIME_DIR 可指向
     rustup component add rust-src --toolchain nightly
     .\scripts\build-runtime-min.ps1 -Install
 
-脚本把归档放到 `target/release/runtime/<target>/axrt.lib`，编译器查找时优先使用它；修改 `runtime/` 源码后需要重新运行。以 `examples/3x+1.ax` 为例，体积从 437 KB 降到 156 KB（默认动态 CRT），`--static-crt` 从 397 KB 降到 285 KB。
+脚本把精简归档安装到 `target/release`，与编译器同目录。打包时会优先采用仍与当前运行时源码匹配的精简构建，编译器在链接前会检查 COFF 和 GNU 归档的符号索引。修改 `runtime/` 源码后可重新运行脚本更新精简版。以 `examples/3x+1.ax` 为例，体积从 437 KB 降到 156 KB（默认动态 CRT），`--static-crt` 从 397 KB 降到 285 KB。
 
 
 ## 语言语法
@@ -111,6 +137,8 @@ println("{count}")
 | 高精度数 | `Integer`、`Fraction`、`Decimal` |
 | 布尔、字符、字符串 | `bool`（`true`、`false`）、`char`（如 `'字'`）、`str`（如 `"Hi"`） |
 
+`true`、`True`、`TRUE` 表示同一个真值。`false`、`False`、`FALSE` 表示同一个假值。布尔型输入、字符串转 `bool` 和 CLI 布尔参数都接受这三种大小写写法。输出统一显示为 `true` 和 `false`。
+
 常用数字字面量有 `42`、`0.75`、`1e3`、`0b101`、`0o17` 和 `0xFF`。还可用后缀指定 2 到 36 进制，例如 `abc47_15`。用 `expression as Type` 显式转换类型。
 
 字面量可以直接写类型后缀：`1000u16`、`200u8`、`3.14r32`、`9000000000i64`，后缀在声明、实参、数组元素和比较里都生效。后缀与写法必须一致，`1000u16` 不能写成小数，`3.14u16` 也不合法。不带后缀的整数保持 `int`（i32），数值放不下时自动选用 `i64` 或 `i128`。
@@ -145,6 +173,8 @@ var u8 casted = 1000u16 as u8  // 显式 as 转换可以，结果为 232
 定宽整数用 `/` 相除，结果向零取整。赋值、函数实参和返回值可以为除法提供期望类型，例如 `val real ratio = 3 / 4` 得到 `0.75`。两个 `Integer` 相除保留精确值。`Fraction` 约分后分母为 1 时显示为整数。
 
 在 `Decimal` 运算前写 `prec 位数` 或 `prec 位数, 进制`。默认进制为 10，舍入采用最近偶数规则。运算采用当前位置最近的精度设置，退出块后恢复外层设置。`r128` 的有限值按 113 位二进制有效数字舍入。
+
+`Decimal` 的 `/` 返回按当前精度舍入的小数商。`%` 先求向零截断的整数商所对应的余数，再按当前精度舍入。例如 `7.5 / 2` 的小数商是 `3.75`，而整数商 `3` 对应的余数是 `1.5`。
 
 ~~~ax
 var i32 count = 2
@@ -181,7 +211,24 @@ show_limit()
 
 `def i32 add(i32 a, i32 b)` 声明有返回值的函数，返回类型和参数类型都写在名字前面。省略返回类型可定义过程，如 `def greet(str name)`。数组参数可写成 `int items[]` 或 `int[] items`，数组返回类型写在函数名前，如 `def int[] pair(int a, int b)`。
 
-在函数体里，**用一对外层圆括号包住整条表达式语句**，会立即返回括号中的值并退出函数。`((a + b) ** 2)` 会返回，`(a + b) ** 2` 是普通表达式。`((a, b))` 和 `([a, b])` 返回数组。过程中单独写 `()` 会立即退出。在表达式中，`()` 仍构造空数组，所以返回空数组可写 `(())`。
+在函数体里，**用一对外层圆括号包住整条表达式语句**，会立即返回括号中的值并退出函数。`((a + b) ** 2)` 会返回，`(a + b) ** 2` 是普通表达式。`([a, b])` 返回数组，`([])` 返回空数组。过程中单独写 `()` 会立即退出。
+
+### 多值
+
+圆括号里的逗号分隔项可以各有不同类型。多值声明按位置分别推断类型，同步赋值从左到右求出右侧的值后再写入左侧。`_` 可以丢弃对应项。多个值只能用多值声明、赋值或返回来接收。需要作为一个对象保存时使用结构体。
+
+~~~ax
+def (str, i32, bool) parse()
+    (("hello", 5, true))
+end def
+
+val (text, count, ok) = parse()
+var (a, b) = (32, 20)
+(a, b) = (a - b, a)
+(a, b) = (b, a)
+~~~
+
+返回语句的外层括号立即退出函数，内层括号列出各返回值。也可用 `(parse())` 转发全部结果。
 
 ~~~ax
 def i32 add(i32 a, i32 b)
@@ -213,7 +260,7 @@ println("{add(2, 3)}, {pair(2, 3):?}, {sign(-4)}")
 
 ### 数组与数组推导式
 
-`(a, b)` 和 `[a, b]` 都是数组字面量。空数组可写为 `()` 或 `[]`，单元素数组可写为 `(a,)` 或 `[a]`。`(a)` 在表达式中用于分组。声明中 `int values[3]` 指定固定长度，`int values[]` 声明动态数组，`val values[]` 允许自由类型元素。读取自由类型元素后可用 `as` 转为具体类型。
+`[a, b]` 是数组字面量，空数组写作 `[]`，单元素数组写作 `[a]`。`(a)` 在表达式中用于分组。声明中 `int values[3]` 指定固定长度，`int values[]` 声明动态数组，`val values[]` 允许自由类型元素。读取自由类型元素后可用 `as` 转为具体类型。
 
 索引从 0 开始，`values[i]` 取单个元素，`values[a:b]` 取包含两端的切片，`values.len()` 取长度。动态数组在向更远的索引赋值时扩容，并用默认值填补空位。
 
@@ -230,10 +277,10 @@ var u8 worse[] = [1u16, 2]   // error: cannot initialize u8 with u16 elements
 数组推导式写为 `{名称 in 来源 if 条件 | 表达式}`，其中 `if 条件` 可省略。来源可以是有限的 `range` 或任意数组表达式，包括另一个推导式。绑定名由程序员指定，在过滤条件和右侧表达式中可见。按来源顺序逐项处理，先判断条件，再计算通过项的表达式，结果是动态数组。源表达式或过滤条件中的按位或用括号包起来，例如 `if (value | 1) > 2`。要按多层顺序处理时，可以在结果表达式中显式嵌套，得到由内层结果组成的数组。
 
 ~~~ax
-val int fixed[3] = (3, 5, 7)
+val int fixed[3] = [3, 5, 7]
 var int values[] = [2, 4]
 values[3] = 8
-val singleton = (9,)
+val singleton = [9]
 val empty = ()
 val mixed[] = [1, "two", false]
 val squares = {n in range [1, 10] | n ** 2}
@@ -248,7 +295,7 @@ println("{even:?} {grid:?}")
 - `if condition` 可接 `else if condition` 和 `else`，用 `end if` 结束。
 - `switch expression` 按顺序判断 `case`，同一分支可以列出以逗号分隔的多个值，`case _` 提供默认分支。执行一个分支后退出 `switch`。
 - `while condition` 按条件循环，`loop` 一直循环，分别用 `end while`、`end loop` 结束。
-- `for value in array` 按数组顺序遍历，来源也可以直接写数组推导式。`for value in (0, 10)` 和 `for value in [0, 10]` 都只访问两个元素。
+- `for value in array` 按数组顺序遍历，来源也可以直接写数组推导式。`for value in [0, 10]` 只访问两个元素。
 - `for i in range [0, 10)` 遍历区间，`[` 和 `]` 包含端点，`(` 和 `)` 排除端点。第三项为步长，默认是 1，允许负值。开左端从起点加一步开始。
 - 可以在 `for` 后写计数器的类型：`for u64 i in range [0, n)`。不写时按端点推断——带后缀的字面量决定类型，普通字面量保持 `int`，数值放不下时自动加宽到 `i64`/`i128`；端点类型不一致时取能容纳双方的类型。实数区间用 `range [0.0, 1.0, 0.25]` 或 `range [1.1, 2.11, 0.1)`，同样支持开闭端点和步长。
 - `[...]` 始终是数组字面量，`for int i in [1, 5]` 遍历两个元素；数值区间必须写 `range`。数组遍历也可以写元素类型，`for int i in [1u8, 2u8]` 会因为元素类型不一致而报错。
@@ -290,7 +337,7 @@ end switch
 
 用 `impl Point` 或 `extend from struct Point` 定义方法。有 `self` 参数的方法可通过实例调用，`self` 不写类型。静态方法可用 `Point.origin()` 或通过实例调用。运算符也可作为方法名，如 `def Counter +(Counter rhs, self)`。
 
-枚举可列出命名变体，也可用 `of` 指定整数或字符串值，用 `..` 访问其变体。
+枚举可列出命名变体，也可用 `of` 指定整数或字符串值，用 `.` 访问其变体。
 
 ~~~ax
 struct Point
@@ -311,32 +358,152 @@ enum Name of str = "Ada" | "Lin"
 
 val Point point = { x: 3, y: 4, label: null }
 println("{point.length():.2r} {point.label == null}")
-println("{Color..Red} {Status..404} {Name.."Ada"}")
+println("{Color.Red} {Status.404} {Name."Ada"}")
 ~~~
 
 ### 泛型、导入与宏
 
 `tparam T` 在当前作用域中声明类型参数，之后的函数或结构体可使用它。实例化时可以由实参或初始化值推导类型，泛型结构体也可显式写为 `Box[i32]`。
 
-命名空间路径用 `..` 分隔。单项导入直接写 `use std..math..sin as sine`，多项可用花括号分组。标准库提供 `std..math` 和 `std..fio`。`math` 包含 `trig`、`stats` 命名空间及 `sin`、`cos`、`sqrt`、`pow`、`min`、`max` 等函数。`fio` 提供 `read_text`、`write_text` 和 `exists`。
+命名空间、结构体成员、静态方法和枚举变体统一使用 `.`。单项导入写作 `use std.math.sin`，多项可写 `use std.math.{sin, cos}`。同一作用域内声明和导入的名称须唯一，重复导入也会报错。嵌套作用域可按原有绑定规则遮蔽名称。
 
 `macro name(args)` 开始宏定义，`end macro` 结束，调用写作 `name(expression)`。当前宏实参是调用方作用域中的表达式。宏体引入的绑定在展开时拥有自己的作用域。
 
 ~~~ax
-use std..math..sin as sine
-use std..{fio as fs, math..{cos as cosine, sqrt}}
-
 tparam T
 def T first(T items[])
     (items[0])
 end def
 
-macro log(expr)
+macro show_value(expr)
     println("Value: {expr}")
 end macro
 
-log(first((sine(0), cosine(0), sqrt(4))))
+show_value(first([sin(0), cos(0), sqrt(4)]))
 ~~~
+
+### 标准库
+
+无冲突时直接写 `sin(0)`。如果 `sin` 被同名定义遮蔽，写 `math.sin(0)`。如果 `math` 也被遮蔽，写 `std.math.sin(0)`。标准库函数和常量共用这套规则。需要换名字时可以用 `as`。
+
+`math` 提供 `r64` 常量 `pi`（圆周率）和 `e`（自然对数的底）。有同名绑定时，可写 `math.pi`、`math.e`，或用完整路径 `std.math.pi`、`std.math.e`。
+
+`assert(condition)` 属于 `std` 根命名空间。条件为假时抛出 `AssertionError`。
+
+`val (q, r) = math.divmod(a, b)` 一次求得向零截断的整数商和对应余数，例如 `divmod(-17, 5)` 得到 `-3` 和 `-2`。两个定宽整数实参使用提升后的整数类型作为商和余数类型。其他数值的商为 `Integer`，余数按数值提升规则确定类型。 `Decimal` 余数受当前 `prec` 控制。除数为零时抛出 `DivisionByZero`。
+
+| 模块 | 接口 |
+| --- | --- |
+| `math` | `sqrt(x)`、`pow(x, y)`、`min(x, y)`、`max(x, y)`、`abs(x)`、`floor(x)`、`ceil(x)`、`round(x)`、`trunc(x)`、`exp(x)`、`ln(x)`、`log(x, base)`、`log2(x)`、`log10(x)`、`hypot(x, y)`、`clamp(x, low, high)` |
+| `math.trig` | `sin(x)`、`cos(x)`、`tan(x)`、`asin(x)`、`acos(x)`、`atan(x)`、`atan2(y, x)`、`sinh(x)`、`cosh(x)`、`tanh(x)`，角度用弧度 |
+| `math.stats` | `sum(values)`、`mean(values)`、`median(values)`、`variance(values)`、`std_dev(values)`，接收数值数组并返回 `r64`。方差按总体计算，空数组的总和为零 |
+| `file`（也可写 `fio`） | `read_text(path)`、`write_text(path, text)`、`exists(path)`、`is_file(path)`、`is_dir(path)`、`create_dir(path)`、`create_dirs(path)`、`remove_file(path)`、`remove_dir(path)`、`rename(from, to)`、`copy(from, to)`、`metadata(path)`、`read_dir(path)` |
+| `file` 路径 | `join(base, part)`、`parent(path)`、`filename(path)`、`extension(path)`、`replace_extension(path, ext)`、`absolute(path)`、`normalize(path)` |
+| `file` 句柄 | `fopen(path[, mode])`（默认 `"r"`）、`fcreate(path)`（以读写模式创建或截断）、`fread(handle, size)`、`fread_all(handle)`、`fwrite(handle, bytes)`、`fwrite_all(handle, bytes)`、`fseek(handle, position)`、`ftell(handle)`、`fflush(handle)`、`fclose(handle)` |
+| `io` | `read_line(stream)`、`ioread(stream, size)`、`iowrite(stream, bytes)`、`write_line(stream, text)`、`flush(stream)`。流名称用 `"stdin"`、`"stdout"`、`"stderr"`，限定名也可写 `io.read` 和 `io.write` |
+| `time` | `now()`、`monotonic()`、`sleep(seconds)`、`sleep_until(unix_seconds)`、`elapsed(start[, end])`、`timestamp([unix_seconds])`、`local_time([unix_seconds])`、`utc_time([unix_seconds])` |
+| `terminal` | `read_key()`、`poll_key()`、`read_event()`、`poll_event()`、`set_raw_mode()`、`restore_mode()`。事件包含 `kind` 和 `key`，轮询无事件时返回 `null` |
+| `net` | `tcp_connect(address)`、`tcp_listen(address)`、`udp_bind(address)`、`resolve(host)`、`accept(listener)`、`nread(handle, size)`、`nwrite(handle, bytes)`、`shutdown(handle, direction)`、`nclose(handle)`、`local_address(handle)`、`remote_address(handle)`、`set_timeout(handle, seconds)`、`set_nonblocking(handle, enabled)`、`send_to(handle, bytes, address)`、`recv_from(handle, size)`。限定名也可写 `net.read`、`net.write` 和 `net.close` |
+| `process` | `pspawn(program[, args])`、`pcurrent_id()`、`wait(handle)`、`try_wait(handle)`、`terminate(handle)`、`kill(handle)`、`exit_code(handle)`、`pclose(handle)`、`exit(code)` |
+| `thread` | `tspawn(worker[, value])`、`tcurrent_id()`、`tyield()`、`tjoin(handle)`、`detach(handle)`、`is_finished(handle)`。限定名也可写 `thread.join` |
+| `sync` | `mutex()`、`lock(handle)`、`try_lock(handle)`、`unlock(handle)`、`rwlock()`、`read_lock(handle)`、`write_lock(handle)`、`semaphore(count)`、`acquire(handle)`、`release(handle)`、`channel()`、`send(handle, text)`、`receive(handle)`、`try_receive(handle)`、`close_channel(handle)`、`close_sync(handle)` |
+| `clipboard` | `read_clipboard_text()`、`write_clipboard_text(text)`、`clear_clipboard()`、`has_clipboard_text()` |
+| `env` | `args()`、`get_env(key)`、`set_env(key, value)`、`remove_env(key)`、`current_dir()`、`set_current_dir(path)`、`temp_dir()`、`home_dir()` |
+| `cli` | `parse_args(Config[, tokens])`，见下方命令行参数声明 |
+
+- **时间**。秒数、时间戳和计时结果使用 `r64`。例如 `sleep(0.25)` 暂停四分之一秒。`now()` 返回 Unix 时间戳，`monotonic()` 用于计时。`elapsed(start)` 以当前单调时钟为终点，`elapsed(start, end)` 在同一时钟下相减。`sleep_until` 接收 Unix 时间戳。`set_timeout(handle, 0.0)` 关闭网络超时。`local_time` 和 `utc_time` 返回日期时间字符串，省略参数时使用当前时间。
+- **文件和网络**。数据使用 `u8[]`，读写计数和文件位置使用 `u64`。单次读取最多返回请求的字节数。`fread_all` 从当前位置读到末尾。`metadata` 返回 `size`、`is_file`、`is_dir`、`readonly`。`recv_from` 返回 `data` 和来源 `address`。`normalize` 按路径文本处理 `.` 和 `..`。`remove_dir` 删除空目录。
+- **资源和线程**。资源句柄是 `u64`，可显式关闭。工作函数可无参数，或接收一个 `u64` 值（也可以是资源句柄），并可返回 `u64`。`tjoin` 等待并收回结果，工作函数无结果时返回零，异常会在 `tjoin` 处抛出。工作函数及其调用链不能访问文件级变量，可用通道传输 `str`。读写锁用 `unlock` 释放，关闭通道后可继续读完已排队消息，再用 `close_sync` 释放句柄。
+- **进程和平台**。`pspawn` 直接启动程序并传入参数数组。`try_wait` 和 `exit_code` 在进程尚未退出时返回 `null`。Windows 的 `terminate` 和 `kill` 均通过系统强制终止，Unix 分别发送 SIGTERM 和 SIGKILL。`set_env` 和 `remove_env` 的修改对 Axtra 环境查询和随后通过 `pspawn` 启动的进程可见。剪贴板在 Windows 使用系统接口，在 macOS 使用 `pbcopy`/`pbpaste`，Linux 桌面使用 `wl-copy`/`wl-paste` 或 `xclip`。
+
+`size_of(type_or_value)`、`align_of(type_or_value)`、`offset_of(struct_type_or_value, field)` 是受保护的编译期内建函数，结果为 `u64` 字节数，按目标原生布局计算。布局查询接受定宽标量、指针以及具有固定原生布局的数组和结构体。作为实参的表达式只参与类型检查；布局查询不会执行它。
+
+### 命令行参数
+
+在文件顶层用 `名称 =` 开始参数配置，名称须以大写字母开头，以与名称对齐的 `end` 结束。配置可被多次引用。`argument` 按声明顺序匹配位置参数，必填位置参数须在可选位置参数之前。`option` 接收一个值，`flag` 出现即为真，缺省为假。字段名使用 ASCII 小写蛇形命名，例如 `max_count` 对应 `--max-count`，`short "m"` 增加 `-m`。
+
+~~~ax
+ProgramArgs =
+    argument input
+        type str
+        required
+    end argument
+
+    option output
+        type str
+        short "o"
+    end option
+
+    option workers
+        type u32
+        default 1
+    end option
+
+    flag verbose
+        short "v"
+    end flag
+end
+
+val options = parse_args(ProgramArgs)
+options.output.default = replace_extension(options.input, "out")
+println("{options.input} -> {options.output}, workers={options.workers}, verbose={options.verbose}")
+~~~
+
+例如运行 `program data.txt -v` 时，输出路径为 `data.out`。使用 `--output=result.bin` 时，输出路径为 `result.bin`，仍可用 `options.output.default` 查看派生默认值。`options.output.provided` 表示用户是否传了该选项。未提供且没有默认值的可选字段读作 `null`。解析后可给 `var` 或 `val` 结果中的可选值字段设置 `.default`，它只改变该绑定的默认值，之前复制的解析结果仍独立。
+
+值选项接受 `--name value`、`--name=value`、`-n value` 与 `-n=value`。`--` 后只识别位置参数。值选项的整数输入按十进制检查范围，`r32` 和 `r64` 接受有限的十进制浮点值。重复选项、未知选项、缺少必填项、缺失选项值及类型校验失败均抛出可捕获的 `ArgumentError`。
+
+`std.cli.parse_args(ProgramArgs)` 读取当前进程的参数，省略程序名。也可传入显式的 `str[]`，例如 `parse_args(ProgramArgs, ["data.txt", "-v"])`。`std.env.args()` 返回未按配置解释的参数数组。没有组合短选项、可变位置参数、自动帮助或子命令的语法。
+
+`tests/cli.ax` 演示如何在检查必填参数前处理 `--help` 和 `-h`。
+
+    .\target\debug\axc.exe .\tests\cli.ax -o .\target\build\e2e\cli
+    .\target\build\e2e\cli.exe --help
+
+### 系统 API
+
+#### 目标信息和条件编译
+
+`std.sys` 提供三个字符串常量。`os` 表示目标操作系统，例如 `"windows"`、`"linux"` 或 `"macos"`。`arch` 表示目标架构，例如 `"x86_64"` 或 `"aarch64"`。`compiler` 表示目标工具链环境，例如 `"msvc"`、`"gnu"` 或 `"musl"`。目标未指定这类环境时为 `"none"`。交叉编译时这些值取自目标，`axtra` 解释执行时取自本机。
+
+目标常量也遵循标准库的名称规则。例如 `os` 被同名绑定遮蔽时用 `sys.os`，`sys` 也被遮蔽时用 `std.sys.os`。可以用 `use std.sys.os as target_os` 导入别名。当 `if` 或 `else if` 的条件能由目标常量和字面量在编译时确定时，只对选中的分支做名称和类型检查。条件含有运行时数据时按普通条件执行。
+
+~~~ax
+if os == "windows"
+    use winapi.kernel32.GetCurrentProcessId
+    println("{GetCurrentProcessId()}")
+else if os == "linux"
+    use posix.unistd.getpid
+    println("{getpid()}")
+end if
+~~~
+
+#### 原生调用
+
+系统 API 必须用 `use` 导入。可以导入函数、类型或整个模块。导入模块后可以使用未冲突的原名，也可以用模块名或别名调用。可用模块取决于编译目标。`axtra` 使用本机平台。
+
+~~~ax
+use winapi.kernel32 as win
+val DWORD pid = win.GetCurrentProcessId()
+println("{pid}")
+~~~
+
+~~~ax
+use posix.unistd.getpid
+use posix.unistd.pid_t
+val pid_t pid = getpid()
+println("{pid}")
+~~~
+
+绑定保留系统函数的参数顺序、调用约定和返回值。`DWORD` 可用 `as u32`，Win32 `BOOL` 可用 `as bool`，`HANDLE` 和 `HWND` 的原始值可用 `as usize`。Linux 和 macOS 的 `size_t`、`ssize_t` 对应目标平台的 `usize`、`isize`。涉及原始指针的调用须在 `unsafe` 内，调用者负责缓冲区大小、编码和生命周期。`LARGE_INTEGER` 的 `as i64` 转换读取其 `QuadPart` 表示，`LPOVERLAPPED` 作为不透明指针传递。
+
+| 模块 | 当前绑定 |
+| --- | --- |
+| `winapi.kernel32` | `GetCurrentProcessId`、`GetCurrentThreadId`、`GetCurrentProcess`、`GetCurrentThread`、`GetTickCount`、`GetTickCount64`、`Sleep`、`GetLastError`、`SetLastError`、`GetStdHandle`、`CloseHandle`、`GetConsoleMode`、`SetConsoleMode`、`QueryPerformanceCounter`、`QueryPerformanceFrequency`、`WriteFile`、`ReadFile`、`GetCurrentProcessorNumber` |
+| `winapi.user32` | `GetDesktopWindow`、`GetForegroundWindow`、`IsWindow`、`GetWindowThreadProcessId`、`MessageBoxW` |
+| `posix.unistd`（Linux、macOS） | `getpid`、`getppid`、`getuid`、`geteuid`、`getgid`、`getegid`、`read`、`write`、`close`、`dup`、`dup2`、`isatty`、`getpagesize` |
+| `lxapi.libc` | `gettid` |
+| `macapi.mach` | `mach_absolute_time`、`mach_continuous_time` |
 
 ### 原始指针
 
@@ -384,9 +551,13 @@ end try
 
 ### 字符串与输入输出
 
-普通字符串用双引号，支持 `\n`、`\t` 等转义和 `{expression}` 插值。用 `{{` 和 `}}` 输出字面花括号。`{value:?}` 使用调试格式，`{value:.2r}` 以两位小数输出。用 `r"…"`、`r#"…"#` 或 `r#tag"…"#tag` 写原始字符串，用三个双引号界定多行字符串。
+普通字符串用双引号，支持 `\n`、`\t` 等转义，花括号按原样保留。用 `r"…"`、`r#"…"#` 或 `r#tag"…"#tag` 写原始字符串，用三个双引号界定多行字符串。
 
-`print` 输出文本，`println` 在末尾另起一行。`input("Age: {{}}")` 中的每个 `{{}}` 读取一个以空白分隔的输入项。输入默认是 `str`，有目标类型时按该类型转换。可用多目标声明一次读取多个值，如 `val real width, height = input("Size: {{}}{{}}")`。
+`print`、`println` 和 `std.format` 会解析直接传入的字符串字面量中的 `{expression}`。模板中的 `{{` 和 `}}` 分别生成字面花括号，`{value:?}` 使用调试格式，`{value:.2r}` 保留两位小数。`std.format` 返回格式化后的 `str`，可以直接写 `format`，例如 `val message = format("Count: {count}")`。传入普通字符串变量时会直接使用其文本。
+
+`print` 输出文本，`println` 在末尾追加换行。`println()` 单独输出一个换行。`input("Age: {{}}")` 中的每个 `{{}}` 是读取一个以空白分隔的输入项的位置标记。动态提示可以先用 `print` 输出。输入默认是 `str`，有目标类型时按该类型转换。可用多目标声明一次读取多个值，如 `val real width, height = input("Size: {{}}{{}}")`。
+
+终端和 `stderr` 即时输出。`stdout` 重定向到文件或管道时，内建输出和 `std.io` 共用缓冲区。读取输入前以及程序退出时会刷新输出，也可以用 `std.io.flush("stdout")` 立即发送缓冲的数据。
 
 ~~~ax
 val int age = input("Age: {{}}")

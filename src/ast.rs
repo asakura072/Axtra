@@ -22,8 +22,8 @@ pub enum ExprKind {
     Bool(bool),
     Null,
     Name(String),
-    Path(Vec<String>),
     Group(Box<Expr>),
+    LayoutType(TypeName, Option<Box<Expr>>),
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
     Cast(Box<Expr>, TypeName),
@@ -32,6 +32,7 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     Slice(Box<Expr>, Box<Expr>, Box<Expr>),
     Array(Vec<Expr>),
+    Multi(Vec<Expr>),
     Comprehension(Comprehension),
     Object(Vec<(String, Expr)>),
 }
@@ -137,9 +138,29 @@ pub struct ExceptionHandler {
     pub body: Vec<Stmt>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliKind {
+    Argument,
+    Option,
+    Flag,
+}
+
+#[derive(Clone, Debug)]
+pub struct CliField {
+    pub pos: Pos,
+    pub kind: CliKind,
+    pub name: String,
+    pub ty: Option<TypeName>,
+    pub short: Option<char>,
+    pub required: bool,
+    pub default: Option<Expr>,
+}
+
 #[derive(Clone, Debug)]
 pub enum StmtKind {
     Decl(Decl),
+    MultiDecl(Binding, Vec<String>, Expr),
+    Cli(String, Vec<CliField>),
     Expr(Expr),
     Assign(Expr, String, Option<Expr>),
     If(Vec<(Expr, Vec<Stmt>)>, Vec<Stmt>),

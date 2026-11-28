@@ -1,0 +1,24 @@
+print("line")
+io.write_line("stdout", " 界🙂")
+
+var u8 data[] = [65, 66, 10]
+val original = data
+assert(io.write("stdout", data) == 3)
+flush("stdout")
+data[0] = 67
+assert(io.write("stdout", data) == 3)
+
+val file = fopen("output-order.bin", "w+")
+assert(fwrite(file, data) == 3)
+fwrite_all(file, original)
+fflush(file)
+assert(ftell(file) == 6)
+assert(fseek(file, 0) == 0)
+val written = fread_all(file)
+assert(written[0] == 67 and written[1] == 66 and written[2] == 10)
+assert(written[3] == 65 and written[4] == 66 and written[5] == 10)
+fclose(file)
+remove_file("output-order.bin")
+
+print("tail")
+println()

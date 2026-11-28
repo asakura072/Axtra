@@ -1,5 +1,5 @@
 enum Mode = Blue | Red
-use Mode..Blue as blue
+use Mode.Blue as blue
 tparam T
 
 struct Box
@@ -72,9 +72,9 @@ loop
     break
 end loop
 switch blue
-case Mode..Red
+case Mode.Red
     println("red")
-case Mode..Blue
+case Mode.Blue
     println("blue")
 case _
     println("default")
@@ -85,7 +85,7 @@ println("control={total}:{extra}:{box.get()}:{user.email}:{omitted(0)}")
 println("copy={other:?}, mutated={copy:?}, returns={early(-1)}/{early(8)}")
 println("short={false and divide()}/{true or divide()}")
 var array_sum = 0
-for v in (2, 5)
+for v in [2, 5]
     array_sum += v
 end for
 for v in [3, 7]

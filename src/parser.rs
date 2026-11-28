@@ -2,6 +2,7 @@ use crate::ast::*;
 use crate::syntax::{self, At, Error, Pos, Result, Token};
 
 struct Parser {
+    input: Vec<char>,
     tokens: Vec<At>,
     next: usize,
     blocks: Vec<(&'static str, Pos)>,
@@ -10,17 +11,28 @@ struct Parser {
 const KEYWORDS: &[&str] = &[
     "def", "end", "var", "val", "fin", "mv", "struct", "impl", "enum", "if", "else", "while",
     "for", "in", "range", "loop", "break", "skip", "switch", "case", "try", "except", "and", "or",
-    "not", "xor", "as", "use", "macro", "tparam", "extend", "from", "opt", "goto", "prec", "true",
-    "false", "null", "unsafe",
+    "not", "xor", "as", "use", "macro", "tparam", "extend", "from", "opt", "goto", "prec", "null",
+    "unsafe",
 ];
 
 pub fn parse(source: &str) -> Result<Vec<Stmt>> {
-    let mut p = Parser::new(source, Pos { line: 1, col: 1 })?;
+    let mut p = Parser::new(source, Pos { line: 1, col: 1 });
     p.body()
 }
 
+pub fn parse_interactive(source: &str, line: usize) -> Result<Vec<Stmt>> {
+    let source = syntax::normalize(source);
+    let source = source.strip_suffix('\n').unwrap_or(&source);
+    let mut p = Parser::new(source, Pos { line, col: 1 });
+    p.body().map_err(|err| {
+        let eof = p.tokens.last().unwrap().pos;
+        let incomplete = err.incomplete || p.eof() && err.pos == eof;
+        err.at_eof(incomplete)
+    })
+}
+
 pub fn parse_expression(source: &str, pos: Pos) -> Result<Expr> {
-    let mut p = Parser::new(source, pos)?;
+    let mut p = Parser::new(source, pos);
     p.lines();
     let expr = p.expr(0)?;
     p.lines();
@@ -31,12 +43,15 @@ pub fn parse_expression(source: &str, pos: Pos) -> Result<Expr> {
 }
 
 impl Parser {
-    fn new(source: &str, pos: Pos) -> Result<Self> {
-        Ok(Self {
-            tokens: syntax::lex(source, pos)?,
+    fn new(source: &str, pos: Pos) -> Self {
+        let input: Vec<char> = syntax::normalize(source).chars().collect();
+        let tokens = syntax::lex(&input, 0, pos);
+        Self {
+            input,
+            tokens,
             next: 0,
             blocks: vec![],
-        })
+        }
     }
 
     fn at(&self) -> &At {
@@ -107,13 +122,17 @@ impl Parser {
     }
 
     fn error<T>(&self, message: impl Into<String>) -> Result<T> {
-        Err(Error::new(self.at().pos, message))
+        Err(match &self.at().token {
+            Token::Error(error) => error.clone(),
+            _ => Error::new(self.at().pos, message),
+        })
     }
 
     fn name(&mut self) -> Result<String> {
         let at = self.bump();
         match at.token {
             Token::Word(word) if !KEYWORDS.contains(&word.as_str()) => Ok(word),
+            Token::Error(error) => Err(error),
             _ => Err(Error::new(at.pos, "expected an identifier")),
         }
     }
@@ -229,7 +248,30 @@ impl Parser {
     fn statement(&mut self) -> Result<Stmt> {
         let pos = self.at().pos;
         let kind = match self.word_at(0) {
+            Some("var" | "val" | "fin") if self.look(1) == &Token::Symbol("(") => {
+                let binding = self.binding().unwrap();
+                self.need("(")?;
+                self.lines();
+                let mut names = vec![self.name()?];
+                while self.eat(",") {
+                    self.lines();
+                    names.push(self.name()?);
+                }
+                if names.len() < 2 {
+                    return self.error("a multi-value declaration needs at least two names");
+                }
+                self.need(")")?;
+                self.need("=")?;
+                StmtKind::MultiDecl(binding, names, self.expr(0)?)
+            }
             Some("var" | "val" | "fin") => StmtKind::Decl(self.declaration()?),
+            Some(name)
+                if name.chars().next().is_some_and(char::is_uppercase)
+                    && self.look(1) == &Token::Symbol("=")
+                    && self.look(2) == &Token::Line =>
+            {
+                self.cli_configuration(pos)?
+            }
             Some("if") => {
                 self.bump();
                 let condition = self.expr(0)?;
@@ -532,6 +574,82 @@ impl Parser {
         })
     }
 
+    fn cli_configuration(&mut self, pos: Pos) -> Result<StmtKind> {
+        let name = self.name()?;
+        self.need("=")?;
+        self.finish()?;
+        let mut fields = Vec::new();
+        while !self.word("end") {
+            let field_pos = self.at().pos;
+            let (keyword, kind) = match self.word_at(0) {
+                Some("argument") => ("argument", CliKind::Argument),
+                Some("option") => ("option", CliKind::Option),
+                Some("flag") => ("flag", CliKind::Flag),
+                _ => {
+                    return self
+                        .error("expected argument, option, flag, or end in CLI configuration");
+                }
+            };
+            if field_pos.col <= pos.col {
+                return self.error("CLI fields must be indented under the configuration");
+            }
+            self.bump();
+            let field_name = self.name()?;
+            self.open(keyword, field_pos)?;
+            let mut field = CliField {
+                pos: field_pos,
+                kind,
+                name: field_name,
+                ty: None,
+                short: None,
+                required: false,
+                default: None,
+            };
+            while !self.boundary() {
+                match self.word_at(0) {
+                    Some("type") if field.ty.is_none() => {
+                        self.bump();
+                        field.ty = Some(self.ty()?);
+                    }
+                    Some("short") if field.short.is_none() => {
+                        self.bump();
+                        let at = self.bump();
+                        let Token::Text(text) = at.token else {
+                            return Err(Error::new(at.pos, "short expects one ASCII letter"));
+                        };
+                        let bytes = text.text.as_bytes();
+                        if bytes.len() != 1 || !bytes[0].is_ascii_alphabetic() {
+                            return Err(Error::new(at.pos, "short expects one ASCII letter"));
+                        }
+                        field.short = Some(char::from(bytes[0]));
+                    }
+                    Some("required") if !field.required => {
+                        self.bump();
+                        field.required = true;
+                    }
+                    Some("default") if field.default.is_none() => {
+                        self.bump();
+                        field.default = Some(self.expr(0)?);
+                    }
+                    _ => {
+                        return self.error(
+                            "expected a unique CLI property: type, short, required, or default",
+                        );
+                    }
+                }
+                self.finish()?;
+            }
+            self.close(false)?;
+            self.finish()?;
+            fields.push(field);
+        }
+        if self.at().pos.col != pos.col {
+            return self.error("CLI configuration end must align with its name");
+        }
+        self.bump();
+        Ok(StmtKind::Cli(name, fields))
+    }
+
     fn use_path(
         &mut self,
         prefix: Vec<String>,
@@ -553,8 +671,11 @@ impl Parser {
             }
         }
         let mut path = prefix;
-        path.push(self.name()?);
-        if self.eat("..") {
+        path.push(self.path_component()?);
+        if self.symbol("..") {
+            return self.error("use . for namespace and member access");
+        }
+        if self.eat(".") {
             return self.use_path(path, out);
         }
         let alias = if self.eat_word("as") {
@@ -734,7 +855,20 @@ impl Parser {
         let pos = self.at().pos;
         self.need_word("def")?;
         let start = self.next;
-        let result = if self.word_at(0).is_some() {
+        let result = if self.eat("(") {
+            self.lines();
+            let mut args = vec![self.ty()?];
+            while self.eat(",") {
+                self.lines();
+                args.push(self.ty()?);
+            }
+            self.lines();
+            self.need(")")?;
+            if args.len() < 2 {
+                return self.error("a multi-value return type needs at least two types");
+            }
+            Some(TypeName { name: String::new(), args, pointers: 0, array: None })
+        } else if self.word_at(0).is_some() {
             let ty = self.ty()?;
             if method && self.symbol("(") && ty.pointers > 0 {
                 self.next -= 1;
@@ -828,7 +962,6 @@ impl Parser {
     }
 
     fn simple(&mut self) -> Result<StmtKind> {
-        let starts_with_paren = self.symbol("(");
         let expr = self.expr(0)?;
         if let Token::Symbol(
             op @ ("=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<="
@@ -846,7 +979,7 @@ impl Parser {
         }
         Ok(match expr.kind {
             ExprKind::Group(inner) => StmtKind::Return(Some(*inner)),
-            ExprKind::Array(ref elements) if starts_with_paren && elements.is_empty() => {
+            ExprKind::Multi(ref elements) if elements.is_empty() => {
                 StmtKind::Return(None)
             }
             _ => StmtKind::Expr(expr),
@@ -861,23 +994,14 @@ impl Parser {
         let at = self.bump();
         let pos = at.pos;
         let first = match at.token {
+            Token::Error(error) => return Err(error),
             Token::Num(n) => ExprKind::Number(n),
             Token::Text(s) => ExprKind::Text(s),
             Token::Char(c) => ExprKind::Char(c),
-            Token::Word(w) if w == "true" || w == "false" => ExprKind::Bool(w == "true"),
+            Token::Bool(value) => ExprKind::Bool(value),
             Token::Word(w) if w == "null" => ExprKind::Null,
             Token::Word(w) if w == "not" => ExprKind::Unary(w, Box::new(self.expr(13)?)),
-            Token::Word(w) if !KEYWORDS.contains(&w.as_str()) => {
-                if self.eat("..") {
-                    let mut path = vec![w, self.path_component()?];
-                    while self.eat("..") {
-                        path.push(self.path_component()?);
-                    }
-                    ExprKind::Path(path)
-                } else {
-                    ExprKind::Name(w)
-                }
-            }
+            Token::Word(w) if !KEYWORDS.contains(&w.as_str()) => ExprKind::Name(w),
             Token::Symbol(s @ ("-" | "+" | "~")) => {
                 ExprKind::Unary(s.to_owned(), Box::new(self.expr(13)?))
             }
@@ -894,14 +1018,14 @@ impl Parser {
             Token::Symbol("(") => {
                 self.lines();
                 if self.eat(")") {
-                    ExprKind::Array(vec![])
+                    ExprKind::Multi(vec![])
                 } else {
                     let first = self.expr(0)?;
                     self.lines();
                     if self.eat(",") {
                         let mut values = vec![first];
                         values.extend(self.expr_list(")")?);
-                        ExprKind::Array(values)
+                        ExprKind::Multi(values)
                     } else {
                         self.need(")")?;
                         ExprKind::Group(Box::new(first))
@@ -918,9 +1042,12 @@ impl Parser {
         let mut lhs = Expr { kind: first, pos };
         loop {
             let kind = if min <= 16 && self.eat("(") {
-                ExprKind::Call(Box::new(lhs), self.expr_list(")")?)
+                let args = self.call_arguments(&lhs)?;
+                ExprKind::Call(Box::new(lhs), args)
+            } else if min <= 16 && self.symbol("..") {
+                return self.error("use . for namespace and member access");
             } else if min <= 16 && self.eat(".") {
-                ExprKind::Field(Box::new(lhs), self.name()?)
+                ExprKind::Field(Box::new(lhs), self.path_component()?)
             } else if min <= 16 && self.eat("[") {
                 let lo = self.expr(0)?;
                 if self.eat(":") {
@@ -1032,6 +1159,90 @@ impl Parser {
                 Ok(literal.text)
             }
             _ => self.name(),
+        }
+    }
+
+    fn call_arguments(&mut self, callee: &Expr) -> Result<Vec<Expr>> {
+        if matches!(&callee.kind, ExprKind::Name(name)
+            if matches!(name.as_str(), "size_of" | "align_of" | "offset_of"))
+        {
+            self.lines();
+            let start = self.next;
+            let pos = self.at().pos;
+            if let Ok(ty) = self.ty()
+                && (ty.pointers != 0 || ty.array.is_some() || !ty.args.is_empty())
+            {
+                self.lines();
+                if self.symbol(")") || self.symbol(",") {
+                    let type_end = self.next;
+                    self.next = start;
+                    let value = self.expr(0).ok();
+                    self.lines();
+                    let value = value.filter(|_| self.next == type_end).map(Box::new);
+                    self.next = type_end;
+                    let mut arguments = vec![Expr {
+                        kind: ExprKind::LayoutType(ty, value),
+                        pos,
+                    }];
+                    if !self.eat(")") {
+                        self.need(",")?;
+                        arguments.extend(self.expr_list(")")?);
+                    }
+                    return Ok(arguments);
+                }
+            }
+            self.next = start;
+        }
+        let start = self.next;
+        match self.expr_list(")") {
+            Ok(args) => Ok(args),
+            Err(error) => self.retry_template_argument(start, error),
+        }
+    }
+
+    /// A format argument can contain a quoted expression within its braces.
+    /// Ordinary argument syntax wins when it parses successfully.
+    fn retry_template_argument(&mut self, start: usize, original: Error) -> Result<Vec<Expr>> {
+        let mut first = start;
+        while matches!(self.tokens[first].token, Token::Line | Token::Symbol("(")) {
+            first += 1;
+        }
+        let At {
+            token: Token::Text(text),
+            pos,
+            offset,
+        } = &self.tokens[first]
+        else {
+            return Err(original);
+        };
+        if text.template_only || !text.text.contains('{') || self.input[*offset] != '"' {
+            return Err(original);
+        }
+        let pos = *pos;
+        let offset = *offset;
+        let Ok((literal, end, end_pos)) = syntax::quoted_template(&self.input, offset, pos) else {
+            return Err(original);
+        };
+        if literal.text == text.text {
+            return Err(original);
+        }
+        let failure = self.next;
+        let tail = self.tokens.split_off(first);
+        self.tokens.push(At {
+            token: Token::Text(literal),
+            pos,
+            offset,
+        });
+        self.tokens.extend(syntax::lex(&self.input, end, end_pos));
+        self.next = start;
+        match self.expr_list(")") {
+            Ok(args) => Ok(args),
+            Err(_) => {
+                self.tokens.truncate(first);
+                self.tokens.extend(tail);
+                self.next = failure;
+                Err(original)
+            }
         }
     }
 

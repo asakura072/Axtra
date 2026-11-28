@@ -1,4 +1,4 @@
-use super::expr::{check_static_bound, expand_path, shape_differs, valid_module, validate_number};
+use super::expr::{check_static_bound, expand_path, shape_differs, validate_number};
 use super::*;
 use crate::ast::{Decl, ExceptionHandler, ExprKind as E, Iter, StmtKind as S};
 
@@ -33,6 +33,7 @@ impl Compiler {
         code: &[Stmt],
         global: bool,
     ) -> Result<()> {
+        self.check_scope_names(code)?;
         self.prepare(env, code, global)?;
         let mut labels = HashMap::new();
         for stmt in code {
@@ -63,6 +64,55 @@ impl Compiler {
         Ok(())
     }
 
+    fn check_scope_names(&self, code: &[Stmt]) -> Result<()> {
+        let mut positions = HashMap::new();
+        let mut add = |name: &str, pos| {
+            if name == "_" {
+                return Ok(());
+            }
+            if name == "std" || builtin(name) {
+                return Err(Error::new(pos, format!("{name} is a reserved name")));
+            }
+            if let Some(previous) = positions.insert(name.to_owned(), pos) {
+                return Err(
+                    Error::new(pos, format!("duplicate name {name} in this scope"))
+                        .related(previous, "first declaration in this scope"),
+                );
+            }
+            Ok(())
+        };
+        for stmt in code {
+            match &stmt.kind {
+                S::Decl(decl) => {
+                    for (name, _) in &decl.targets {
+                        add(name, stmt.pos)?;
+                    }
+                }
+                S::MultiDecl(_, names, _) => {
+                    for name in names {
+                        add(name, stmt.pos)?;
+                    }
+                }
+                S::Function(fun) => add(&fun.name, fun.pos)?,
+                S::Structure(name, _)
+                | S::Enum(name, ..)
+                | S::Macro(name, ..)
+                | S::Cli(name, _)
+                | S::TParam(name) => add(name, stmt.pos)?,
+                S::Use(paths) => {
+                    for (parts, alias) in paths {
+                        add(
+                            alias.as_ref().unwrap_or_else(|| parts.last().unwrap()),
+                            stmt.pos,
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn prepare(&mut self, env: &mut Scope, code: &[Stmt], global: bool) -> Result<()> {
         let mut local = env.clone();
         for stmt in code {
@@ -80,6 +130,7 @@ impl Compiler {
                     self.precision(&mut local, *digits, *base, stmt.pos)?
                 }
                 S::Use(paths) => self.import(&mut local, paths, stmt.pos)?,
+                S::Cli(name, fields) => self.declare_cli(&local, name, fields, stmt.pos, global)?,
                 S::Structure(name, fields) => {
                     if !type_name(name) || scalar(name).is_some() || self.enums.contains_key(name) {
                         return Err(Error::new(
@@ -131,10 +182,7 @@ impl Compiler {
         for stmt in code {
             match &stmt.kind {
                 S::Function(fun) => {
-                    if builtin(&fun.name)
-                        || !seen.insert(fun.name.clone())
-                        || env.macros.contains_key(&fun.name)
-                    {
+                    if builtin(&fun.name) || !seen.insert(fun.name.clone()) {
                         return Err(Error::new(
                             fun.pos,
                             format!("duplicate or reserved name {}", fun.name),
@@ -143,6 +191,7 @@ impl Compiler {
                     self.binding_name(&fun.name, env, fun.pos)?;
                     let id = self.register(fun, None, env, global)?;
                     env.funcs.insert(fun.name.clone(), id);
+                    env.names.insert(fun.name.clone(), NameSource::Function);
                 }
                 S::Impl(owner, methods) => {
                     if !self.records.contains_key(&owner.name) {
@@ -166,7 +215,7 @@ impl Compiler {
                     }
                 }
                 S::Macro(name, args, body) => {
-                    if builtin(name) || !seen.insert(name.clone()) || env.funcs.contains_key(name) {
+                    if builtin(name) || !seen.insert(name.clone()) {
                         return Err(Error::new(
                             stmt.pos,
                             format!("duplicate or reserved name {name}"),
@@ -190,6 +239,7 @@ impl Compiler {
                         scope: env.clone(),
                     });
                     env.macros.insert(name.clone(), id);
+                    env.names.insert(name.clone(), NameSource::Macro);
                 }
                 _ => {}
             }
@@ -271,8 +321,16 @@ impl Compiler {
         pos: Pos,
     ) -> Result<()> {
         for (parts, alias) in paths {
+            if let Some(source) = env.names.get(&parts[0])
+                && *source != NameSource::Import
+            {
+                return Err(Error::new(
+                    pos,
+                    format!("{} does not name an importable namespace", parts[0]),
+                ));
+            }
             let path = expand_path(env, parts);
-            let local = alias.as_ref().unwrap_or_else(|| path.last().unwrap());
+            let local = alias.as_ref().unwrap_or_else(|| parts.last().unwrap());
             if builtin(local) || path.last().is_some_and(|p| builtin(p)) {
                 return Err(Error::new(pos, "built-ins cannot be imported or shadowed"));
             }
@@ -281,13 +339,26 @@ impl Compiler {
                     .enums
                     .get(&path[0])
                     .is_some_and(|e| e.variants.iter().any(|(n, _)| *n == path[1]));
-            if !valid_module(&path) && !enum_member {
+            if !super::stdlib::valid_module(&path) && !enum_member && !self.system_import(&path, pos)? {
                 return Err(Error::new(
                     pos,
-                    format!("unknown import {}", path.join("..")),
+                    format!("unknown import {}", path.join(".")),
                 ));
             }
+            if let Some(variable) = env
+                .vars
+                .get(local)
+                .filter(|var| var.binding == Binding::Fin)
+            {
+                return Err(
+                    Error::new(pos, format!("cannot shadow fin {local}")).related(
+                        self.warnings[variable.warning].error.pos,
+                        "original fin declaration",
+                    ),
+                );
+            }
             env.imports.insert(local.clone(), path);
+            env.names.insert(local.clone(), NameSource::Import);
         }
         Ok(())
     }
@@ -374,10 +445,25 @@ impl Compiler {
         let pos = stmt.pos;
         match &stmt.kind {
             S::Decl(d) => self.declaration(l, env, d, pos, global)?,
+            S::MultiDecl(binding, names, rhs) => {
+                for name in names {
+                    self.binding_name(name, env, pos)?;
+                }
+                let hints = vec![None; names.len()];
+                let values = self.multi_values(l, env, rhs, &hints)?;
+                for (name, value) in names.iter().zip(values) {
+                    let declared = value.ty.nominal();
+                    self.bind_value(l, env, name, Some(value), Some(declared), *binding, pos, global);
+                }
+            }
+            S::Cli(..) => {}
             S::Assign(place, op, rhs) => self.assignment(l, env, place, op, rhs.as_ref())?,
             S::Expr(e) => {
                 let v = self.expression(l, env, e, None)?;
-                if v.ty != Ty::Void {
+                if v.ty != Ty::Void && global && l.echo {
+                    let text = l.value(FORMAT, [v.arg, 0.into(), 0.into()], "?", STR_T);
+                    l.value(PRINT, [text.arg, 1.into(), 0.into()], "", Ty::Void);
+                } else if v.ty != Ty::Void {
                     self.warning(
                         pos,
                         if matches!(e.kind, E::Call(..)) {
@@ -489,6 +575,16 @@ impl Compiler {
                 return Err(Error::new(pos, "a procedure cannot return a value"));
             }
             0.into()
+        } else if let Ty::Multi(types) = l.result.clone() {
+            let expr = expr.ok_or_else(|| Error::new(pos, "this function must return multiple values"))?;
+            let hints = types.into_iter().map(Some).collect::<Vec<_>>();
+            let values = self.multi_values(l, env, expr, &hints)?;
+            l.return_shapes.push(Ty::Multi(values.iter().map(|value| value.ty.clone()).collect()));
+            let mut packet = l.value(OBJECT, [0.into(); 3], "", Ty::Void);
+            for (index, value) in values.into_iter().enumerate() {
+                packet = l.value(FIELD_SET, [packet.arg, value.arg, 0.into()], index.to_string(), Ty::Void);
+            }
+            packet.arg
         } else {
             let expr = expr.ok_or_else(|| Error::new(pos, "this function must return a value"))?;
             let wanted = l.result.clone();
@@ -499,6 +595,106 @@ impl Compiler {
         };
         l.ending(End::Return(result));
         l.fresh();
+        Ok(())
+    }
+
+    fn multi_values(
+        &mut self, l: &mut Lower, env: &mut Scope, mut rhs: &Expr, hints: &[Option<Ty>],
+    ) -> Result<Vec<Value>> {
+        while let E::Group(inner) = &rhs.kind {
+            rhs = inner;
+        }
+        let arity = |actual| Error::new(rhs.pos, format!(
+            "expected {} values, got {actual}", hints.len()
+        ));
+        let mut values = Vec::with_capacity(hints.len());
+        match &rhs.kind {
+            E::Multi(items) => {
+                if items.len() != hints.len() {
+                    return Err(arity(items.len()));
+                }
+                for (item, hint) in items.iter().zip(hints) {
+                    let value = self.expression(l, env, item, hint.as_ref())?;
+                    let value = if let Some(ty) = hint {
+                        self.convert(l, env, value, ty, item.pos, false)?
+                    } else {
+                        value
+                    };
+                    if value.ty == Ty::Void {
+                        return Err(Error::new(item.pos, "a procedure has no value"));
+                    }
+                    // Arrays may be read directly from a binding. Snapshot at
+                    // evaluation time, before later expressions can mutate it.
+                    let mut value = self.own(l, value);
+                    value.fresh = true;
+                    values.push(value);
+                }
+            }
+            E::Call(callee, args) => {
+                let packet = self.call_expr(l, env, callee, args, None)?;
+                let Ty::Multi(types) = packet.ty else {
+                    return Err(Error::new(rhs.pos, "expected a call returning multiple values"));
+                };
+                if types.len() != hints.len() {
+                    return Err(arity(types.len()));
+                }
+                for (index, (ty, hint)) in types.into_iter().zip(hints).enumerate() {
+                    let mut value = l.value(FIELD, [packet.arg, 0.into(), 0.into()], index.to_string(), ty);
+                    if let Some(ty) = hint {
+                        value = self.convert(l, env, value, ty, rhs.pos, false)?;
+                    }
+                    values.push(value);
+                }
+            }
+            _ => return Err(Error::new(rhs.pos, "expected a parenthesized value list or a multi-value call")),
+        }
+        Ok(values)
+    }
+
+    fn multi_assignment(
+        &mut self, l: &mut Lower, env: &mut Scope, places: &[Expr], rhs: &Expr, pos: Pos,
+    ) -> Result<()> {
+        if places.len() < 2 {
+            return Err(Error::new(pos, "a multi-value assignment needs at least two names"));
+        }
+        let mut seen = BTreeSet::new();
+        let mut targets = Vec::with_capacity(places.len());
+        for place in places {
+            let E::Name(name) = &place.kind else {
+                return Err(Error::new(place.pos, "multi-value assignment expects variable names"));
+            };
+            if name == "_" {
+                targets.push(None);
+                continue;
+            }
+            if !seen.insert(name) {
+                return Err(Error::new(place.pos, format!("duplicate assignment target {name}")));
+            }
+            let data = env.vars.get(name)
+                .filter(|_| env.names.get(name) == Some(&NameSource::Value))
+                .cloned().ok_or_else(|| Error::new(place.pos, format!("unknown variable {name}")))?;
+            if data.binding != Binding::Var {
+                return Err(Error::new(place.pos, format!("{name} is immutable")));
+            }
+            if let Some(moved_at) = data.moved {
+                return Err(moved_error(name, place.pos, moved_at));
+            }
+            targets.push(Some((name, data)));
+        }
+        let hints = targets.iter().map(|entry| entry.as_ref().and_then(|(_, data)| data.declared.get().cloned())).collect::<Vec<_>>();
+        let values = self.multi_values(l, env, rhs, &hints)?;
+        for (target, value) in targets.into_iter().zip(values) {
+            let Some((name, data)) = target else { continue };
+            if data.slot.global && !l.entry {
+                self.global_access.insert(data.slot, name.clone());
+            }
+            data.declared.get_or_init(|| value.ty.nominal());
+            let value = self.own(l, value);
+            l.set(data.slot, value.arg);
+            let target = env.vars.get_mut(name).unwrap();
+            target.ty = value.ty;
+            target.maybe_uninit = false;
+        }
         Ok(())
     }
 
@@ -688,9 +884,10 @@ impl Compiler {
         let warning = self.warning(
             pos,
             format!("unused variable {name}"),
-            name.starts_with('_'),
+            name.starts_with('_') || global && l.echo,
         );
         env.macro_args.remove(name);
+        env.names.insert(name.into(), NameSource::Value);
         if let Some(previous) = env.vars.insert(
             name.into(),
             Variable {
@@ -717,6 +914,15 @@ impl Compiler {
         op: &str,
         rhs: Option<&Expr>,
     ) -> Result<()> {
+        if let E::Multi(places) = &place.kind {
+            if op != "=" {
+                return Err(Error::new(place.pos, "multi-value assignment uses ="));
+            }
+            return self.multi_assignment(l, env, places, rhs.unwrap(), place.pos);
+        }
+        if self.set_cli_default(l, env, place, op, rhs)? {
+            return Ok(());
+        }
         let mut ungrouped = place;
         while let E::Group(inner) = &ungrouped.kind {
             ungrouped = inner;
@@ -786,6 +992,7 @@ impl Compiler {
         let data = env
             .vars
             .get(name)
+            .filter(|_| env.names.get(name) == Some(&NameSource::Value))
             .cloned()
             .ok_or_else(|| Error::new(root.pos, format!("unknown variable {name}")))?;
         if data.binding != Binding::Var {
@@ -967,7 +1174,15 @@ impl Compiler {
     ) -> Result<()> {
         let done = l.block();
         let mut outputs = vec![];
+        let mut fallback = fallback;
         for (cond, body) in branches {
+            if let Some(taken) = self.target_test(env, cond) {
+                if taken {
+                    fallback = body;
+                    break;
+                }
+                continue;
+            }
             let test = self.expression(l, env, cond, Some(&BOOL_T))?;
             self.boolean(&test, cond.pos)?;
             let yes = l.block();
@@ -1653,7 +1868,17 @@ impl Compiler {
                 "ValueError",
                 "IndexError",
                 "IoError",
+                "ArgumentError",
+                "AssertionError",
                 "InputError",
+                "ResourceError",
+                "TimeError",
+                "TerminalError",
+                "NetworkError",
+                "ProcessError",
+                "ThreadError",
+                "SyncError",
+                "ClipboardError",
             ];
             if !TYPES.contains(&error.name.as_str())
                 || error.array.is_some()

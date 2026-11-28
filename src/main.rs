@@ -1,18 +1,15 @@
-mod abi;
-mod ast;
 mod backend_args;
-mod diagnostic;
-mod ir;
-mod parser;
-mod sema;
-mod syntax;
+mod runtime_archive;
 
+use axc::{diagnostic, ir, parser, sema, syntax};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const HOST: &str = env!("AXC_HOST");
+const RUST_TARGETS: &str = include_str!(concat!(env!("OUT_DIR"), "/rust-targets.txt"));
 #[cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"))]
 const WINDOWS_OUTPUT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/windows_output.obj"));
 #[cfg(not(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc")))]
@@ -46,6 +43,7 @@ fn run() -> Result<(), String> {
                 println!(
                     "Usage: axc <source> [--output/-o <path>] [--target/-t <target>] [-O0|-O1|-O2|-O3] [backend options]\n\
                      Default optimization: -O2\n\
+                     --target/-t <name>  Select a target by its Rust target name (default: host)\n\
                      --static-crt        Bundle the CRT for native Windows MSVC builds\n\
                      --driver-arg <arg>  Pass an argument to clang or zig cc\n\
                      --llvm-arg <arg>    Pass an argument through the driver's -mllvm option\n\
@@ -92,25 +90,27 @@ fn run() -> Result<(), String> {
         }
     }
     let file = file.ok_or("expected a source file. See axc --help")?;
+    let rust_target = rust_target_name(target.as_deref())?;
+    let native = rust_target == HOST;
+    let zig_target = if native {
+        None
+    } else {
+        Some(zig_target_name(rust_target)?)
+    };
     let source = fs::read_to_string(&file).map_err(|err| format!("{}: {err}", file.display()))?;
     let source = syntax::normalize(&source);
     let diagnostics = diagnostic::Source::new(&file, &source);
     let report = |error: syntax::Error| diagnostics.render("error", &error);
     let ast = parser::parse(&source).map_err(report)?;
-    let (rust_target, zig_target) = match target {
-        None => (HOST.into(), zig_name(HOST)),
-        Some(target) => (rust_name(&target), zig_name(&target)),
-    };
     let arch = rust_target.split('-').next().unwrap_or_default();
     let wide = arch.contains("64") || matches!(arch, "s390x" | "sparcv9" | "bpfel" | "bpfeb");
     let narrow_abi = rust_target.ends_with("x32") || rust_target.ends_with("ilp32");
     let pointer_bits = if wide && !narrow_abi { 64 } else { 32 };
     let (mut functions, types, warnings) =
-        sema::compile(&ast, pointer_bits).map_err(report)?;
+        sema::compile_for(&ast, pointer_bits, rust_target).map_err(report)?;
     for warning in warnings {
         eprintln!("{}", diagnostics.render("warning", &warning));
     }
-    let native = rust_target == HOST;
     if static_crt && !(native && rust_target.ends_with("-msvc")) {
         return Err("--static-crt is available for native Windows MSVC builds".into());
     }
@@ -122,12 +122,20 @@ fn run() -> Result<(), String> {
     } else {
         ir::RuntimeKind::Full
     };
-    let module = ir::emit(&mut functions, &types, literal_output, opt != "0");
+    let wasi = rust_target == "wasm32-wasip1";
+    let module = ir::emit(&mut functions, &types, literal_output, opt != "0", wasi);
     if std::env::var_os("AXC_DUMP_IR").is_some() {
         eprintln!("{}", module.text);
     }
-    let windows = rust_target.contains("windows");
-    let output = output_path(&file, requested_output, windows)?;
+    let output_extension = if rust_target.contains("-windows-") {
+        "exe"
+    } else if wasi {
+        "wasm"
+    } else {
+        ""
+    };
+    let windows = output_extension == "exe";
+    let output = output_path(&file, requested_output, output_extension)?;
     let directory = output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -142,16 +150,14 @@ fn run() -> Result<(), String> {
     let scratch = Scratch::new(directory)?;
     let ir_file = scratch.0.join("program.ll");
     fs::write(&ir_file, module.text).map_err(|err| err.to_string())?;
-    let code_input = backend.prepare_input(ir_file, &scratch.0, &rust_target, opt, windows)?;
-    let binary = scratch
-        .0
-        .join(if windows { "program.exe" } else { "program" });
-    let mut cc = if native {
-        Command::new(std::env::var_os("AXC_CLANG").unwrap_or_else(|| "clang".into()))
-    } else {
+    let code_input = backend.prepare_input(ir_file, &scratch.0, rust_target, opt, windows)?;
+    let binary = scratch.0.join("program").with_extension(output_extension);
+    let mut cc = if let Some(zig_target) = zig_target {
         let mut cc = Command::new(std::env::var_os("AXC_ZIG").unwrap_or_else(|| "zig".into()));
-        cc.args(["cc", "-target", &zig_target]);
+        cc.args(["cc", "-target"]).arg(zig_target);
         cc
+    } else {
+        Command::new(std::env::var_os("AXC_CLANG").unwrap_or_else(|| "clang".into()))
     };
     cc.arg(format!("-O{opt}"))
         .arg("-Wno-override-module")
@@ -166,7 +172,9 @@ fn run() -> Result<(), String> {
         cc.arg("-Wl,-dead_strip");
     }
     match module.runtime {
-        ir::RuntimeKind::Full => link_runtime(&mut cc, &rust_target, native, static_crt)?,
+        ir::RuntimeKind::Full => {
+            link_runtime(&mut cc, rust_target, native, static_crt, &module.runtime_symbols)?
+        }
         ir::RuntimeKind::WindowsOutput => {
             let object = scratch.0.join("windows_output.obj");
             fs::write(&object, WINDOWS_OUTPUT).map_err(|err| err.to_string())?;
@@ -205,8 +213,9 @@ fn link_runtime(
     target: &str,
     native: bool,
     static_crt: bool,
+    symbols: &BTreeSet<&str>,
 ) -> Result<(), String> {
-    cc.arg(find_runtime(target)?);
+    cc.arg(find_runtime(target, symbols)?);
     if target.ends_with("-msvc") {
         if native && !static_crt {
             // Match Rust's default MSVC linkage. Clang otherwise adds libcmt for LLVM IR.
@@ -228,7 +237,10 @@ fn link_runtime(
             cc.arg("-lrt");
         }
     } else if target.contains("darwin") {
-        cc.args(["-lSystem", "-lresolv"]);
+        cc.arg("-lSystem");
+        if native {
+            cc.arg("-lresolv");
+        }
     } else if target.ends_with("-windows-gnu") {
         cc.args(["-lws2_32", "-luserenv", "-lbcrypt", "-lntdll"]);
     }
@@ -238,7 +250,7 @@ fn link_runtime(
 fn output_path(
     source: &Path,
     requested: Option<PathBuf>,
-    windows: bool,
+    extension: &str,
 ) -> Result<PathBuf, String> {
     if let Some(mut path) = requested {
         let name = path.file_name().ok_or("output path needs a file name")?;
@@ -249,7 +261,7 @@ fn output_path(
         {
             return Err("output path needs a file name".into());
         }
-        if windows
+        if extension == "exe"
             && !name
                 .as_encoded_bytes()
                 .last_chunk::<4>()
@@ -260,54 +272,165 @@ fn output_path(
         return Ok(path);
     }
 
-    let output = source.with_extension(if windows { "exe" } else { "" });
+    let output = source.with_extension(extension);
     if !same_path(source, &output) {
         return Ok(output);
     }
     let mut name = source.file_name().unwrap_or_default().to_os_string();
-    name.push(if windows { ".out.exe" } else { ".out" });
+    name.push(".out");
+    if !extension.is_empty() {
+        name.push(".");
+        name.push(extension);
+    }
     Ok(source.with_file_name(name))
 }
 
-fn find_runtime(target: &str) -> Result<PathBuf, String> {
+fn runtime_filename(target: &str, host: &str) -> String {
+    let (stem, extension) = if target.ends_with("-msvc") {
+        ("axrt", "lib")
+    } else {
+        ("libaxrt", "a")
+    };
+    // The same-architecture Windows MSVC and Linux musl archives can coexist
+    // under their usual names because their extensions differ.
+    let arch = host.split('-').next().unwrap_or_default();
+    let peer = if host.ends_with("-msvc") {
+        format!("{arch}-unknown-linux-musl")
+    } else {
+        format!("{arch}-pc-windows-msvc")
+    };
+    if target == host || target == peer {
+        format!("{stem}.{extension}")
+    } else {
+        format!("{stem}-{target}.{extension}")
+    }
+}
+
+fn find_runtime(target: &str, symbols: &BTreeSet<&str>) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|err| err.to_string())?;
     let dir = exe
         .parent()
         .ok_or("unable to locate the compiler directory")?;
-    let library = if target.ends_with("-msvc") {
-        "axrt.lib"
-    } else {
-        "libaxrt.a"
-    };
+    let library = runtime_filename(target, HOST);
     let mut candidates = vec![];
     if let Some(root) = std::env::var_os("AXC_RUNTIME_DIR") {
-        candidates.push(PathBuf::from(root).join(target).join(library));
+        let root = PathBuf::from(root);
+        candidates.push(root.join(&library));
+        candidates.push(root.join(target).join(runtime_filename(target, target)));
     }
-    candidates.push(dir.join("runtime").join(target).join(library));
-    if target == HOST {
-        candidates.push(dir.join(library));
+    candidates.push(dir.join(&library));
+    let mut incompatible = Vec::new();
+    for path in candidates.into_iter().filter(|path| path.is_file()) {
+        if let Some(missing) = runtime_archive::missing_symbols(&path, symbols)
+            && !missing.is_empty()
+        {
+            incompatible.push(format!("{} (missing {})", path.display(), missing.join(", ")));
+            continue;
+        }
+        return Ok(path);
     }
-    candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| format!(
-        "the precompiled Rust runtime for {target} is missing. Place {library} in runtime/{target} next to axc"
-    ))
-}
-
-fn zig_name(target: &str) -> String {
-    target
-        .replace("-unknown-linux-", "-linux-")
-        .replace("-pc-windows-", "-windows-")
-        .replace("-apple-darwin", "-macos")
-}
-
-fn rust_name(target: &str) -> String {
-    if target.contains("-linux-") && !target.contains("-unknown-") {
-        target.replacen("-linux-", "-unknown-linux-", 1)
-    } else if target.contains("-windows-") && !target.contains("-pc-") {
-        target.replacen("-windows-", "-pc-windows-", 1)
-    } else if target.ends_with("-macos") {
-        target.replace("-macos", "-apple-darwin")
+    if incompatible.is_empty() {
+        Err(format!("the precompiled Rust runtime for {target} is missing. Place {library} next to axc in {}", dir.display()))
     } else {
-        target.into()
+        Err(format!("no compatible Rust runtime for {target}. Rebuild it with scripts/package.ps1 or scripts/build-runtime-min.ps1 -Install. Checked: {}", incompatible.join(" | ")))
+    }
+}
+
+fn rust_target_name(requested: Option<&str>) -> Result<&str, String> {
+    let target = requested.unwrap_or(HOST);
+    if target == HOST || RUST_TARGETS.lines().any(|name| name == target) {
+        Ok(target)
+    } else {
+        Err(format!(
+            "unknown Rust target {target:?}. See rustc --print target-list"
+        ))
+    }
+}
+
+fn zig_target_name(target: &str) -> Result<String, String> {
+    if target == "wasm32-wasip1" {
+        return Ok("wasm32-wasi-musl".into());
+    }
+    if target.starts_with("wasm") {
+        return Err(format!(
+            "axc supports WASI Preview 1 (wasm32-wasip1), but cannot link {target}"
+        ));
+    }
+    let (arch, platform) = target.split_once('-').expect("validated Rust target");
+    let arch = if arch == "i686" { "x86" } else { arch };
+    let platform = match platform {
+        "apple-darwin" => "macos",
+        _ => platform
+            .strip_prefix("unknown-")
+            .or_else(|| {
+                platform
+                    .strip_prefix("pc-")
+                    .filter(|part| part.starts_with("windows-"))
+            })
+            .unwrap_or(platform),
+    };
+    Ok(format!("{arch}-{platform}"))
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::{HOST, output_path, runtime_filename, rust_target_name, zig_target_name};
+    use std::path::Path;
+
+    #[test]
+    fn cli_uses_rust_target_names() {
+        assert_eq!(rust_target_name(None).unwrap(), HOST);
+        assert_eq!(
+            rust_target_name(Some("wasm32-wasip1")).unwrap(),
+            "wasm32-wasip1"
+        );
+        assert!(rust_target_name(Some("wasm32-wasi-musl")).is_err());
+        assert!(rust_target_name(Some("x86_64-linux-musl")).is_err());
+    }
+
+    #[test]
+    fn zig_target_queries_preserve_the_selected_abi() {
+        for (rust, zig) in [
+            ("wasm32-wasip1", "wasm32-wasi-musl"),
+            ("x86_64-unknown-linux-musl", "x86_64-linux-musl"),
+            ("x86_64-pc-windows-gnu", "x86_64-windows-gnu"),
+            ("aarch64-apple-darwin", "aarch64-macos"),
+            ("aarch64-linux-android", "aarch64-linux-android"),
+        ] {
+            assert_eq!(zig_target_name(rust).unwrap(), zig);
+        }
+        assert!(zig_target_name("wasm32-wasip1-threads").is_err());
+        assert!(zig_target_name("wasm32-wasip2").is_err());
+    }
+
+    #[test]
+    fn wasi_defaults_to_a_wasm_extension() {
+        assert_eq!(
+            output_path(Path::new("prog.ax"), None, "wasm").unwrap(),
+            Path::new("prog.wasm")
+        );
+        assert_eq!(
+            output_path(Path::new("prog.wasm"), None, "wasm").unwrap(),
+            Path::new("prog.wasm.out.wasm")
+        );
+    }
+
+    #[test]
+    fn default_archives_share_a_directory_without_target_suffixes() {
+        let windows = "x86_64-pc-windows-msvc";
+        let linux = "x86_64-unknown-linux-musl";
+        assert_eq!(runtime_filename(windows, windows), "axrt.lib");
+        assert_eq!(runtime_filename(linux, windows), "libaxrt.a");
+        assert_eq!(runtime_filename(windows, linux), "axrt.lib");
+        assert_eq!(runtime_filename(linux, linux), "libaxrt.a");
+        assert_eq!(
+            runtime_filename("x86_64-unknown-linux-gnu", windows),
+            "libaxrt-x86_64-unknown-linux-gnu.a"
+        );
+        assert_eq!(
+            runtime_filename(linux, "x86_64-pc-windows-gnu"),
+            "libaxrt-x86_64-unknown-linux-musl.a"
+        );
     }
 }
 
@@ -358,6 +481,7 @@ impl Drop for Scratch {
                 "program.obj",
                 "program",
                 "program.exe",
+                "program.wasm",
                 "program.pdb",
                 "program.lib",
                 "program.exp",

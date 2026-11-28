@@ -7,8 +7,15 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+interpreter = []
+
 [dependencies]
-num-bigint = "=0.5.1"
-num-integer = "=0.1.46"
-num-traits = "=0.2.19"
+num-bigint.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true
+rustc_apfloat.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 

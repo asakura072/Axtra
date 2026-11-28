@@ -102,7 +102,7 @@ IR 现在的类型只有 `u32` 标量码。第一阶段只做“给 IR 加类型
 
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
-| P0 | 固定基准：`target/collatz-1s`、`target/loop-bench`、`scripts/test.ps1` | 基线数据入库 |
+| P0 | 固定基准：本地归档 `build/target-archive/collatz-1s`、`build/target-archive/loop-bench`，以及 `scripts/test.ps1` | 基线数据入库 |
 | P1 | IR 类型表（`TypeId`），行为不变 | 测试全绿，基准不回归 |
 | P2 | 原生记录：局部/参数/返回/字段访问/复制 | `CollatzResult` 不装箱；调用开销 < 100 ns |
 | P3 | 原生定长数组：全局/局部、索引、整体复制 | `cache` 原生；`3x+1` 1 秒 ≥ 3,000,000 |

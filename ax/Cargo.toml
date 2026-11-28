@@ -1,0 +1,9 @@
+[package]
+name = "axtra"
+version = "0.1.0"
+edition = "2024"
+description = "The Axtra language interpreter"
+
+[dependencies]
+axc = { path = ".." }
+axrt = { package = "axrt-interpreter", path = "runtime" }

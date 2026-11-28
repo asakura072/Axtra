@@ -1,0 +1,20 @@
+BoolArgs =
+    option enabled
+        type bool
+        default False
+    end option
+end
+
+def bool enabled()
+    (True)
+end def
+
+val b = False
+assert(enabled() and true and TRUE and not (b or false or FALSE))
+assert(("TRUE" as bool) and not ("False" as bool))
+assert(parse_args(BoolArgs, ["--enabled=TRUE"]).enabled)
+assert(not parse_args(BoolArgs, ["--enabled", "False"]).enabled)
+assert(not parse_args(BoolArgs, []).enabled)
+
+val bool first, second = input("{{}}{{}}")
+println("{first}:{second}:{b}:{enabled()}")

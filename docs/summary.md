@@ -152,9 +152,9 @@ f5d907a  Document the size and runtime speed decoupling
 ## 七、示例与验证
 
 - `examples/3x+1_test3.ax` 重写为**不使用数组和结构体**的版本：两个标量全局 + 标量返回，记录序列与 C 版本逐项一致；
-- 结构体版本保留在 `target/collatz-1s/3x+1_test3_struct.ax`；
+- 结构体版本保留在本地归档 `build/target-archive/collatz-1s/3x+1_test3_struct.ax`；
 - `examples/stress/` 下新增 5 个大数组测试程序（定长/结构体/动态/100M 字节，含期望输出）；
-- `target/collatz-1s/` 下保留本阶段用到的微基准：`arr*`（数组读写）、`op-*`（运算/长度）、`page-*`（结构体字段）、`t1`–`t5` 与 `copy-test`（值语义）、`call-cost`/`call-scalar`（调用开销）。
+- 本地归档 `build/target-archive/collatz-1s/` 下保留本阶段用到的微基准：`arr*`（数组读写）、`op-*`（运算/长度）、`page-*`（结构体字段）、`t1`–`t5` 与 `copy-test`（值语义）、`call-cost`/`call-scalar`（调用开销）。
 
 复现方式：
 

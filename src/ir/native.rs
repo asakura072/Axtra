@@ -1,7 +1,6 @@
 use super::*;
 
-#[path = "../../runtime/src/literal.rs"]
-mod literal;
+use crate::literal;
 
 fn shared_globals(functions: &[Function], live: &[Vec<bool>]) -> BTreeSet<usize> {
     let mut shared = BTreeSet::new();
@@ -75,6 +74,24 @@ fn result_kind(op: u32, ty: u32) -> u32 {
     }
 }
 
+macro_rules! math_symbol {
+    (llvm($name:literal, $arity:literal)) => { (concat!("llvm.", $name, ".f64"), $arity) };
+    (rust($symbol:ident, $function:ident, $arity:literal)) => { (stringify!($symbol), $arity) };
+}
+
+macro_rules! declare_native_math {
+    ($($op:ident => $kind:ident($($args:tt)*),)*) => {
+        fn native_math(op: u32) -> Option<(&'static str, usize)> {
+            match op {
+                $($op => Some(math_symbol!($kind($($args)*))),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+native_math_entries!(declare_native_math);
+
 // The number of leading operands that must already have a non-null native representation.
 fn native_inputs(op: u32, ty: u32, args: [Arg; 3], text: &str) -> Option<usize> {
     if is_aggregate(ty) {
@@ -93,14 +110,15 @@ fn native_inputs(op: u32, ty: u32, args: [Arg; 3], text: &str) -> Option<usize> 
         return None;
     }
     Some(match op {
+        LAYOUT_SIZE | LAYOUT_ALIGN | LAYOUT_OFFSET => 0,
         FIXED_LITERAL | BOOL_LITERAL => 0,
         REAL_LITERAL if matches!(args[1], Arg::Const(_)) => 0,
-        FIXED_NEG | FIXED_NOT | REAL_NEG | CAST_FIXED | CAST_REAL => 1,
+        FIXED_NEG | FIXED_NOT | REAL_NEG | CAST_FIXED | CAST_FIXED_REAL | CAST_REAL => 1,
         LOGIC if text == "not" => 1,
         FIELD | INDEX_FIXED | LEN | PLACE_INDEX | PLACE_FIELD | PLACE_LOAD => 1,
         PLACE_STORE => 2,
-        FIXED_ADD..=FIXED_SHR | REAL_ADD..=REAL_REM | COMPARE_FIXED | COMPARE_REAL | LOGIC => 2,
-        _ => return None,
+        FIXED_ADD..=FIXED_POW | REAL_ADD..=REAL_POW | COMPARE_FIXED | COMPARE_REAL | LOGIC => 2,
+        _ => return native_math(op).map(|(_, arity)| arity),
     })
 }
 
@@ -822,6 +840,16 @@ impl Writer {
         catch: Option<BlockId>,
     ) -> String {
         let ty = self.native_kind(target.into());
+        if let Some((symbol, arity)) = native_math(op) {
+            let a = self.load_native(args[0]);
+            self.math_symbols.insert(symbol, arity);
+            return if arity == 1 {
+                self.result(format_args!("call double @{symbol}(double {a})"))
+            } else {
+                let b = self.load_native(args[1]);
+                self.result(format_args!("call double @{symbol}(double {a}, double {b})"))
+            };
+        }
         match op {
             PLACE_INDEX => {
                 let base = args[0];
@@ -927,7 +955,7 @@ impl Writer {
                 });
                 return (value & (u128::MAX >> (128 - width(ty)))).to_string();
             }
-            BOOL_LITERAL => return matches!(text, "true" | "1").to_string(),
+            BOOL_LITERAL => return literal::boolean_text(text).unwrap_or(false).to_string(),
             REAL_LITERAL => {
                 let Arg::Const(bits) = args[1] else {
                     unreachable!()
@@ -946,11 +974,30 @@ impl Writer {
             CAST_REAL if ty == R32 => return self.round_single(&a),
             CAST_REAL => return a,
             CAST_FIXED => return self.int_cast(&a, left_ty, width(ty)),
+            CAST_FIXED_REAL => {
+                let cast = if (I8..=I128).contains(&left_ty) { "sitofp" } else { "uitofp" };
+                let value = self.result(format_args!("{cast} i{} {a} to double", width(left_ty)));
+                return if ty == R32 { self.round_single(&value) } else { value };
+            }
             LOGIC if text == "not" => return self.result(format_args!("xor i1 {a}, true")),
             _ => {}
         }
         let right_ty = self.native_kind(args[1]);
         let b = self.load_native(args[1]);
+        if op == FIXED_POW {
+            if (I8..=I128).contains(&right_ty) {
+                let negative = self.result(format_args!("icmp slt {llvm} {b}, 0"));
+                self.guard_native(&negative, op, args, text, catch.expect("power fault target"));
+            }
+            let bits = width(ty);
+            self.integer_power_widths.insert(bits);
+            return self.result(format_args!("call {llvm} @ax_ipow_i{bits}({llvm} {a}, {llvm} {b})"));
+        }
+        if op == REAL_POW {
+            self.math_symbols.insert("llvm.pow.f64", 2);
+            let value = self.result(format_args!("call double @llvm.pow.f64(double {a}, double {b})"));
+            return if ty == R32 { self.round_single(&value) } else { value };
+        }
         if op == COMPARE_FIXED {
             // Constants are untyped, so they never drive the operand width.
             let constant_a = matches!(args[0], Arg::Const(_));

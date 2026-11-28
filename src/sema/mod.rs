@@ -1,6 +1,9 @@
+mod cli;
 mod expr;
 mod pointer;
 mod stmt;
+mod stdlib;
+mod system;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -17,7 +20,10 @@ enum Ty {
     Array(Box<Ty>, Option<usize>),
     Record(String, Vec<Ty>, Option<BTreeMap<String, Ty>>),
     Enum(String),
+    CliArgs(String),
+    Multi(Vec<Ty>),
     Pointer(Box<Ty>),
+    System(system::Kind),
     Void,
 }
 
@@ -51,6 +57,7 @@ impl Ty {
                 Self::Record(n.clone(), args.iter().map(Ty::nominal).collect(), None)
             }
             Self::Array(t, n) => Self::Array(Box::new(t.nominal()), *n),
+            Self::Multi(items) => Self::Multi(items.iter().map(Ty::nominal).collect()),
             _ => self.clone(),
         }
     }
@@ -69,7 +76,10 @@ impl Ty {
             }
             Self::Record(name, _, _) | Self::Enum(name) => name.clone(),
             Self::Void => "procedure".into(),
+            Self::CliArgs(name) => format!("parsed {name}"),
+            Self::Multi(items) => format!("({})", items.iter().map(Ty::describe).collect::<Vec<_>>().join(", ")),
             Self::Pointer(inner) => format!("{}*", inner.describe()),
+            Self::System(kind) => kind.name().into(),
         }
     }
 }
@@ -136,12 +146,21 @@ struct Variable {
     warning: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameSource {
+    Value,
+    Import,
+    Function,
+    Macro,
+}
+
 #[derive(Clone, Default)]
 struct Scope {
     vars: HashMap<String, Variable>,
     hidden: HashMap<Slot, Variable>,
     funcs: HashMap<String, usize>,
     imports: HashMap<String, Vec<String>>,
+    names: HashMap<String, NameSource>,
     macros: HashMap<String, usize>,
     macro_args: HashMap<String, (Expr, Rc<Scope>)>,
     parameters: BTreeSet<String>,
@@ -195,6 +214,7 @@ struct Warning {
 #[derive(Default)]
 struct Compiler {
     records: BTreeMap<String, Record>,
+    cli_configs: BTreeMap<String, cli::Configuration>,
     enums: BTreeMap<String, Enumeration>,
     functions: Vec<Definition>,
     macro_defs: Vec<Macro>,
@@ -205,9 +225,11 @@ struct Compiler {
     active: BTreeSet<usize>,
     global_access: HashMap<Slot, String>,
     global_moves: Vec<(Slot, Pos)>,
+    thread_entries: Vec<(usize, Pos)>,
     warnings: Vec<Warning>,
     globals: Scope,
     pointer_bits: u32,
+    target: system::Target,
     depth: usize,
     types: Rc<RefCell<ir::TypeTable>>,
 }
@@ -267,6 +289,7 @@ struct Lower {
     result: Ty,
     return_shapes: Vec<Ty>,
     entry: bool,
+    echo: bool,
     types: Rc<RefCell<ir::TypeTable>>,
 }
 
@@ -284,6 +307,7 @@ impl Lower {
             return_shapes: vec![],
             types,
             entry: id == 0,
+            echo: false,
         }
     }
 
@@ -380,25 +404,58 @@ pub fn compile(
     stmts: &[Stmt],
     pointer_bits: u32,
 ) -> Result<(Vec<ir::Function>, ir::TypeTable, Vec<Error>)> {
+    compile_for(stmts, pointer_bits, env!("AXC_HOST"))
+}
+
+pub fn compile_for(
+    stmts: &[Stmt],
+    pointer_bits: u32,
+    target: &str,
+) -> Result<(Vec<ir::Function>, ir::TypeTable, Vec<Error>)> {
+    compile_entries_for([(stmts, false)], pointer_bits, target)
+}
+
+/// Lower successive submissions in one file scope. Only the last entry is
+/// executable in the returned program. Earlier entries reconstruct the scope.
+pub fn compile_entries<'a>(
+    entries: impl IntoIterator<Item = (&'a [Stmt], bool)>,
+    pointer_bits: u32,
+) -> Result<(Vec<ir::Function>, ir::TypeTable, Vec<Error>)> {
+    compile_entries_for(entries, pointer_bits, env!("AXC_HOST"))
+}
+
+fn compile_entries_for<'a>(
+    entries: impl IntoIterator<Item = (&'a [Stmt], bool)>,
+    pointer_bits: u32,
+    target: &str,
+) -> Result<(Vec<ir::Function>, ir::TypeTable, Vec<Error>)> {
     let mut c = Compiler {
         pointer_bits,
+        target: system::Target::new(target),
         ..Compiler::default()
     };
     let mut env = Scope::default();
-    let mut main = Lower::new(0, Ty::Void, c.types.clone());
-    c.lower_block(&mut main, &mut env, stmts, true)?;
-    c.globals = env.clone();
-    if !stmts.iter().any(|s| executable(&s.kind))
-        && let Some(&id) = env.funcs.get("main")
-    {
-        let def = c.functions[id].clone();
-        if def.syntax.params.is_empty() {
-            let job = c.instantiate(id, vec![], def.syntax.pos)?;
-            main.call(job.id, vec![], job.result);
+    let mut entry = ir::Function::new(0);
+    for (stmts, interactive) in entries {
+        let mut main = Lower::new(0, Ty::Void, c.types.clone());
+        main.function.globals = entry.globals;
+        main.function.slots = entry.globals;
+        main.echo = interactive;
+        c.lower_block(&mut main, &mut env, stmts, true)?;
+        c.globals = env.clone();
+        if !interactive && !stmts.iter().any(|s| executable(&s.kind))
+            && let Some(&id) = env.funcs.get("main")
+        {
+            let def = c.functions[id].clone();
+            if def.syntax.params.is_empty() {
+                let job = c.instantiate(id, vec![], def.syntax.pos)?;
+                main.call(job.id, vec![], job.result);
+            }
         }
+        main.ending(End::Return(0.into()));
+        entry = main.function;
     }
-    main.ending(End::Return(0.into()));
-    let mut ir = vec![main.function];
+    let mut ir = vec![entry];
 
     for id in 0..c.functions.len() {
         let def = &c.functions[id];
@@ -458,6 +515,12 @@ pub fn compile(
         }
     }
     ir.extend(c.lowered.into_values().map(|(_, function)| function));
+    for (worker, pos) in c.thread_entries {
+        if ir::thread_uses_globals(&ir, worker) {
+            return Err(Error::new(pos, "a thread entry or its callees access file-scope variables")
+                .help("pass a u64 value or a resource handle to the worker"));
+        }
+    }
     let types = c.types.borrow().clone();
     Ok((
         ir,
@@ -478,6 +541,7 @@ fn executable(kind: &ast::StmtKind) -> bool {
             | ast::StmtKind::Enum(..)
             | ast::StmtKind::Macro(..)
             | ast::StmtKind::Use(..)
+            | ast::StmtKind::Cli(..)
             | ast::StmtKind::TParam(_)
             | ast::StmtKind::Precision(..)
     )
@@ -492,7 +556,7 @@ fn type_name(name: &str) -> bool {
 }
 
 fn builtin(name: &str) -> bool {
-    matches!(name, "print" | "println" | "input" | "collect")
+    matches!(name, "print" | "println" | "input" | "collect" | "size_of" | "align_of" | "offset_of")
 }
 
 impl Compiler {
@@ -507,6 +571,7 @@ impl Compiler {
 
     fn binding_name(&self, name: &str, env: &Scope, pos: Pos) -> Result<()> {
         if name == "self"
+            || name == "std"
             || type_name(name)
             || name.chars().any(char::is_uppercase)
             || builtin(name)
@@ -528,6 +593,9 @@ impl Compiler {
     }
 
     fn resolve_type(&self, spec: &TypeName, scope: &Scope, pos: Pos, infer: bool) -> Result<Ty> {
+        if spec.name.is_empty() {
+            return Ok(Ty::Multi(spec.args.iter().map(|ty| self.resolve_type(ty, scope, pos, infer)).collect::<Result<_>>()?));
+        }
         if let Some(size) = spec.array {
             let mut elem = spec.clone();
             elem.array = None;
@@ -553,6 +621,7 @@ impl Compiler {
         if let Some(ty) = address_type
             .or_else(|| scalar(&spec.name))
             .or_else(|| scope.concrete.get(&spec.name).cloned())
+            .or(self.system_type(scope, &spec.name, pos)?)
         {
             if !spec.args.is_empty() {
                 return Err(Error::new(pos, "this type takes no type arguments"));
@@ -845,6 +914,11 @@ impl Compiler {
             Ty::Scalar(BOOL) => self.literal(l, env, ty.clone(), "false", pos),
             Ty::Scalar(CHAR) => self.literal(l, env, ty.clone(), "\0", pos),
             Ty::Scalar(code) if numeric(*code) => self.literal(l, env, ty.clone(), "0", pos),
+            Ty::System(kind) => {
+                let repr = kind.representation(self);
+                let zero = self.zero_value(l, env, &repr, pos, active)?;
+                Ok(Value::new(zero.arg, ty.clone()))
+            }
             Ty::Array(elem, size) => {
                 let zero = self.zero_value(l, env, elem, pos, active)?;
                 let array = Ty::Array(Box::new(zero.ty), *size);
@@ -942,6 +1016,7 @@ impl Compiler {
                 format!("unused parameter {}", p.name),
                 p.name.starts_with('_') || p.name == "self",
             );
+            env.names.insert(p.name.clone(), NameSource::Value);
             env.vars.insert(
                 p.name.clone(),
                 Variable {
@@ -988,6 +1063,7 @@ fn merge_type(a: &Ty, b: &Ty) -> Ty {
             Ty::Record(n.clone(), args.clone(), Some(fields))
         }
         (Ty::Array(a, n), Ty::Array(b, _)) => Ty::Array(Box::new(merge_type(a, b)), *n),
+        (Ty::Multi(a), Ty::Multi(b)) => Ty::Multi(a.iter().zip(b).map(|(a, b)| merge_type(a, b)).collect()),
         _ if a == b => a.clone(),
         _ => a.nominal(),
     }
