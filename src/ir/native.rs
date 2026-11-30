@@ -410,7 +410,7 @@ pub(super) fn plan_program(
         // other functions before their plans can be trusted.
         let mut changed = globals.len() != known;
         for (function, blocks) in functions.iter().zip(live) {
-            if results[function.id] == 0 {
+            if results[function.id] == 0 || function.foreign.is_some() {
                 continue;
             }
             let native = results[function.id];
@@ -538,7 +538,7 @@ impl Writer {
 
     pub(super) fn native_name(&self, slot: Slot) -> String {
         if slot.global {
-            format!("@g{}", slot.index)
+            format!("@.g{}", slot.index)
         } else {
             format!("%n{}", slot.index)
         }
@@ -759,8 +759,12 @@ impl Writer {
     pub(super) fn box_native(&mut self, arg: Arg) -> String {
         let ty = self.native_kind(arg);
         let value = self.load_native(arg);
+        self.box_native_value(ty, &value)
+    }
+
+    pub(super) fn box_native_value(&mut self, ty: u32, value: &str) -> String {
         if is_aggregate(ty) {
-            return self.box_aggregate(ty, &value);
+            return self.box_aggregate(ty, value);
         }
         if native_fixed(ty) && width(ty) == 128 {
             let low = self.result(format_args!("trunc i128 {value} to i64"));
@@ -771,16 +775,19 @@ impl Writer {
                 "call i64 @ax_box_wide(i64 {low}, i64 {high}, i32 {ty})"
             ));
         }
-        let bits = if native_real(ty) {
-            self.result(format_args!("bitcast double {value} to i64"))
+        let bits;
+        let value = if native_real(ty) {
+            bits = self.result(format_args!("bitcast double {value} to i64"));
+            &bits
         } else if width(ty) < 64 {
-            self.result(format_args!("zext i{} {value} to i64", width(ty)))
+            bits = self.result(format_args!("zext i{} {value} to i64", width(ty)));
+            &bits
         } else {
             value
         };
         self.used_native_box = true;
         self.result(format_args!(
-            "call i64 @ax_box_native(i64 {bits}, i32 {ty})"
+            "call i64 @ax_box_native(i64 {value}, i32 {ty})"
         ))
     }
 

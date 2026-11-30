@@ -34,6 +34,9 @@ pub enum ExprKind {
     Array(Vec<Expr>),
     Multi(Vec<Expr>),
     Comprehension(Comprehension),
+    Range(Box<Iter>),
+    NamedArgument(String, Box<Expr>),
+    EncodedPattern(Box<Expr>, String, Option<Box<Expr>>),
     Object(Vec<(String, Expr)>),
 }
 
@@ -68,6 +71,7 @@ pub struct Param {
     pub moved: bool,
     pub ty: Option<TypeName>,
     pub name: String,
+    pub default: Option<Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +90,20 @@ pub struct Function {
     pub result: Option<TypeName>,
     pub params: Vec<Param>,
     pub body: Vec<Stmt>,
+    pub foreign: Option<ForeignImport>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ForeignImport {
+    pub source: ForeignSource,
+    pub symbol: String,
+    pub pos: Pos,
+}
+
+#[derive(Clone, Debug)]
+pub enum ForeignSource {
+    Library(String),
+    C(String),
 }
 
 #[derive(Clone, Debug)]

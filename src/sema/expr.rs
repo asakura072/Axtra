@@ -49,6 +49,7 @@ impl Compiler {
             E::Bool(value) => Some((Bool(*value), false)),
             E::Text(text) if !text.template_only => Some((Text(text.text.clone()), false)),
             E::Group(inner) => self.target_constant(env, inner),
+            E::Call(callee, args) => self.feature_value(env, callee, args)?.ok().map(|value| (Bool(value), true)),
             E::Unary(op, inner) if op == "not" => {
                 let (Bool(value), target) = self.target_constant(env, inner)? else { return None };
                 Some((Bool(!value), target))
@@ -71,6 +72,31 @@ impl Compiler {
             }
             _ => None,
         }
+    }
+
+    pub(super) fn manifest_condition(&self, expr: &Expr) -> Result<bool> {
+        match self.target_constant(&Scope::default(), expr) {
+            Some((TargetConstant::Bool(value), _)) => Ok(value),
+            _ => Err(Error::new(expr.pos, "expected a compile-time Boolean expression using os, arch, compiler, or feature(\"name\")")),
+        }
+    }
+
+    fn feature_value(&self, env: &Scope, callee: &Expr, args: &[Expr]) -> Option<Result<bool>> {
+        let features = if let [root, dependency, ..] = env.module.as_slice()
+            && root == modules::DEPS
+        {
+            self.dependency_features.get(dependency)?
+        } else {
+            self.project_features.as_ref()?
+        };
+        let root = member_root(callee)?;
+        if !namespace_root(env, root) || !stdlib::is_feature(&expand_path(env, &access_path(callee)?)) {
+            return None;
+        }
+        Some(match args {
+            [Expr { kind: E::Text(text), .. }] if !text.template_only => Ok(features.contains(&text.text)),
+            _ => Err(Error::new(callee.pos, "feature expects one string literal")),
+        })
     }
 
     /// Reads a multi-step path through a native aggregate with GEPs instead of
@@ -151,6 +177,9 @@ impl Compiler {
         expected: Option<&Ty>,
     ) -> Result<Value> {
         let pos = e.pos;
+        if expected == Some(&Ty::Pattern) || self.pattern_syntax(env, e) {
+            return self.pattern(l, env, e);
+        }
         if let Some(constant) = standard_constant(env, e) {
             return match constant {
                 Constant::Target(field) => self.literal(l, env, STR_T, self.target.value(field), pos),
@@ -205,7 +234,13 @@ impl Compiler {
             E::Null => Ok(Value::null()),
             E::Group(e) => self.expression(l, env, e, expected),
             E::LayoutType(..) => Err(Error::new(pos, "a type is not a runtime value")),
+            E::Range(_) => Err(Error::new(pos, "a range is only valid here as an argument to randint or randreal")),
+            E::NamedArgument(name, _) => Err(Error::new(pos, format!("no named parameter {name} here"))),
+            E::EncodedPattern(..) => unreachable!("recognized as pattern syntax"),
             E::Name(name) => {
+                if let Some(value) = env.default_args.get(name) {
+                    return Ok(value.clone());
+                }
                 if let Some((a, outer)) = env.macro_args.get(name).cloned() {
                     return self.expression(l, &mut (*outer).clone(), &a, expected);
                 }
@@ -231,33 +266,7 @@ impl Compiler {
                         Err(Error::new(pos, format!("unknown variable {name}")))
                     };
                 };
-                if let Some(moved_at) = var.moved {
-                    return Err(moved_error(name, pos, moved_at));
-                }
-                if var.maybe_uninit {
-                    return Err(Error::new(
-                        pos,
-                        if var.deferred_init {
-                            format!("{name} may be read before it is assigned")
-                        } else {
-                            format!("{name} may be uninitialized after goto")
-                        },
-                    ));
-                }
-                if var.slot.global && !l.entry {
-                    self.global_access.insert(var.slot, name.clone());
-                }
-                self.warnings[var.warning].used = true;
-                // Scalars and records are snapshotted so a later write to the
-                // variable cannot change a value that is still in use. Arrays
-                // are memory-backed and can be very large, so they are read in
-                // place and copied only where ownership requires it.
-                if matches!(var.ty, Ty::Array(..)) {
-                    return Ok(Value::new(var.slot, var.ty.clone()));
-                }
-                let snapshot = l.temp();
-                l.set(snapshot, var.slot.into());
-                Ok(Value::new(snapshot, var.ty.clone()))
+                self.read_variable(l, name, var, pos)
             }
 
             E::Cast(e, t) => {
@@ -353,8 +362,8 @@ impl Compiler {
                 if let E::Name(root) = &value.kind
                     && !env.names.contains_key(root)
                     && !env.macro_args.contains_key(root)
-                    && !self.enums.contains_key(root)
-                    && !self.records.contains_key(root)
+                    && !self.enums.contains_key(&self.type_key(env, root))
+                    && !self.records.contains_key(&self.type_key(env, root))
                     && !matches!(root.as_str(), "std" | "math" | "fio" | "env" | "cli")
                     && let Some(raw) = dotted_radix(e)
                 {
@@ -372,10 +381,16 @@ impl Compiler {
                 if let Some(root) = member_root(e)
                     && namespace_root(env, root)
                     && (env.names.get(root) == Some(&NameSource::Import)
-                        || self.enums.contains_key(root))
+                        || self.enums.contains_key(&self.type_key(env, root)))
                     && let Some(path) = access_path(e)
                 {
-                    return self.enum_value(l, env, &path, pos);
+                    let expanded = expand_path(env, &path);
+                    if !expanded.first().is_some_and(|root| matches!(root.as_str(), modules::LOCAL | modules::DEPS))
+                        || self.module_item(&expanded).is_some()
+                        || !self.module_value_prefix(&expanded)
+                    {
+                        return self.enum_value(l, env, &path, pos);
+                    }
                 }
                 if matches!(field.as_str(), "default" | "provided")
                     && let E::Field(parent, member) = &value.kind
@@ -630,7 +645,8 @@ impl Compiler {
             });
         }
         match &e.kind {
-            E::Name(n) => env.vars.get(n).map(|v| v.ty.clone()),
+            E::Name(n) => env.default_args.get(n).map(|v| v.ty.clone())
+                .or_else(|| env.vars.get(n).map(|v| v.ty.clone())),
             E::Group(i) => self.obvious_type(env, i),
             E::Cast(_, t) => self.resolve_type(t, env, e.pos, false).ok(),
             E::Field(a, name) => self
@@ -677,9 +693,10 @@ impl Compiler {
         let cmp = matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=");
         let equality = matches!(op, "==" | "!=");
         if equality && (a.ty == NULL_T || b.ty == NULL_T) {
+            let parsed = matches!(t, Ty::CliArgs(_));
             return Ok(l.value(
                 CHECK_NULL,
-                [a.arg, b.arg, 0.into()],
+                [a.arg, b.arg, u64::from(parsed).into()],
                 format!("null{op}"),
                 BOOL_T,
             ));
@@ -877,6 +894,36 @@ impl Compiler {
         Ok(l.value(opcode, [a.arg, b.arg, ctx.into()], op, ty))
     }
 
+    fn read_variable(&mut self, l: &mut Lower, name: &str, var: &Variable, pos: Pos) -> Result<Value> {
+        if let Some(moved_at) = var.moved {
+            return Err(moved_error(name, pos, moved_at));
+        }
+        if var.maybe_uninit {
+            return Err(Error::new(
+                pos,
+                if var.deferred_init {
+                    format!("{name} may be read before it is assigned")
+                } else {
+                    format!("{name} may be uninitialized after goto")
+                },
+            ));
+        }
+        if var.slot.global && !l.entry && !l.probe {
+            self.global_access.insert(var.slot, name.to_string());
+        }
+        self.warnings[var.warning].used = true;
+        // Scalars and records are snapshotted so a later write to the
+        // variable cannot change a value that is still in use. Arrays
+        // are memory-backed and can be very large, so they are read in
+        // place and copied only where ownership requires it.
+        if matches!(var.ty, Ty::Array(..)) {
+            return Ok(Value::new(var.slot, var.ty.clone()));
+        }
+        let snapshot = l.temp();
+        l.set(snapshot, var.slot.into());
+        Ok(Value::new(snapshot, var.ty.clone()))
+    }
+
     fn member_value(&self, l: &mut Lower, value: Value, field: &str, pos: Pos) -> Result<Value> {
         if matches!(value.ty, Ty::CliArgs(_)) {
             return self.cli_field(l, value, field, 0, pos);
@@ -892,27 +939,36 @@ impl Compiler {
         path: &[String],
         pos: Pos,
     ) -> Result<Value> {
-        let path = expand_path(env, path);
-        if let [name, variant] = path.as_slice()
-            && let Some(info) = self.enums.get(name)
-        {
-            let element = info.element.clone();
-            let e = info
-                .variants
-                .iter()
-                .find(|(n, _)| n == variant)
-                .map(|(_, e)| e.clone())
-                .ok_or_else(|| Error::new(pos, format!("unknown {name} variant {variant}")))?;
-            let val = self.expression(l, env, &e, Some(&element))?;
-            let val = self.convert(l, env, val, &element, pos, false)?;
-            return Ok(l.value(
-                ENUM,
-                [val.arg, 0.into(), 0.into()],
-                name,
-                Ty::Enum(name.clone()),
-            ));
+        let display_name = path.join(".");
+        let mut path = expand_path(env, path);
+        match self.module_item(&path) {
+            Some(modules::Item::Variable(variable)) => {
+                return self.read_variable(l, &display_name, &variable, pos);
+            }
+            Some(modules::Item::Variant(name, variant)) => path = vec![name, variant],
+            _ => {}
         }
-        Err(Error::new(pos, format!("unknown value {}", path.join("."))))
+        if let [name, variant] = path.as_slice() {
+            let name = self.type_key(env, name);
+            if let Some(info) = self.enums.get(&name) {
+                let element = info.element.clone();
+                let e = info
+                    .variants
+                    .iter()
+                    .find(|(n, _)| n == variant)
+                    .map(|(_, e)| e.clone())
+                    .ok_or_else(|| Error::new(pos, format!("unknown {name} variant {variant}")))?;
+                let val = self.expression(l, env, &e, Some(&element))?;
+                let val = self.convert(l, env, val, &element, pos, false)?;
+                return Ok(l.value(
+                    ENUM,
+                    [val.arg, 0.into(), 0.into()],
+                    &name,
+                    Ty::Enum(name.clone()),
+                ));
+            }
+        }
+        Err(Error::new(pos, format!("unknown value {display_name}")))
     }
 
     fn comprehension(
@@ -1157,7 +1213,7 @@ impl Compiler {
         let mut evaluated = BTreeMap::new();
         if !name.is_empty() && args.is_empty() && !self.records[&name].generics.is_empty() {
             let s = self.records[&name].clone();
-            let params = s.generics.iter().cloned().collect();
+            let field_scope = Scope { parameters: s.generics.iter().cloned().collect(), ..s.scope.clone() };
             let mut bound = BTreeMap::new();
             for (field, expr) in fields {
                 let info = s
@@ -1165,7 +1221,7 @@ impl Compiler {
                     .iter()
                     .find(|f| &f.name == field)
                     .ok_or_else(|| Error::new(expr.pos, format!("unknown field {field}")))?;
-                if contains_parameter(&info.ty, &params) {
+                if contains_parameter(&info.ty, &field_scope.parameters) {
                     let value = self.expression(l, env, expr, None)?;
                     let data = if info.array.is_some() {
                         let Ty::Array(elem, _) = &value.ty else {
@@ -1175,7 +1231,7 @@ impl Compiler {
                     } else {
                         &value.ty
                     };
-                    self.bind_generic(&info.ty, data, &params, &mut bound, expr.pos)?;
+                    self.bind_generic(&info.ty, data, &field_scope, &mut bound, expr.pos)?;
                     evaluated.insert(field.clone(), value);
                 }
             }
@@ -1244,6 +1300,9 @@ impl Compiler {
         expected: Option<&Ty>,
     ) -> Result<Value> {
         let pos = callee.pos;
+        if let Some(feature) = self.feature_value(env, callee, args) {
+            return self.literal(l, env, BOOL_T, if feature? { "true" } else { "false" }, pos);
+        }
         match &callee.kind {
             E::Name(n) if builtin(n) => {
                 if matches!(n.as_str(), "size_of" | "align_of" | "offset_of") {
@@ -1271,11 +1330,11 @@ impl Compiler {
                 pos,
                 format!("{n} is a value and cannot be called"),
             )),
-            E::Name(n) => self.library(l, env, std::slice::from_ref(n), args, pos),
+            E::Name(n) => self.library(l, env, std::slice::from_ref(n), args, expected, pos),
             E::Field(a, method) => {
                 if let E::Name(name) = &a.kind
-                    && !env.names.contains_key(name)
-                    && let Some(&id) = self.methods.get(&(name.clone(), method.clone()))
+                    && let Some(&id) = self.methods.get(&(self.type_key(env, name), method.clone()))
+                    && matches!(env.names.get(name), None | Some(NameSource::Import))
                 {
                     return self.user_call(l, env, id, None, args, pos);
                 }
@@ -1284,10 +1343,16 @@ impl Compiler {
                     && (env.names.get(root) == Some(&NameSource::Import)
                         || super::stdlib::is_root(root) || super::system::is_api_root(root))
                     && let Some(path) = access_path(callee)
+                    && !self.module_value_prefix(&expand_path(env, &path))
                 {
-                    return self.library(l, env, &path, args, pos);
+                    return self.library(l, env, &path, args, expected, pos);
                 }
                 let receiver = self.expression(l, env, a, None)?;
+                if receiver.ty == Ty::Rng {
+                    let op = super::random::method_operation(method)
+                        .ok_or_else(|| Error::new(pos, format!("Rng has no method {method}")))?;
+                    return self.random_call(l, env, op, Some(receiver.arg), args, expected, pos);
+                }
                 if method == "len" && args.is_empty() && matches!(receiver.ty, Ty::Array(..)) {
                     return Ok(l.value(LEN, [receiver.arg, 0.into(), 0.into()], "", INT_T));
                 }
@@ -1305,7 +1370,7 @@ impl Compiler {
         }
     }
 
-    fn user_call(
+    pub(super) fn user_call(
         &mut self,
         l: &mut Lower,
         env: &mut Scope,
@@ -1315,55 +1380,57 @@ impl Compiler {
         pos: Pos,
     ) -> Result<Value> {
         let def = self.functions[id].clone();
-        let self_param = def.syntax.params.iter().any(|p| p.ty.is_none());
-        let expected_args = def.syntax.params.len() - usize::from(self_param);
-        if (self_param && receiver.is_none()) || args.len() != expected_args {
-            return Err(Error::new(
-                pos,
-                format!(
-                    "{} expects {expected_args} arguments{}",
-                    def.syntax.name,
-                    if self_param { " and an instance" } else { "" }
-                ),
-            ));
-        }
-        let mut values = vec![];
-        let mut types = vec![];
-        let mut outer = def.scope.clone();
+        let params = &def.syntax.params;
+        let names: Vec<_> = params.iter().filter(|p| p.ty.is_some()).map(|p| p.name.as_str()).collect();
+        let formal: Vec<_> = params.iter().enumerate().filter(|(_, p)| p.ty.is_some()).map(|(i, _)| i).collect();
+        let supplied = bind_arguments(&def.syntax.name, &names, args)?;
+        let mut outer = self.default_scope(&def);
         if let Some(Value {
             ty: Ty::Record(name, concrete, _),
             ..
         }) = &receiver
             && let Some(rec) = self.records.get(name)
         {
-            outer
-                .concrete
-                .extend(rec.generics.iter().cloned().zip(concrete.iter().cloned()));
+            outer.concrete.extend(rec.generics.iter().cloned().zip(concrete.iter().cloned()));
         }
-        let mut actual = args.iter();
-        for param in &def.syntax.params {
-            let value = if let Some(spec) = &param.ty {
-                let e = actual.next().unwrap();
-                let known = self.resolve_type(spec, &outer, e.pos, false).ok();
-                let mut value = self.expression(l, env, e, known.as_ref())?;
-                self.bind_generic(
-                    spec,
-                    &value.ty,
-                    &def.scope.parameters,
-                    &mut outer.concrete,
-                    e.pos,
-                )?;
-                let ty = self.resolve_type(spec, &outer, e.pos, true)?;
-                value = self.convert(l, env, value, &ty, e.pos, false)?;
-                if param.moved {
-                    self.move_source(l, env, e)?;
-                }
+
+        let mut values = vec![None; params.len()];
+        for (index, e) in supplied {
+            let index = formal[index];
+            let param = &params[index];
+            let spec = param.ty.as_ref().unwrap();
+            let known = self.resolve_type(spec, &outer, e.pos, false).ok();
+            let value = self.expression(l, env, e, known.as_ref())?;
+            self.bind_generic(spec, &value.ty, &def.scope, &mut outer.concrete, e.pos)?;
+            let ty = self.resolve_type(spec, &outer, e.pos, true)?;
+            let value = self.convert(l, env, value, &ty, e.pos, false)?;
+            if param.moved {
+                self.move_source(l, env, e)?;
+            }
+            values[index] = Some(value);
+        }
+
+        let mut types = Vec::with_capacity(params.len());
+        let mut arguments = Vec::with_capacity(params.len());
+        for (index, (param, value)) in params.iter().zip(values).enumerate() {
+            let value = if let Some(value) = value {
                 value
+            } else if let Some(spec) = &param.ty {
+                let default = param.default.as_ref().ok_or_else(|| {
+                    Error::new(pos, format!("missing required parameter {}", param.name))
+                })?;
+                let known = self.resolve_type(spec, &outer, default.pos, false).ok();
+                let value = self.parameter_default(l, &mut outer, id, index, default, known.as_ref())?;
+                self.bind_generic(spec, &value.ty, &def.scope, &mut outer.concrete, default.pos)?;
+                let ty = self.resolve_type(spec, &outer, default.pos, true)?;
+                self.convert(l, &outer, value, &ty, default.pos, false)?
             } else {
-                receiver.clone().unwrap()
+                receiver.clone().ok_or_else(|| Error::new(pos, format!("{} expects an instance", def.syntax.name)))?
             };
-            values.push(value.arg);
-            types.push(value.ty);
+            arguments.push(value.arg);
+            types.push(value.ty.clone());
+            outer.names.insert(param.name.clone(), NameSource::Value);
+            outer.default_args.insert(param.name.clone(), value);
         }
         let job = self.instantiate(id, types, pos)?;
         let ty = if matches!(job.result, Ty::Record(..) | Ty::Array(..) | Ty::Multi(..)) {
@@ -1371,7 +1438,39 @@ impl Compiler {
         } else {
             job.result
         };
-        Ok(l.call(job.id, values, ty))
+        Ok(l.call(job.id, arguments, ty))
+    }
+
+    pub(super) fn default_scope(&self, def: &Definition) -> Scope {
+        let mut scope = def.scope.clone();
+        scope.unsafe_allowed = false;
+        scope.vars.retain(|_, v| v.slot.global);
+        scope.default_args.clear();
+        if def.global && scope.module.is_empty() {
+            scope.funcs.extend(self.globals.funcs.clone());
+            for name in self.globals.funcs.keys() {
+                scope.names.entry(name.clone()).or_insert(NameSource::Function);
+            }
+        }
+        scope
+    }
+
+    pub(super) fn parameter_default(
+        &mut self,
+        l: &mut Lower,
+        scope: &mut Scope,
+        definition: usize,
+        index: usize,
+        default: &Expr,
+        expected: Option<&Ty>,
+    ) -> Result<Value> {
+        let key = (definition, index);
+        if !self.active_defaults.insert(key) {
+            return Err(Error::new(default.pos, "cyclic default argument"));
+        }
+        let result = self.expression(l, scope, default, expected);
+        self.active_defaults.remove(&key);
+        result
     }
 
     pub(super) fn move_source(&mut self, l: &mut Lower, env: &mut Scope, e: &Expr) -> Result<()> {
@@ -1388,7 +1487,9 @@ impl Compiler {
                     if !l.entry {
                         return Err(Error::new(e.pos, "move a file-level binding at file scope"));
                     }
-                    self.global_moves.push((var.slot, e.pos));
+                    if !l.probe {
+                        self.global_moves.push((var.slot, e.pos));
+                    }
                 }
                 var.moved = Some(e.pos);
                 l.set(var.slot, 0.into());
@@ -1438,16 +1539,37 @@ impl Compiler {
         env: &mut Scope,
         path: &[String],
         args: &[Expr],
+        expected: Option<&Ty>,
         pos: Pos,
     ) -> Result<Value> {
         let path = expand_path(env, path);
+        match self.module_item(&path) {
+            Some(modules::Item::Function(id)) => return self.user_call(l, env, id, None, args, pos),
+            Some(modules::Item::Macro(id)) => return self.expand_macro(l, env, id, args, pos),
+            _ => {}
+        }
+        if let Some(op) = super::random::library_operation(&path) {
+            return self.random_call(l, env, op, None, args, expected, pos);
+        }
+        if let Some(op) = super::text::signature(&path)
+            && !(op == TEXT_JOIN && path.len() == 1 && args.iter().any(|arg| {
+                matches!(&arg.kind, E::NamedArgument(name, _) if matches!(name.as_str(), "base" | "part"))
+            }))
+        {
+            return self.text_call(l, env, op, path.len() == 1, args, pos);
+        }
         if stdlib::is_format(&path) {
+            if let [Expr { kind: E::NamedArgument(name, value), .. }] = args
+                && name == "template"
+            {
+                return self.formatted_call(l, env, "format", std::slice::from_ref(value.as_ref()), pos);
+            }
             return self.formatted_call(l, env, "format", args, pos);
         }
         if let Some(value) = self.system_call(l, env, &path, args, pos)? {
             return Ok(value);
         }
-        let Some((name, op, signature, result)) = super::stdlib::signature(&path) else {
+        let Some((name, op, signature, params, result)) = super::stdlib::signature(&path) else {
             if let [name] = path.as_slice()
                 && let Some(error) = self.missing_system_import(name, pos)
             {
@@ -1458,18 +1580,36 @@ impl Compiler {
                 format!("unknown function {}", path.join(".")),
             ));
         };
-        if op == CLI_PARSE {
-            return self.parse_cli(l, env, args, pos);
-        }
-        if op == TSPAWN {
-            return self.spawn_thread(l, env, args, pos);
+        if matches!(op, CLI_PARSE | TSPAWN) {
+            let ordered;
+            let args = if args.iter().any(|arg| matches!(arg.kind, E::NamedArgument(..))) {
+                let names = if op == CLI_PARSE { ["config", "tokens"] } else { ["worker", "value"] };
+                let mut slots = [None, None];
+                for (index, expr) in bind_arguments(name, &names, args)? {
+                    slots[index] = Some(expr);
+                }
+                if slots[0].is_none() {
+                    return Err(Error::new(pos, format!("missing required parameter {}", names[0])));
+                }
+                ordered = slots.into_iter().flatten().cloned().collect::<Vec<_>>();
+                ordered.as_slice()
+            } else {
+                args
+            };
+            return if op == CLI_PARSE {
+                self.parse_cli(l, env, args, pos)
+            } else {
+                self.spawn_thread(l, env, args, pos)
+            };
         }
         if op == DIVMOD {
-            let [left, right] = args else {
+            let mut values = [None, None];
+            for (index, expr) in bind_arguments(name, &["a", "b"], args)? {
+                values[index] = Some((expr.pos, self.expression(l, env, expr, None)?));
+            }
+            let [Some((left, mut a)), Some((right, mut b))] = values else {
                 return Err(Error::new(pos, "divmod expects two numbers"));
             };
-            let mut a = self.expression(l, env, left, None)?;
-            let mut b = self.expression(l, env, right, None)?;
             if !a.ty.numeric() || !b.ty.numeric() {
                 return Err(Error::new(pos, "divmod expects two numbers"));
             }
@@ -1487,8 +1627,8 @@ impl Compiler {
             };
             let remainder = Ty::Scalar(code);
             let quotient = if fixed_integer(code) {
-                a = self.convert(l, env, a, &remainder, left.pos, false)?;
-                b = self.convert(l, env, b, &remainder, right.pos, false)?;
+                a = self.convert(l, env, a, &remainder, left, false)?;
+                b = self.convert(l, env, b, &remainder, right, false)?;
                 remainder.clone()
             } else {
                 Ty::Scalar(INTEGER)
@@ -1512,11 +1652,18 @@ impl Compiler {
                 format!("{name} expects {count} arguments"),
             ));
         }
-        let mut values = [0.into(); 3];
-        for (i, (e, t)) in args.iter().zip(&signature).enumerate() {
+        let mut values = [None; 3];
+        for (i, e) in bind_arguments(name, params, args)? {
+            let t = &signature[i];
             let value = self.expression(l, env, e, Some(t))?;
-            values[i] = self.convert(l, env, value, t, e.pos, false)?.arg;
+            values[i] = Some(self.convert(l, env, value, t, e.pos, false)?.arg);
         }
+        for i in 0..min_args {
+            if values[i].is_none() {
+                return Err(Error::new(pos, format!("missing required parameter {}", params[i])));
+            }
+        }
+        let values = values.map(|value| value.unwrap_or(0.into()));
         if op == STD_ASSERT {
             let done = l.block();
             let failed = l.block();

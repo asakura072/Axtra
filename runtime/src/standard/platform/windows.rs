@@ -1,5 +1,6 @@
 use super::*;
 use std::ffi::c_void;
+use crate::windows_loader::{FreeLibrary, GetProcAddress, LoadLibraryExW};
 
 type WinHandle = *mut c_void;
 
@@ -69,9 +70,6 @@ unsafe extern "system" {
     fn GlobalUnlock(memory: WinHandle) -> i32;
     fn GlobalSize(memory: WinHandle) -> usize;
     fn GlobalFree(memory: WinHandle) -> WinHandle;
-    fn LoadLibraryExW(name: *const u16, file: WinHandle, flags: u32) -> WinHandle;
-    fn GetProcAddress(module: WinHandle, name: *const u8) -> WinHandle;
-    fn FreeLibrary(module: WinHandle) -> i32;
 }
 
 macro_rules! clipboard_api {

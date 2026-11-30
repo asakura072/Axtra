@@ -38,11 +38,18 @@ struct FieldValue {
 }
 
 #[derive(Clone)]
-pub(super) struct ParsedArgs(Vec<FieldValue>);
+pub(super) struct ParsedArgs {
+    fields: Vec<FieldValue>,
+    empty: bool,
+}
 
 impl ParsedArgs {
+    pub(super) fn is_empty(&self) -> bool {
+        self.empty
+    }
+
     pub(super) fn handles(&self) -> impl Iterator<Item = Handle> + '_ {
-        self.0
+        self.fields
             .iter()
             .flat_map(|field| [field.provided, field.default])
     }
@@ -132,6 +139,13 @@ enum Tokens {
 }
 
 impl Tokens {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Process(args) => args.is_empty(),
+            Self::Explicit(args) => args.is_empty(),
+        }
+    }
+
     fn at(&self, state: &State, index: usize) -> FaultResult<Option<Rc<str>>> {
         match self {
             Self::Process(args) => Ok(args.get(index).cloned()),
@@ -303,6 +317,7 @@ impl State {
         } else {
             Tokens::Explicit(self.array(argv)?.0.clone())
         };
+        let empty = tokens.is_empty();
         // The input address is an immutable LLVM global, stable across calls.
         let key = (text.as_ptr() as usize, text.len());
         let schema = self
@@ -387,15 +402,20 @@ impl State {
             };
             result[index].provided = self.parse_arg(raw, &schema.fields[index])?;
         }
-        for &index in &schema.required {
-            if result[index].provided == 0 {
-                return Err(argument_error(format!(
-                    "missing required argument {}",
-                    schema.fields[index].name
-                )));
+        if !empty {
+            for &index in &schema.required {
+                if result[index].provided == 0 {
+                    return Err(argument_error(format!(
+                        "missing required argument {}",
+                        schema.fields[index].name
+                    )));
+                }
             }
         }
-        Ok(self.allocate(Value::Cli(Rc::new(ParsedArgs(result)))))
+        Ok(self.allocate(Value::Cli(Rc::new(ParsedArgs {
+            fields: result,
+            empty,
+        }))))
     }
 
     fn parsed_args(&self, value: Handle) -> FaultResult<&Rc<ParsedArgs>> {
@@ -413,7 +433,7 @@ impl State {
     ) -> FaultResult<Handle> {
         let field = self
             .parsed_args(value)?
-            .0
+            .fields
             .get(index)
             .ok_or_else(|| argument_error("unknown parsed argument field"))?;
         Ok(match property {
@@ -433,7 +453,7 @@ impl State {
         default: Handle,
     ) -> FaultResult<Handle> {
         let mut copy = self.parsed_args(value)?.as_ref().clone();
-        copy.0
+        copy.fields
             .get_mut(index)
             .ok_or_else(|| argument_error("unknown parsed argument field"))?
             .default = default;

@@ -6,46 +6,46 @@
 #   rustup component add rust-src --toolchain nightly
 #
 # With -Install the archive is placed next to the compiler in target/release.
-# Re-run this script after changing runtime/ to refresh the trimmed archive.
+# Re-run this script after changing runtime/ to refresh the small archive.
 param(
     [string]$Target,
-    [switch]$Install
+    [switch]$Install,
+    [switch]$Offline
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'runtime-layout.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location -LiteralPath $root
 try {
-    $trimmedBuild = Join-Path $root 'target/build/runtime-min'
+    $smallBuild = Join-Path $root 'target/build/runtime-min'
     $native = Get-AxtraHostTarget
     if (-not $Target) { $Target = $native }
     if ($Target -notmatch '^[a-zA-Z0-9_]+(-[a-zA-Z0-9_]+)+$') { throw "Invalid Rust target $Target" }
-    $previous = $env:RUSTFLAGS
+    $cargoFlags = @('--locked')
+    if ($Offline) { $cargoFlags += '--offline' }
+    $previous = $env:CARGO_ENCODED_RUSTFLAGS
     # `immediate-abort` skips the panic formatting machinery entirely, which is
     # a large part of the standard library that ends up in every program.
-    $env:RUSTFLAGS = '-Zunstable-options -Cpanic=immediate-abort'
-    $buildStarted = [datetime]::UtcNow
+    $env:CARGO_ENCODED_RUSTFLAGS = @('-Zunstable-options', '-Cpanic=immediate-abort') -join [char]31
     try {
-        cargo +nightly build -p axrt --profile runtime-release --target $Target --target-dir $trimmedBuild '-Zbuild-std=std,panic_abort'
+        cargo +nightly build -p axrt --profile runtime-release --target $Target --target-dir $smallBuild '-Zbuild-std=std,panic_abort' @cargoFlags
         if ($LASTEXITCODE -ne 0) {
-            throw 'the runtime build against a rebuilt std failed'
+            throw "Small runtime build failed for $Target. It requires nightly and rust-src."
         }
     } finally {
         if ($null -eq $previous) {
-            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+            Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
         } else {
-            $env:RUSTFLAGS = $previous
+            $env:CARGO_ENCODED_RUSTFLAGS = $previous
         }
     }
 
     $filename = Get-AxtraRuntimeFileName $Target $Target
-    $archive = Join-Path $trimmedBuild "$Target/runtime-release/$filename"
+    $archive = Join-Path $smallBuild "$Target/runtime-release/$filename"
     if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
         throw "the built archive is missing: $archive"
     }
     $built = Get-Item -LiteralPath $archive
-    # A successful Cargo cache hit also validates the archive against current inputs.
-    if ($built.LastWriteTimeUtc -lt $buildStarted) { $built.LastWriteTimeUtc = $buildStarted }
     $size = $built.Length
     Write-Output "built $archive ($([math]::Round($size / 1MB, 2)) MB)"
 

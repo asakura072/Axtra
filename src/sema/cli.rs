@@ -38,9 +38,16 @@ impl Compiler {
                 "CLI configurations must be declared at file scope",
             ));
         }
+        if !type_name(name) {
+            return Err(Error::new(
+                pos,
+                "args configuration names must start with a capital letter",
+            ));
+        }
+        let key = env.own_type(name);
         if scalar(name).is_some()
-            || self.records.contains_key(name)
-            || self.enums.contains_key(name)
+            || self.records.contains_key(&key)
+            || self.enums.contains_key(&key)
         {
             return Err(Error::new(
                 pos,
@@ -147,7 +154,7 @@ impl Compiler {
                 default: field.default.clone(),
             });
         }
-        self.cli_configs.insert(name.into(), config);
+        self.cli_configs.insert(key, config);
         Ok(())
     }
 
@@ -183,8 +190,9 @@ impl Compiler {
                 format!("CLI configuration {name} is shadowed"),
             ));
         }
+        let key = env.own_type(name);
         let config =
-            self.cli_configs.get(name).cloned().ok_or_else(|| {
+            self.cli_configs.get(&key).cloned().ok_or_else(|| {
                 Error::new(args[0].pos, format!("unknown CLI configuration {name}"))
             })?;
         let argv = if let Some(expr) = rest.first() {
@@ -220,7 +228,7 @@ impl Compiler {
             op,
             [argv, defaults, 0.into()],
             config.schema,
-            Ty::CliArgs(name.clone()),
+            Ty::CliArgs(key),
         ))
     }
 

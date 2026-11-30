@@ -17,18 +17,12 @@ impl<'a> Source<'a> {
     }
 
     pub fn render(&self, severity: &str, diagnostic: &Error) -> String {
-        let mut out = format!("{severity}: {}", diagnostic.message);
-        self.snippet(&mut out, diagnostic.pos, '^', "");
-        for (pos, label) in &diagnostic.related {
-            self.snippet(&mut out, *pos, '-', label);
-        }
-        if let Some(help) = &diagnostic.help {
-            write!(out, "\n  = help: {help}").unwrap();
-        }
-        out
+        render_with(severity, diagnostic, |out, pos, marker, label| {
+            self.snippet(out, pos, marker, label)
+        })
     }
 
-    fn snippet(&self, out: &mut String, pos: Pos, marker: char, label: &str) {
+    pub(crate) fn snippet(&self, out: &mut String, pos: Pos, marker: char, label: &str) {
         let arrow = if marker == '^' { "-->" } else { ":::" };
         let Some(line) = pos.line.checked_sub(1).and_then(|i| self.lines.get(i)) else {
             write!(out, "\n {arrow} {}", self.file.display()).unwrap();
@@ -59,6 +53,22 @@ impl<'a> Source<'a> {
             write!(out, " {label}").unwrap();
         }
     }
+}
+
+pub(crate) fn render_with(
+    severity: &str,
+    diagnostic: &Error,
+    mut snippet: impl FnMut(&mut String, Pos, char, &str),
+) -> String {
+    let mut out = format!("{severity}: {}", diagnostic.message);
+    snippet(&mut out, diagnostic.pos, '^', "");
+    for (pos, label) in &diagnostic.related {
+        snippet(&mut out, *pos, '-', label);
+    }
+    if let Some(help) = &diagnostic.help {
+        write!(out, "\n  = help: {help}").unwrap();
+    }
+    out
 }
 
 fn expand_tabs(line: &str) -> String {

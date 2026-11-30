@@ -40,7 +40,7 @@ Axtra 是一门静态类型语言。编译器 axc 由 Rust 编写，将源文件
 
 编译器只链接入口能执行到的代码。空程序和其他无需运行时的程序可以独立生成可执行文件。在 x86-64 Windows MSVC 上，本机编译这类程序时直接使用 Windows 入口。
 
-运行时按实际调用的操作链接。定宽整数、r32/r64 运算与格式化、定宽整数索引和数组格式化，以及标准数学函数和文件操作分别使用专用入口。发行包使用面向体积的 Rust 运行时构建配置，链接器会剔除无引用的代码段。动态类型操作和其他复合值格式化仍可能使用共享运行时代码。x86-64 Linux 和本机 x86-64 Windows MSVC 可以为只输出字面量文本的程序使用轻量的输出代码，支持 Unicode 和输出重定向。Linux 目标的产物会移除链接进来的调试信息。
+运行时按实际调用的操作链接。定宽整数、r32/r64 运算与格式化、定宽整数索引和数组格式化，以及标准数学函数和文件操作分别使用专用入口。发行包默认使用小版 Rust 运行时，链接器会剔除无引用的代码段。动态类型操作和其他复合值格式化仍可能使用共享运行时代码。x86-64 Linux 和本机 x86-64 Windows MSVC 可以为只输出字面量文本的程序使用轻量的输出代码，支持 Unicode 和输出重定向。Linux 目标的产物会移除链接进来的调试信息。
 
 -O1、-O2 和 -O3 会在链接前清理能静态确认的恒真或恒假分支，以及结果无人使用、无副作用且不会抛出语言异常的指令。仍可执行的输出、输入和异常会被保留。
 
@@ -67,9 +67,245 @@ Axtra 是一门静态类型语言。编译器 axc 由 Rust 编写，将源文件
 
 可用开关随当前工具版本和目标平台变化。使用 `--opt-arg` 或 `--llc-arg` 时，需要安装对应工具，也可用 `AXC_OPT`、`AXC_LLC` 指定路径。组合使用时，`opt` 先处理 LLVM IR，`llc` 再生成目标文件。源文件、目标和最终可执行文件路径用 axc 的参数指定，阶段开关需保留相应阶段的输出。
 
+## Axship 项目
+
+`axship` 是 Axtra 的项目工具。它从当前目录向上查找 `Axship.toml`，也可以用 `--manifest-path` 指定项目。默认入口是 `src/main.ax`。
+
+```text
+hello/
+├── Axship.toml
+└── src/
+    └── main.ax
+```
+
+```toml
+[package]
+name = "hello"
+version = "0.1.0"
+
+[build]
+entry = "src/main.ax" # 可省略，也可以指定相对于 Axship.toml 的其他入口
+```
+
+`name` 决定可执行文件名，`version` 是可选的项目元数据。执行项目时，工作目录是 `Axship.toml` 所在目录。
+
+| 命令 | 用途 |
+| --- | --- |
+| `axship new hello` | 新建项目 |
+| `axship check` | 检查语法和类型 |
+| `axship build` | 用 `-O0` 构建到 `target/debug` |
+| `axship build --release` | 用 `-O3` 构建到 `target/release` |
+| `axship run -- <参数>` | 构建并运行本机程序，将 `--` 后的参数交给程序 |
+| `axship run --interpret -- <参数>` | 由独立的 `axtra` 解释执行项目 |
+
+`axship` 把 `Compiling`、`Checking`、`Finished` 和 `Running` 等进度写到标准错误。`Finished` 显示构建配置和耗时。`build` 默认显示构建进度。需要查看产物路径时，用 `--artifact-path`。它会在构建结束后将路径作为带 `Artifact` 标签的一行写到标准输出，也可以搭配 `--quiet`。`--quiet` 或 `-q` 隐藏进度，`--color auto|always|never` 控制颜色。
+
+`axship` 使用外部 `axc` 检查或编译项目。查找顺序是 `AXC` 指定的路径或命令名、与 `axship` 同目录的 `axc`、`PATH` 中的 `axc`。`axship run --interpret` 按同样的顺序查找 `axtra`，可用 `AXTRA` 指定。三个工具请使用同一发行版本。编译用到的运行时归档默认从选中的 `axc` 所在目录加载。
+
+指定 `axship build --target <Rust 目标名>` 时，产物写到 `target/<目标名>/<配置>`。本机编译用 Clang，交叉编译用 Zig，运行时归档与 `axship` 一起发布。
+
+Axship 在根项目对应配置的 `dependencies` 中为每个用到的源码依赖保存一个二进制 `.alib`，例如 `target/release/dependencies/lib-checkout_rules.alib`。库的源码、启用的特性和目标平台与缓存匹配时，构建直接读取库的语法树和导入信息。日志只列出本次生成或更新缓存的依赖，再列出根项目。主程序和库仍一起做语义分析、LLVM 优化和链接，`check` 只做语义检查。
+
+项目内的 `use geometry.distance` 从 `src/geometry.ax` 导入 `distance`。子模块用子目录，例如 `use shape.circle.area` 对应 `src/shape/circle.ax`。也可以用 `src/shape/circle/mod.ax`。如果两个位置同时存在，构建会报错。
+
+```ax
+use geometry.{distance, Point}
+
+val Point p = { x: 3, y: 4 }
+println("{distance(p)}")
+```
+
+`use geometry` 导入模块名，可以写 `geometry.distance(p)`。`as` 支持模块和成员别名。模块的顶层声明可跨文件导入。每个模块有独立作用域，顶层语句在首次加载时执行一次。循环导入会报错。
+
+在项目模块和依赖重名时，可以用 `use project.geometry.distance` 选择项目内文件，或用 `use deps.geometry.distance` 选择清单中的依赖名。标准库和系统 API 沿用现有导入规则。
+
+网络依赖在 `[dependencies]` 中填写 Git 仓库的完整 URL。可选的 `rev` 接受提交、标签或分支，省略时使用仓库的默认提交。本地依赖用 `path`。Axship 遇到引用网络依赖的 `use` 时调用 Git 下载，并把对应 URL 和版本的检出结果缓存在 `target/dependencies`。
+
+```toml
+[dependencies]
+algebra = { url = "https://example.com/owner/algebra.git", rev = "v0.1.0" }
+common = { path = "../common" }
+```
+
+`use algebra.matrix.multiply` 导入依赖中的 `src/matrix.ax`。`use algebra.multiply` 从依赖入口 `src/lib.ax` 导入。
+
+### 清单选项与条件编译
+
+| 配置 | 支持的内容 |
+| --- | --- |
+| `[package]` | 项目名、版本、作者、描述、许可、许可文件、README、文档、主页、仓库、关键词、分类、自定义元数据和最低 `axtra-version` |
+| `[build]` | `entry`、`target`、`target-dir`、`opt-level`、`static-crt` |
+| `[profile.dev]`、`[profile.release]`、`[profile.test]`、`[profile.bench]` | 可覆盖优化级别、CRT 和后端参数。自定义 profile 用 `inherits`，通过 `--profile` 选择 |
+| `[lib]`、`[[bin]]`、`[[example]]`、`[[test]]`、`[[bench]]` | 库配置支持 `path`、`kind` 和 `exports`。可执行目标支持 `name`、`path` 和 `required-features` |
+| `[features]` | 默认、组合和可选功能。功能列表中用 `dep:库名` 启用可选依赖 |
+| `[dependencies]`、`[dev-dependencies]` | 本地路径、Git URL、可选依赖、依赖自己的 `features` 与 `default-features`。Git 版本可以用 `rev`、`tag` 或 `branch` |
+| `[artifacts]` | 逐项声明随主程序交付的子项目，支持本地路径和 Git URL |
+| `[workspace]` | `members`、`default-members`、`exclude`，以及共享的 `[workspace.package]` 和 `[workspace.dependencies]` |
+
+`src/bin/`、`examples/`、`tests/`、`benches/` 会自动发现 `.ax` 目标，或者包含 `main.ax` 的子目录。用 `[package]` 的 `autobins`、`autoexamples`、`autotests`、`autobenches` 或 `autolib` 控制自动发现，`default-run` 选择运行的默认二进制。用 `--bin`、`--example`、`--test`、`--bench` 选择指定目标。`--lib` 选择库入口。配置了本机库类型时，`build` 会生成库文件。只有库目标时，`check` 和 `build` 会自动选中它。Axtra 源码库随使用它的项目一同编译。测试和基准目标是普通 Axtra 程序，退出码决定结果。开发依赖供示例、测试、基准使用。
+
+优化级别支持 `0` 到 `3`、`"s"` 和 `"z"`。在 `[build.backend]` 或 `[profile.<名称>.backend]` 中，用 `driver-args`、`llvm-args`、`linker-args`、`opt-args` 和 `llc-args` 传递后端参数。命令行的目标平台和 CRT 开关优先于清单。自定义 profile 的产物位于相应的同名目录。
+
+### 本机库项目
+
+在 `Axship.toml` 中声明静态或动态库及其 C ABI 导出。入口默认是 `src/lib.ax`，也可以配置 `[lib].path`。
+
+~~~toml
+[package]
+name = "arithmetic"
+version = "0.1.0"
+
+[lib]
+kind = "static"
+exports = ["add"]
+~~~
+
+~~~ax
+def c_int add(c_int a, c_int b)
+    (a + b)
+end def
+~~~
+
+`axship build --lib --release` 将产物写入根项目的 `target/release`。只有库目标的项目可以省略 `--lib`。带 `--artifact-path` 时，构建结束会显示库文件路径。
+
+| 配置 | Windows MSVC | Linux | macOS |
+| --- | --- | --- | --- |
+| `kind = "static"` | `arithmetic.lib` | `libarithmetic.a` | `libarithmetic.a` |
+| `kind = "dynamic"` | `arithmetic.dll` 和 `arithmetic.dll.lib` | `libarithmetic.so` | `libarithmetic.dylib` |
+
+Windows 的 `.dll.lib` 是供链接器使用的导入库，运行时加载相应的 `.dll`。静态产物包含 Axtra 运行时代码，调用方还需按目标平台链接运行时用到的系统库。生成静态库需要 LLVM 的 `llvm-lib`（MSVC）或 `llvm-ar`。交叉构建 macOS 动态库使用 LLVM 的 `ld64.lld` 和 Zig 的系统库桩文件。
+
+导出函数在库入口定义，参数类型须显式声明。C ABI 边界目前支持 `bool`、8 至 64 位定宽整数、`isize`、`usize`、`r32`、`r64`，以及无返回值的过程。本机库模块只接受函数、类型、导入等非执行声明。未捕获的 Axtra 异常会写到标准错误，有返回值的导出函数在这种情况下返回零值。
+
+### C 标量类型
+
+`c_` 类型名按目标平台的默认 C ABI 解析成 Axtra 类型，可用于 `extern c`、供 C 调用的导出签名、变量声明和 `as` 转换。
+
+| C 类型 | Axtra 写法 |
+| --- | --- |
+| `_Bool` / `bool` | `c_bool` |
+| `char`、`signed char`、`unsigned char` | `c_char`、`c_schar`、`c_uchar` |
+| `short`、`unsigned short` | `c_short`、`c_ushort` |
+| `int`、`unsigned int` | `c_int`、`c_uint` |
+| `long`、`unsigned long` | `c_long`、`c_ulong` |
+| `long long`、`unsigned long long` | `c_longlong`、`c_ulonglong` |
+| `float`、`double`、`long double` | `c_float`、`c_double`、`c_long_double` |
+| `size_t`、`ptrdiff_t` | `c_size_t`、`c_ptrdiff_t` |
+| `intptr_t`、`uintptr_t` | `c_intptr_t`、`c_uintptr_t` |
+| `void` | `c_void`，用于无返回值函数的结果位置 |
+
+`c_long` 在 Windows x64 为 `i32`，在 Linux x64 和 macOS ARM64 为 `i64`。`c_char` 跟随目标的有符号性，例如 Windows x64 为 `i8`，Linux ARM64 为 `u8`。`c_long_double` 支持 `long double` 和 `double` 表示相同的目标，例如 Windows MSVC 和 macOS ARM64。需要其他浮点表示的目标会在类型检查时报错。
+
+### 编译并调用 C 源码
+
+`extern c` 指定 C 实现文件及函数签名。签名对应 C 文件中可链接的函数定义。需要换一个 Axtra 调用名时，可用 `as "原符号名"`。
+
+~~~ax
+extern c "../native/arithmetic.c"
+    def c_int add(c_int a, c_int b)
+    def c_int subtract(c_int a, c_int b)
+end extern
+
+println("{add(19, 23)}")
+~~~
+
+同一文件的多个函数可以写进一个 `extern c` 块，每条 `def` 各自声明签名和可选的 `as` 别名。单个函数也可以把 `def` 直接写在路径后的同一行。
+
+相对路径以写有声明的 `.ax` 文件为基准。`axc` 和 `axship build` 将实际调用所需的 `.c` 文件编译并直接链接进产物，同一文件编译一次。C 编译使用相同的目标平台和优化级别。C 源码入口用于原生编译。
+
+### 调用本机动态库
+
+在 `src/arithmetic.ax` 中写库名和导出签名。库可以由 Axtra、Rust 等语言生成。当前导入支持与目标平台 C 调用约定兼容的标量签名，例如 Rust 的 `extern "C"` 导出。库名省略目录和文件后缀。
+
+~~~ax
+extern "arithmetic"
+    def i32 add(i32 a, i32 b)
+    def i32 subtract(i32 a, i32 b)
+end extern
+
+extern "vendor" def r32 half(r32 value) as "VendorHalf"
+~~~
+
+在主程序中用 `use arithmetic.add` 导入。模块内的 `add` 也可以直接调用。
+
+在 Axship 项目的 `lib/` 放入库文件，或用 `[build].library-dirs = ["vendor"]` 指定搜索目录。单文件构建可用 `axc --library-dir <目录> <源文件>`。编译器按目标查找 `arithmetic.dll`、`libarithmetic.so` 或 `libarithmetic.dylib`，将用到的库复制到编译产物旁。程序从可执行文件同目录加载库，首次调用时解析导出并缓存地址。找不到库文件会在构建时报错，部署后找不到库或其导出会抛出 `LibraryError`。
+
+调用动态库的 Linux 程序需要目标系统的动态加载器。动态库导入仅用于原生编译。
+
+### 部署子项目产物
+
+在 `[artifacts]` 里逐项列出随主程序交付的子项目。每项支持 `path` 或 Git `url`，以及 `features` 和 `default-features`。Axship 会构建列出的子项目启用的可执行目标和 `[lib]` 声明的静态或动态库，并将产物放在主程序旁。嵌套子项目写在直接包含它的项目自己的 `[artifacts]` 里。源码依赖在 `[dependencies]` 中声明，由 `use` 解析。
+
+```toml
+[artifacts]
+arithmetic = { path = "libs/arithmetic" }
+data = { path = "libs/data" }
+worker = { path = "tools/worker" }
+
+[dependencies]
+util = { path = "libs/util" }
+```
+
+Windows 默认目标的发布目录 `target/release/` 可以同时包含 `app.exe`、`arithmetic.dll`、`data.lib` 和 `worker.exe`。子项目在主项目的 `target/release/dependencies/artifacts/` 下构建。源码中的 `extern "arithmetic"` 使用动态库子项目的包名。静态库作为独立产物部署，供其他构建使用。同名产物会报错。
+
+如果 `arithmetic` 是 Axtra 动态库子项目，且它的 `[lib].exports` 包含 `add`，主项目可以直接导入。
+
+~~~ax
+use artifacts.arithmetic.add
+println("{add(19, 23)}")
+~~~
+
+`artifacts.arithmetic` 中的 `arithmetic` 是主项目 `[artifacts]` 的条目名。Axship 按当前目标和子项目特性读取导出函数的签名，调用在运行时进入随程序交付的动态库。`axship check` 可以检查这些调用。导出签名需要提供全部参数。
+
+可在 `[[when]]` 的 `[when.artifacts]` 中按平台或特性选择交付的子项目。
+
+工作区成员支持路径组件里的 `*`。成员可以写 `version.workspace = true` 或 `common = { workspace = true }` 继承共享配置。工作区根的 profile 提供默认值。用 `-p` 选成员，用 `--workspace` 选全部成员。`axship metadata` 输出当前清单。
+
+条件继续使用 Axtra 的表达式。清单里用 `[[when]]` 加 `if`，可以覆盖构建设置和依赖。多个条件同时成立时按书写顺序应用。目标平台在条件求值前确定。
+
+```toml
+[features]
+default = []
+gui = []
+
+[[when]]
+if = 'os == "windows" and feature("gui")'
+
+[when.dependencies]
+window = { url = "https://example.com/owner/window.git", tag = "v1.0.0" }
+
+[profile.small]
+inherits = "release"
+opt-level = "z"
+```
+
+源码也用同一个条件：
+
+```ax
+if os == "windows" and feature("gui")
+    use window.open_window
+    open_window()
+end if
+```
+
+`axship run --features gui` 启用该功能。`--no-default-features` 跳过默认功能，`--all-features` 启用全部功能。编译期跳过的分支仍需符合语法，其导入不会加载或下载。
+
+### 字节码与项目包
+
+~~~powershell
+axtra --emit-bytecode script.ax
+axtra --bytecode script.axb
+axship pack --release
+axtra --archive target/release/my-project.axz
+~~~
+
+`--emit-bytecode` 默认在源文件旁生成 `.axb`，也可用 `-o` 选择输出。`axship pack` 将入口、本地模块和项目解析到的源码依赖分别编成 `.axb` 成员，每个成员独立压缩，存入一个 `.axz`。包内入口信息、类型表和链接编号用于恢复模块调用与初始化顺序。解释器直接执行包内字节码，运行时无需项目源码和依赖目录。
+
+运行方式由选项决定。无选项时，`axtra <文件>` 始终按源码读取。`--bytecode` 和 `--archive` 后的文件名也可使用其他后缀。文件名后可继续给程序传参。字节码与项目包记录构建目标和 VM ABI，运行时要求匹配。
+
 ## 发行与交叉编译
 
-以下命令将本机编译器和 Windows、Linux 运行时整理进 `target/dist`。额外目标使用完整的 Rust 目标名，需预先安装对应的 Rust 标准库。
+以下命令将本机编译器和 Windows、Linux 运行时整理进 `target/dist`。额外目标使用 Rust 的目标名。默认打包需要 nightly 和 `rust-src`，安装命令见下文。
 
     .\scripts\package.ps1 -Target x86_64-unknown-linux-musl
     .\target\dist\axc.exe .\examples\main.ax -t x86_64-unknown-linux-musl -O3
@@ -88,15 +324,15 @@ WebAssembly 目前支持 WASI Preview 1。以下命令构建运行时并生成 `
 
 ### 体积
 
-默认的 release 构建把运行时按体积编译（`opt-level = "z"`、`lto = "thin"`、`panic = "abort"`），`cargo build --release` 产出的归档就能直接使用。`--static-crt` 让原生 Windows MSVC 程序自带 CRT，不再依赖 VCRUNTIME140/UCRT，代价是体积更大。
+`scripts/package.ps1` 默认构建小版运行时并安装到 `target/release` 和 `target/dist`。小版和大版都包含相同的 Axtra 功能，沿用相同的运行时优化级别。小版用 nightly 重建 Rust 标准库，省去 Rust panic 格式化等诊断代码。
 
-需要更小的产物时，用 nightly 重新编译标准库再构建运行时：
-
+    rustup toolchain install nightly
     rustup component add rust-src --toolchain nightly
-    .\scripts\build-runtime-min.ps1 -Install
+    .\scripts\package.ps1
 
-脚本把精简归档安装到 `target/release`，与编译器同目录。打包时会优先采用仍与当前运行时源码匹配的精简构建，编译器在链接前会检查 COFF 和 GNU 归档的符号索引。修改 `runtime/` 源码后可重新运行脚本更新精简版。以 `examples/3x+1.ax` 为例，体积从 437 KB 降到 156 KB（默认动态 CRT），`--static-crt` 从 397 KB 降到 285 KB。
+修改运行时后，再运行打包脚本即可更新小版。只想构建并安装运行时可用 `.\scripts\build-runtime-min.ps1 -Install`。显式指定 `-LargeRuntime` 时，打包脚本使用预编译的 Rust 标准库构建大版。普通的 `cargo build --release` 默认只构建工具，运行时由打包脚本安装。编译器在链接前会检查 COFF 和 GNU 归档的符号索引。
 
+`--static-crt` 让本机 Windows MSVC 程序自带 CRT，代价是产物体积更大。
 
 ## 语言语法
 
@@ -212,6 +448,19 @@ show_limit()
 `def i32 add(i32 a, i32 b)` 声明有返回值的函数，返回类型和参数类型都写在名字前面。省略返回类型可定义过程，如 `def greet(str name)`。数组参数可写成 `int items[]` 或 `int[] items`，数组返回类型写在函数名前，如 `def int[] pair(int a, int b)`。
 
 在函数体里，**用一对外层圆括号包住整条表达式语句**，会立即返回括号中的值并退出函数。`((a + b) ** 2)` 会返回，`(a + b) ** 2` 是普通表达式。`([a, b])` 返回数组，`([])` 返回空数组。过程中单独写 `()` 会立即退出。
+
+参数可以在定义时指定默认值。调用时可以按声明顺序传位置参数，也可以用 `参数名 = 值` 指定任意参数。必需参数必须提供，同一个参数只能提供一次。
+
+```ax
+def str greet(str name, str greeting = "Hello", str punctuation = "!")
+    (greeting + ", " + name + punctuation)
+end def
+
+println("{greet("Ada")}")
+println("{greet("Ada", punctuation = "?")}")
+```
+
+默认表达式在省略参数时求值，可以引用声明中排在它前面的参数。函数参数由默认值决定能否省略。结构体字段继续用 `opt` 表示字段可以不存在。
 
 ### 多值
 
@@ -420,10 +669,10 @@ show_value(first([sin(0), cos(0), sqrt(4)]))
 
 ### 命令行参数
 
-在文件顶层用 `名称 =` 开始参数配置，名称须以大写字母开头，以与名称对齐的 `end` 结束。配置可被多次引用。`argument` 按声明顺序匹配位置参数，必填位置参数须在可选位置参数之前。`option` 接收一个值，`flag` 出现即为真，缺省为假。字段名使用 ASCII 小写蛇形命名，例如 `max_count` 对应 `--max-count`，`short "m"` 增加 `-m`。
+在文件顶层用 `args 名称` 开始参数配置，名称须以大写字母开头，并用与 `args` 对齐的 `end args` 结束。配置可被多次引用。`argument` 按声明顺序匹配位置参数，必填位置参数须在可选位置参数之前。`option` 接收一个值，`flag` 出现即为真，缺省为假。字段名使用 ASCII 小写蛇形命名，例如 `max_count` 对应 `--max-count`，`short "m"` 增加 `-m`。
 
 ~~~ax
-ProgramArgs =
+args ProgramArgs
     argument input
         type str
         required
@@ -442,18 +691,24 @@ ProgramArgs =
     flag verbose
         short "v"
     end flag
-end
+end args
 
-val options = parse_args(ProgramArgs)
-options.output.default = replace_extension(options.input, "out")
-println("{options.input} -> {options.output}, workers={options.workers}, verbose={options.verbose}")
+val parsed = parse_args(ProgramArgs)
+if parsed == null
+    println("用法 program <input> [options]")
+    exit(0)
+end if
+parsed.output.default = replace_extension(parsed.input, "out")
+println("{parsed.input} -> {parsed.output}, workers={parsed.workers}, verbose={parsed.verbose}")
 ~~~
 
-例如运行 `program data.txt -v` 时，输出路径为 `data.out`。使用 `--output=result.bin` 时，输出路径为 `result.bin`，仍可用 `options.output.default` 查看派生默认值。`options.output.provided` 表示用户是否传了该选项。未提供且没有默认值的可选字段读作 `null`。解析后可给 `var` 或 `val` 结果中的可选值字段设置 `.default`，它只改变该绑定的默认值，之前复制的解析结果仍独立。
+例如运行 `program data.txt -v` 时，输出路径为 `data.out`。使用 `--output=result.bin` 时，输出路径为 `result.bin`，仍可用 `parsed.output.default` 查看派生默认值。`parsed.output.provided` 表示用户是否传了该选项。未提供且没有默认值的可选字段读作 `null`。解析后可给 `var` 或 `val` 结果中的可选值字段设置 `.default`，它只改变该绑定的默认值，之前复制的解析结果仍独立。
 
 值选项接受 `--name value`、`--name=value`、`-n value` 与 `-n=value`。`--` 后只识别位置参数。值选项的整数输入按十进制检查范围，`r32` 和 `r64` 接受有限的十进制浮点值。重复选项、未知选项、缺少必填项、缺失选项值及类型校验失败均抛出可捕获的 `ArgumentError`。
 
 `std.cli.parse_args(ProgramArgs)` 读取当前进程的参数，省略程序名。也可传入显式的 `str[]`，例如 `parse_args(ProgramArgs, ["data.txt", "-v"])`。`std.env.args()` 返回未按配置解释的参数数组。没有组合短选项、可变位置参数、自动帮助或子命令的语法。
+
+进程未收到任何参数，或显式传入 `[]` 时，解析结果与 `null` 比较相等。字段仍按常规读取，`.provided` 为 `false`，未设置默认值的 flag 为 `false`。假如配置声明了 `help` flag，就可以用 `if options.help or (options == null)` 合并两个判断。空参数列表跳过必填项检查。单独的 `--` 和空字符串各算一个参数，会进入正常解析和校验。
 
 `tests/cli.ax` 演示如何在检查必填参数前处理 `--help` 和 `-h`。
 
@@ -461,6 +716,47 @@ println("{options.input} -> {options.output}, workers={options.workers}, verbose
     .\target\build\e2e\cli.exe --help
 
 ### 系统 API
+
+#### 随机数
+
+`std.rand` 提供默认的 ChaCha20 生成器与可显式创建的 BBS 生成器。未指定生成器的抽样函数使用当前线程的默认生成器。通常可省略命名空间，例如 `randint(1, 6)`。同名冲突时用 `rand.randint`，必要时用 `std.rand.randint`。
+
+~~~ax
+val dice = randint(1, 6)
+val u64 item = randint(range [0, 100))
+val r32 unit = randreal()
+val g = rng(42)
+val r128 draw = g.randreal(range (0, 1])
+val Integer seed = 123456789012345678901234567890
+val slow = bbs(seed)
+val big = slow.randbits_exact(2048)
+
+prec 3
+val Decimal price = randreal(range [0, 1))
+~~~
+
+`randint` 默认返回 `i32`，支持所有定宽整数和 `Integer`。两个实参默认构成闭区间。`randreal` 默认返回 `r64`，也支持 `r32`、`r128` 和 `Decimal`。两个实参默认构成左闭右开区间，省略实参时使用 `[0, 1)`。有显式目标类型时，上下界都按该类型推断。端点已有其他类型时需显式转换，超出目标整数类型的字面量会报错。使用 `range` 可选择四种端点开闭组合。含步长或无限端点的区间会报错。
+
+二进制实数采样是均匀连续分布的浮点近似，舍入到排除的端点时重抽。`Decimal` 使用当前 `prec` 的位数与进制确定等距格点，步长为进制的负位数次幂。例如十进制下 `prec 3` 的步长为 0.001。区间内无可采值时抛出 `ValueError`。
+
+| 操作 | 含义 |
+| --- | --- |
+| `rng()`、`rng(seed)` | 创建没有显式种子或使用 `u64` 种子的 ChaCha20 生成器 |
+| `bbs()`、`bbs(seed)` | 创建使用固定实验模数的 BBS 生成器，显式种子可为任意 `Integer` |
+| `randbits(n)`、`randbits_exact(n)` | 返回 `Integer`，前者抽 n 个随机位，后者固定最高位为 1。n 为零时两者都返回 0 |
+| `randbytes(n)`、`secure_bytes(n)` | 返回 `u8[]`。后者直接从操作系统取随机字节 |
+| `coin()`、`chance(p)` | 公平抛硬币，或按 0 至 1 的给定概率返回真假。`chance` 支持精确的 `Fraction` |
+| `choice(items)`、`sample(items, n)`、`sample_with_replacement(items, n)` | 随机选一项，或按位置不放回、放回地抽 n 项 |
+| `shuffle(items)`、`shuffle_in_place(items)` | 用 Fisher–Yates 洗牌。前者返回新数组，后者更新传入的 `var` 数组绑定 |
+| `weighted_choice(items, weights)`、`weighted_sampler(weights)` | 按非负权重抽样。可把预先构造的权重表传给 `weighted_choice` 复用 |
+| `normal(mean, deviation)`、`exponential(rate)` | 抽正态或指数分布，返回 `r64` |
+| `binomial(trials, p)`、`poisson(mean)` | 抽二项或泊松分布，返回 `u64` |
+
+`Rng` 保存可推进的状态。把同一个生成器赋给另一个绑定时，两者共享状态。固定种子能复现按同一调用顺序得到的字节、整数与离散抽样。种子用 SHAKE256 按算法分别展开，BBS 的有符号种子按小端编码。BBS 初始化后，每次先模平方再取最低位，先生成的位放在输出的低位。正态等统计分布的浮点计算没有跨平台逐位一致的保证。需要密钥或令牌时用 `secure_bytes`。操作系统随机源出错时抛出 `RandomError`。
+
+`bbs(seed, N)` 或 `bbs(seed, rsa = N)` 使用自定义的 `Integer` 模数和固定种子。`bbs(rsa = N)` 使用自定义模数，从操作系统取种。省略模数时使用内置值。库检查 `N` 至少为 21 且除以 4 余 1。调用者负责保证 `N` 是两个不同且各自除以 4 余 3 的质数之积，并按用途选取足够大的参数。
+
+编译器根据可达调用链接随机数算法和采样入口。只用 ChaCha20 的程序不会带入 BBS，只显式使用 BBS 的程序也不会带入 ChaCha20。
 
 #### 目标信息和条件编译
 
@@ -532,7 +828,7 @@ end unsafe
 
 在 `unsafe` 内可用 `p as u8*` 重解释字节视图，或用 `p as usize` 与 `address as i32*` 在地址与整数之间转换。`usize` 和 `isize` 分别是目标平台指针宽度的无符号和有符号整数别名。原始访问必须满足范围、对齐、数据表示和生命周期要求。运行时检查空指针、对齐及算术溢出，程序员负责保证同一分配范围和目标存活。
 
-当前指针可读取原生标量和指针的实际字节。Axtra 结构体整体的原生布局、指向整个数组的指针、分配释放、函数指针、`void*`、C ABI 和 `unsafe` 函数声明仍待设计。
+当前指针可读取原生标量和指针的实际字节。Axtra 结构体整体的原生布局、指向整个数组的指针、分配释放、函数指针、`void*`、指针的通用 C ABI 映射和 `unsafe` 函数声明仍待设计。
 
 ### 异常
 
@@ -567,13 +863,44 @@ println("""First line
 Second line""")
 ~~~
 
+### 文本模式
+
+文本函数接受普通字符串、`char` 和 `Pattern`。复杂模式可以直接写在调用中，也可以先存入 `val`。短名可用时直接使用 `find`。短名冲突时用 `text.find`，模块名也冲突时用 `std.text.find`。
+
+```ax
+val date = (1..9) * 4 + "-" + (1..9) * 2 + "-" + (1..9) * 2
+val dates = find("1234-12-34, 9999-99-99", date, reverse = true)
+println("{join(dates, ", ")}")
+
+val separators = "," or ";"
+val parts = split("a,b;c", separators)
+val updated = replace("helloworld", "hello" before "world", "hi")
+```
+
+- `A..Z` 和 `0..9` 是包含两端的 Unicode 字符范围。可用的字符类别包括 `letter`、`digit`、`whitespace`、`lowercase`、`uppercase` 和 `alphanumeric`。
+- `+` 顺序连接，`or` 按从左到右的分支顺序尝试，`and` 要求同一段文本满足两侧模式。组合运算从右向左结合。用圆括号改变结合范围，`not` 只否定相邻单元，否定组合时加括号。否定模式按子模式的最短至最长字符宽度尝试。两个条件的宽度互斥时，按单字符宽度取反。
+- `A before B` 只返回紧接在 B 前的 A，`B after A` 只返回紧接在 A 后的 B。
+- `A * 3` 精确重复三次，`A * (1..5)` 重复一到五次，`A * any` 重复零次或更多次。单独的 `any` 匹配任意长度的文本。两处都接受 `any(greedy)` 和 `any(lazy)`，默认优先尝试最长的匹配。
+- `0xE7 in unicode` 在码点的十六进制写法中查找 `E7`。`0xE7 in utf-8[0]` 检查编码后第零个字节，省略索引则检查所有字节。无法编码的字符和越界字节位置均匹配失败。支持 UTF-8、UTF-16/32 的 LE 和 BE 变体、ASCII、ISO-8859、Windows 代码页、KOI8-R、GB2312、GBK、GB18030、Big5、Shift_JIS、CP932、EUC-JP、ISO-2022-JP、EUC-KR 和 CP949。通用字符串转义支持 `\uE7` 和 `\u4E2D`。
+
+| 函数 | 结果 |
+|---|---|
+| `contains(source, pattern)`、`starts_with(source, pattern)`、`ends_with(source, pattern)` | `bool` |
+| `find(source, pattern, all = true, reverse = false)` | `str[]`。单次模式返回空数组或只含一个匹配的数组。反向搜索按从右到左的顺序返回。 |
+| `split(source, pattern, all = true)` | 分割后的 `str[]` |
+| `replace(source, pattern, replacement, all = true)`、`remove(source, pattern, all = true)` | 替换或移除后的 `str` |
+| `remove_prefix(source, pattern)`、`remove_suffix(source, pattern)` | 移除开头或结尾匹配后的 `str` |
+| `join(parts, separator)` | 用普通字符串分隔符连接 `str[]` |
+
+全量搜索返回互不重叠的匹配。匹配空字符串后，搜索位置跨过一个 Unicode 字符。分割和替换会保留跨过的原文本。
+
 ### 显式垃圾回收
 
 程序可以调用 `collect()`，立即回收运行时中已不可达的值。只有执行到这个调用才会发生垃圾回收。长期分配运行时值的程序如果始终不调用它，内存用量可能持续增长。
 
 ## 当前边界
 
-实现覆盖单文件项目。预编译文件与操作系统链接库按目标平台配套。项目入口配置、跨文件用户模块、trait、finally、自定义字面量、ref 和类型重解释仍待扩展。可选字段和移动状态需要能从静态控制流确认。递归聚合返回值、循环中改变已有对象的字段存在性、任意 token 片段宏及 r128 的全部 IEEE 特殊值细节仍有局限。标准库随 Rust 运行时归档，只为实际调用生成链接引用。跨 Rust 与程序 IR 的 LTO 尚未接通。
+Axship 支持项目模块和直接声明的 Axtra 源码依赖。通用本机库绑定、依赖的传递解析、trait、finally、自定义字面量、ref 和类型重解释仍待扩展。可选字段和移动状态需要能从静态控制流确认。递归聚合返回值、循环中改变已有对象的字段存在性、任意 token 片段宏及 r128 的全部 IEEE 特殊值细节仍有局限。标准库随 Rust 运行时归档，只为实际调用生成链接引用。跨 Rust 与程序 IR 的 LTO 尚未接通。
 
 ## 验证
 

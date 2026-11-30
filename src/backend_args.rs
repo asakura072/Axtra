@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct BackendArgs {
     driver: Vec<OsString>,
     optimizer: Vec<OsString>,
@@ -36,6 +36,18 @@ impl BackendArgs {
         }
         target.push(value);
         Ok(true)
+    }
+
+    pub fn forward_to(&self, command: &mut Command) {
+        for (flag, values) in [
+            ("--driver-arg", &self.driver),
+            ("--opt-arg", &self.optimizer),
+            ("--llc-arg", &self.codegen),
+        ] {
+            for value in values {
+                command.arg(flag).arg(value);
+            }
+        }
     }
 
     pub fn driver_args(&self) -> &[OsString] {
@@ -79,7 +91,12 @@ impl BackendArgs {
                 .iter()
                 .any(|name| has_option(&self.codegen, name))
             {
-                defaults.push(format!("-O{opt_level}"));
+                let level = if matches!(opt_level, "s" | "z") {
+                    "2"
+                } else {
+                    opt_level
+                };
+                defaults.push(format!("-O{level}"));
             }
             if !has_option(&self.codegen, "filetype") {
                 defaults.push("-filetype=obj".into());

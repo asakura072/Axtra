@@ -16,8 +16,11 @@ const KEYWORDS: &[&str] = &[
 ];
 
 pub fn parse(source: &str) -> Result<Vec<Stmt>> {
-    let mut p = Parser::new(source, Pos { line: 1, col: 1 });
-    p.body()
+    parse_at(source, 1)
+}
+
+pub(crate) fn parse_at(source: &str, line: usize) -> Result<Vec<Stmt>> {
+    Parser::new(source, Pos { line, col: 1 }).body()
 }
 
 pub fn parse_interactive(source: &str, line: usize) -> Result<Vec<Stmt>> {
@@ -182,7 +185,13 @@ impl Parser {
                 }
                 break;
             }
-            items.push(self.statement()?);
+            if self.word("extern")
+                && (matches!(self.look(1), Token::Text(_)) || self.word_at(1) == Some("c"))
+            {
+                self.foreign_declarations(&mut items)?;
+            } else {
+                items.push(self.statement()?);
+            }
             self.finish()?;
         }
         Ok(items)
@@ -265,10 +274,8 @@ impl Parser {
                 StmtKind::MultiDecl(binding, names, self.expr(0)?)
             }
             Some("var" | "val" | "fin") => StmtKind::Decl(self.declaration()?),
-            Some(name)
-                if name.chars().next().is_some_and(char::is_uppercase)
-                    && self.look(1) == &Token::Symbol("=")
-                    && self.look(2) == &Token::Line =>
+            Some("args")
+                if self.word_at(1).is_some_and(|name| !KEYWORDS.contains(&name)) =>
             {
                 self.cli_configuration(pos)?
             }
@@ -384,7 +391,7 @@ impl Parser {
                     }
                 }
             }
-            Some("def") => StmtKind::Function(self.function(false)?),
+            Some("def") => StmtKind::Function(self.function(false, None)?),
             Some("struct") => {
                 self.bump();
                 let name = self.name()?;
@@ -420,7 +427,7 @@ impl Parser {
                 self.open(if extended { "extend" } else { "impl" }, pos)?;
                 let mut methods = vec![];
                 while self.word("def") {
-                    methods.push(self.function(true)?);
+                    methods.push(self.function(true, None)?);
                     self.finish()?;
                 }
                 self.close(true)?;
@@ -575,11 +582,11 @@ impl Parser {
     }
 
     fn cli_configuration(&mut self, pos: Pos) -> Result<StmtKind> {
+        self.bump();
         let name = self.name()?;
-        self.need("=")?;
-        self.finish()?;
+        self.open("args", pos)?;
         let mut fields = Vec::new();
-        while !self.word("end") {
+        while !self.eof() && !self.boundary() {
             let field_pos = self.at().pos;
             let (keyword, kind) = match self.word_at(0) {
                 Some("argument") => ("argument", CliKind::Argument),
@@ -587,7 +594,7 @@ impl Parser {
                 Some("flag") => ("flag", CliKind::Flag),
                 _ => {
                     return self
-                        .error("expected argument, option, flag, or end in CLI configuration");
+                        .error("expected argument, option, flag, or end args");
                 }
             };
             if field_pos.col <= pos.col {
@@ -643,10 +650,7 @@ impl Parser {
             self.finish()?;
             fields.push(field);
         }
-        if self.at().pos.col != pos.col {
-            return self.error("CLI configuration end must align with its name");
-        }
-        self.bump();
+        self.close(false)?;
         Ok(StmtKind::Cli(name, fields))
     }
 
@@ -701,24 +705,25 @@ impl Parser {
 
     fn looks_typed(&self) -> bool {
         self.word_at(0).is_some_and(|w| !KEYWORDS.contains(&w))
-            && (self.word_at(1).is_some_and(|w| !KEYWORDS.contains(&w))
+            && (self.word_at(self.type_path_width()).is_some_and(|w| !KEYWORDS.contains(&w))
                 || self
                     .after_generic()
                     .is_some_and(|n| self.word_at(n).is_some()))
     }
 
     fn after_generic(&self) -> Option<usize> {
-        if self.look(1) != &Token::Symbol("[") {
+        let path = self.type_path_width();
+        if self.look(path) != &Token::Symbol("[") {
             return None;
         }
         let mut depth = 0;
-        for (n, at) in self.tokens[self.next + 1..].iter().enumerate() {
+        for (n, at) in self.tokens[self.next + path..].iter().enumerate() {
             match at.token {
                 Token::Symbol("[") => depth += 1,
                 Token::Symbol("]") => {
                     depth -= 1;
                     if depth == 0 {
-                        return Some(n + 2);
+                        return Some(n + path + 1);
                     }
                 }
                 Token::Line | Token::Eof => return None,
@@ -726,6 +731,19 @@ impl Parser {
             }
         }
         None
+    }
+
+    fn type_path_width(&self) -> usize {
+        let mut width = 1;
+        let mut next = 1;
+        while matches!(self.look(next), Token::Symbol(".")) {
+            let Some(part) = self.word_at(next + 1) else { break };
+            if part.chars().next().is_some_and(char::is_uppercase) {
+                width = next + 2;
+            }
+            next += 2;
+        }
+        width
     }
 
     fn pointer_before_name(&self, mut offset: usize) -> bool {
@@ -751,7 +769,13 @@ impl Parser {
     }
 
     fn type_name(&mut self, cast: bool) -> Result<TypeName> {
-        let name = self.name()?;
+        let end = self.next + self.type_path_width();
+        let mut name = self.name()?;
+        while self.next < end {
+            self.need(".")?;
+            name.push('.');
+            name.push_str(&self.name()?);
+        }
         let mut args = vec![];
         if self.symbol("[") && self.word_at(1).is_some() {
             self.bump();
@@ -824,7 +848,7 @@ impl Parser {
         let ty = if self.looks_typed()
             || binding.is_some()
                 && self.word_at(0).is_some()
-                && (self.pointer_before_name(1)
+                && (self.pointer_before_name(self.type_path_width())
                     || self
                         .after_generic()
                         .is_some_and(|n| self.pointer_before_name(n)))
@@ -851,7 +875,49 @@ impl Parser {
         })
     }
 
-    fn function(&mut self, method: bool) -> Result<Function> {
+    fn foreign_declarations(&mut self, items: &mut Vec<Stmt>) -> Result<()> {
+        let opening = self.bump().pos;
+        let c_source = self.eat_word("c");
+        let source_pos = self.at().pos;
+        let Token::Text(source) = self.look(0) else {
+            return self.error("expected a quoted native library name or a .c path after extern c");
+        };
+        let source = if c_source {
+            ForeignSource::C(source.text.clone())
+        } else {
+            ForeignSource::Library(source.text.clone())
+        };
+        self.bump();
+        if self.word("def") {
+            let function = self.function(false, Some((source, source_pos)))?;
+            items.push(Stmt {
+                pos: opening,
+                kind: StmtKind::Function(function),
+            });
+            return Ok(());
+        }
+
+        self.open("extern", opening)?;
+        let start = items.len();
+        while self.word("def") {
+            let function = self.function(false, Some((source.clone(), source_pos)))?;
+            items.push(Stmt {
+                pos: function.pos,
+                kind: StmtKind::Function(function),
+            });
+            self.finish()?;
+        }
+        if !self.eof() && !self.boundary() {
+            return self.error("an extern block only accepts def declarations");
+        }
+        self.close(false)?;
+        if items.len() == start {
+            return Err(Error::new(opening, "an extern block needs at least one def declaration"));
+        }
+        Ok(())
+    }
+
+    fn function(&mut self, method: bool, foreign: Option<(ForeignSource, Pos)>) -> Result<Function> {
         let pos = self.at().pos;
         self.need_word("def")?;
         let start = self.next;
@@ -931,12 +997,22 @@ impl Parser {
                         ));
                     }
                 }
+                let default = if self.eat("=") {
+                    if ty.is_none() {
+                        return Err(Error::new(pos, "self cannot have a default"));
+                    }
+                    self.lines();
+                    Some(self.expr(0)?)
+                } else {
+                    None
+                };
                 params.push(Param {
                     pos,
                     binding,
                     moved,
                     ty,
                     name,
+                    default,
                 });
                 self.lines();
                 if self.eat(")") {
@@ -949,15 +1025,30 @@ impl Parser {
                 }
             }
         }
-        self.open("def", pos)?;
-        let body = self.body()?;
-        self.close(true)?;
+        let (body, foreign) = if let Some((source, pos)) = foreign {
+            let symbol = if self.eat_word("as") {
+                let at = self.bump();
+                let Token::Text(symbol) = at.token else {
+                    return Err(Error::new(at.pos, "expected a quoted foreign symbol name"));
+                };
+                symbol.text
+            } else {
+                name.clone()
+            };
+            (Vec::new(), Some(ForeignImport { source, symbol, pos }))
+        } else {
+            self.open("def", pos)?;
+            let body = self.body()?;
+            self.close(true)?;
+            (body, None)
+        };
         Ok(Function {
             pos,
             name,
             result,
             params,
             body,
+            foreign,
         })
     }
 
@@ -999,6 +1090,7 @@ impl Parser {
             Token::Text(s) => ExprKind::Text(s),
             Token::Char(c) => ExprKind::Char(c),
             Token::Bool(value) => ExprKind::Bool(value),
+            Token::Word(w) if w == "range" => ExprKind::Range(Box::new(self.range(None)?)),
             Token::Word(w) if w == "null" => ExprKind::Null,
             Token::Word(w) if w == "not" => ExprKind::Unary(w, Box::new(self.expr(13)?)),
             Token::Word(w) if !KEYWORDS.contains(&w.as_str()) => ExprKind::Name(w),
@@ -1044,8 +1136,7 @@ impl Parser {
             let kind = if min <= 16 && self.eat("(") {
                 let args = self.call_arguments(&lhs)?;
                 ExprKind::Call(Box::new(lhs), args)
-            } else if min <= 16 && self.symbol("..") {
-                return self.error("use . for namespace and member access");
+
             } else if min <= 16 && self.eat(".") {
                 ExprKind::Field(Box::new(lhs), self.path_component()?)
             } else if min <= 16 && self.eat("[") {
@@ -1069,7 +1160,7 @@ impl Parser {
                 let precedence = match op {
                     "or" => 1,
                     "xor" => 2,
-                    "and" => 3,
+                    "and" | "before" | "after" => 3,
                     "|" => 4,
                     "^" => 5,
                     "&" => 6,
@@ -1078,6 +1169,7 @@ impl Parser {
                     "<<" | ">>" => 9,
                     "+" | "-" => 10,
                     "*" | "/" | "%" => 11,
+                    ".." | "in" => 13,
                     "**" => 14,
                     _ => break,
                 };
@@ -1086,12 +1178,46 @@ impl Parser {
                 }
                 let op = op.to_owned();
                 self.bump();
-                let rhs = self.expression(precedence + u8::from(op != "**"), stop_at_pipe)?;
-                ExprKind::Binary(op, Box::new(lhs), Box::new(rhs))
+                if op == "in" {
+                    let encoding = self.encoding_label()?;
+                    let index = if self.eat("[") {
+                        let index = self.expr(0)?;
+                        self.need("]")?;
+                        Some(Box::new(index))
+                    } else {
+                        None
+                    };
+                    ExprKind::EncodedPattern(Box::new(lhs), encoding, index)
+                } else {
+                    if op == ".." && matches!(&lhs.kind, ExprKind::Name(n) if n == "std") {
+                        return Err(Error::new(pos, "use . for namespace and member access"));
+                    }
+                    let rhs = self.expression(precedence + u8::from(op != "**"), stop_at_pipe)?;
+                    ExprKind::Binary(op, Box::new(lhs), Box::new(rhs))
+                }
             };
             lhs = Expr { kind, pos };
         }
         Ok(lhs)
+    }
+
+    fn encoding_label(&mut self) -> Result<String> {
+        let mut label = match self.bump() {
+            At { token: Token::Word(word), .. } => word,
+            at => return Err(Error::new(at.pos, "expected an encoding name after in")),
+        };
+        while self.symbol("-") && matches!(self.look(1), Token::Word(_) | Token::Num(_)) {
+            self.bump();
+            match self.bump().token {
+                Token::Word(part) | Token::Num(part) => {
+                    label.push('-');
+                    label.push_str(&part);
+                }
+                _ => unreachable!(),
+            }
+        }
+        let label = label.to_ascii_lowercase().replace('_', "-");
+        Ok(if label == "windows-949" { "cp949".into() } else { label })
     }
 
     fn braced_expression(&mut self) -> Result<ExprKind> {
@@ -1186,7 +1312,7 @@ impl Parser {
                     }];
                     if !self.eat(")") {
                         self.need(",")?;
-                        arguments.extend(self.expr_list(")")?);
+                        arguments.extend(self.argument_list(")", true)?);
                     }
                     return Ok(arguments);
                 }
@@ -1194,7 +1320,7 @@ impl Parser {
             self.next = start;
         }
         let start = self.next;
-        match self.expr_list(")") {
+        match self.argument_list(")", true) {
             Ok(args) => Ok(args),
             Err(error) => self.retry_template_argument(start, error),
         }
@@ -1204,6 +1330,14 @@ impl Parser {
     /// Ordinary argument syntax wins when it parses successfully.
     fn retry_template_argument(&mut self, start: usize, original: Error) -> Result<Vec<Expr>> {
         let mut first = start;
+        while matches!(self.tokens[first].token, Token::Line) {
+            first += 1;
+        }
+        if matches!(self.tokens[first].token, Token::Word(_))
+            && matches!(self.tokens.get(first + 1).map(|at| &at.token), Some(Token::Symbol("=")))
+        {
+            first += 2;
+        }
         while matches!(self.tokens[first].token, Token::Line | Token::Symbol("(")) {
             first += 1;
         }
@@ -1235,7 +1369,7 @@ impl Parser {
         });
         self.tokens.extend(syntax::lex(&self.input, end, end_pos));
         self.next = start;
-        match self.expr_list(")") {
+        match self.argument_list(")", true) {
             Ok(args) => Ok(args),
             Err(_) => {
                 self.tokens.truncate(first);
@@ -1247,11 +1381,23 @@ impl Parser {
     }
 
     fn expr_list(&mut self, close: &str) -> Result<Vec<Expr>> {
+        self.argument_list(close, false)
+    }
+
+    fn argument_list(&mut self, close: &str, call: bool) -> Result<Vec<Expr>> {
         self.lines();
         let mut values = vec![];
         if !self.eat(close) {
             loop {
-                values.push(self.expr(0)?);
+                let value = if call && matches!(self.look(1), Token::Symbol("=")) && let Some(name) = self.word_at(0).map(str::to_owned) {
+                    let pos = self.bump().pos;
+                    self.bump();
+                    self.lines();
+                    Expr { pos, kind: ExprKind::NamedArgument(name, Box::new(self.expr(0)?)) }
+                } else {
+                    self.expr(0)?
+                };
+                values.push(value);
                 self.lines();
                 if self.eat(close) {
                     break;
@@ -1288,4 +1434,59 @@ fn is_operator(s: &str) -> bool {
             | ">>"
             | "~"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extern_blocks_keep_each_signature_and_its_source() {
+        let items = parse_at(
+            concat!(
+                "extern c \"native/a.c\"\n",
+                "    def c_int add(c_int a, c_int b) as \"native_add\"\n",
+                "    def c_void clear()\n",
+                "end extern\n",
+                "extern \"vendor\"\n",
+                "    def i32 call(i32 value) as \"VendorCall\"\n",
+                "end extern\n",
+                "extern \"vendor\" def i32 count()\n",
+            ),
+            10,
+        )
+        .unwrap();
+        assert_eq!(items.len(), 4);
+        for (item, (name, symbol, header, signature)) in items.iter().zip([
+            ("add", "native_add", 10, 11),
+            ("clear", "clear", 10, 12),
+            ("call", "VendorCall", 14, 15),
+            ("count", "count", 17, 17),
+        ]) {
+            let StmtKind::Function(function) = &item.kind else {
+                panic!("expected a function declaration");
+            };
+            let foreign = function.foreign.as_ref().unwrap();
+            assert_eq!(function.name, name);
+            assert_eq!(foreign.symbol, symbol);
+            assert_eq!(foreign.pos.line, header);
+            assert_eq!(function.pos.line, signature);
+            match &foreign.source {
+                ForeignSource::C(path) if header == 10 => assert_eq!(path, "native/a.c"),
+                ForeignSource::Library(name) if header != 10 => assert_eq!(name, "vendor"),
+                source => panic!("unexpected source {source:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn extern_blocks_require_signatures_and_a_matching_end() {
+        let illegal = parse("extern \"vendor\"\n    val n = 1\nend extern").unwrap_err();
+        assert!(illegal.message.contains("only accepts def declarations"));
+        let empty = parse("extern \"vendor\"\nend extern").unwrap_err();
+        assert!(empty.message.contains("at least one def declaration"));
+        let missing = parse_interactive("extern \"vendor\"\n    def i32 count()", 1).unwrap_err();
+        assert!(missing.incomplete);
+        assert_eq!(missing.message, "expected end extern");
+    }
 }

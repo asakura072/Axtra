@@ -1,6 +1,8 @@
 #[path = "../../src/abi.rs"]
 mod abi;
 mod cli;
+#[cfg(all(any(windows, target_os = "linux", target_os = "macos"), not(feature = "interpreter")))]
+mod dll;
 mod fixed;
 #[cfg(feature = "interpreter")]
 pub mod interpreter;
@@ -8,7 +10,13 @@ mod literal;
 mod number;
 mod output;
 mod pointer;
+mod random;
+#[path = "../../src/random_seed.rs"]
+mod random_seed;
 mod standard;
+mod text;
+#[cfg(windows)]
+mod windows_loader;
 #[path = "../../src/system_apis.rs"]
 mod system_apis;
 mod system;
@@ -47,6 +55,9 @@ enum Value {
     Pointer(usize),
     Char(char),
     Cli(Rc<cli::ParsedArgs>),
+    Random(Rc<std::cell::RefCell<random::Stream>>),
+    Weights(Rc<random::Weights>),
+    Pattern(Rc<text::Pattern>),
     Array {
         values: Rc<Vec<Handle>>,
         bound: Option<usize>,
@@ -119,6 +130,7 @@ struct State {
     cli_schemas: Option<std::collections::HashMap<(usize, usize), Rc<cli::Schema>>>,
     byte_cache: std::cell::RefCell<Option<standard::ByteCache>>,
     booleans: Booleans,
+    default_random: Option<random::Stream>,
 }
 
 struct RuntimeCell(std::cell::UnsafeCell<Option<State>>);
@@ -357,6 +369,9 @@ impl State {
                 return Err(Fault::new("ValueError", "a struct needs :? or to_str()"));
             }
             Value::Enum { value, .. } => self.display(*value, "")?,
+            Value::Random(_) => "<Rng>".into(),
+            Value::Weights(_) => "<WeightedSampler>".into(),
+            Value::Pattern(_) => "<Pattern>".into(),
             Value::Cli(_) => {
                 return Err(Fault::new(
                     "ValueError",
@@ -746,12 +761,24 @@ impl State {
         text: &str,
     ) -> FaultResult<Handle> {
         match OP {
+            PAT_LITERAL..=PAT_ENCODED | PAT_UNICODE..=PAT_COUNT => self.pattern_operation::<OP>(a, b, c, text),
+            TEXT_CONTAINS..=TEXT_OPTIONS => self.text_operation::<OP, false>(a, b, c),
+            TEXT_LITERAL_CONTAINS => self.text_operation::<TEXT_CONTAINS, true>(a, b, c),
+            TEXT_LITERAL_STARTS => self.text_operation::<TEXT_STARTS, true>(a, b, c),
+            TEXT_LITERAL_ENDS => self.text_operation::<TEXT_ENDS, true>(a, b, c),
+            TEXT_LITERAL_FIND => self.text_operation::<TEXT_FIND, true>(a, b, c),
+            TEXT_LITERAL_SPLIT => self.text_operation::<TEXT_SPLIT, true>(a, b, c),
+            TEXT_LITERAL_REPLACE => self.text_operation::<TEXT_REPLACE, true>(a, b, c),
+            TEXT_LITERAL_REMOVE => self.text_operation::<TEXT_REMOVE, true>(a, b, c),
+            TEXT_LITERAL_REMOVE_PREFIX => self.text_operation::<TEXT_REMOVE_PREFIX, true>(a, b, c),
+            TEXT_LITERAL_REMOVE_SUFFIX => self.text_operation::<TEXT_REMOVE_SUFFIX, true>(a, b, c),
             ADDRESS..=PTR_CAST => self.pointer_operation::<OP>(a, b, c, text),
             CLI_PARSE => self.parse_cli::<false>(a, b, text),
             CLI_PARSE_PROCESS => self.parse_cli::<true>(a, b, text),
             CLI_GET => self.cli_get(a, b as usize, c),
             CLI_DEFAULT => self.cli_default(a, b as usize, c),
             ENV_ARGS => self.raw_args(),
+            RNG..=RAND_POISSON | RNG_SEED..=BBS_CUSTOM_STATE => self.random_operation::<OP>(a, b, c, text),
             STD_ASSERT => {
                 if !self.truth(a) {
                     return Err(Fault::new("AssertionError", "assertion failed"));
@@ -937,7 +964,15 @@ impl State {
                 };
                 Ok(self.allocate(Value::Bool(result)))
             }
-            CHECK_NULL => Ok(self.allocate(Value::Bool((a == 0 && b == 0) == (text == "null==")))),
+            CHECK_NULL => {
+                let is_null = if c == 0 {
+                    a == 0 && b == 0
+                } else {
+                    let parsed = a | b; // One operand is the null literal.
+                    parsed == 0 || matches!(self.value(parsed), Some(Value::Cli(args)) if args.is_empty())
+                };
+                Ok(self.allocate(Value::Bool(is_null == (text == "null=="))))
+            }
             COMPARE_FIXED | COMPARE_SCALAR => {
                 let order = if OP == COMPARE_FIXED {
                     self.compare_fixed(a, b)
@@ -1264,6 +1299,16 @@ pub extern "C" fn ax_box_native(bits: u64, ty: u32) -> Handle {
 pub extern "C" fn ax_box_wide(low: u64, high: u64, ty: u32) -> Handle {
     let bits = (u128::from(high) << 64) | u128::from(low);
     runtime().allocate(Value::Number(Number::Fixed(Fixed::new(bits, ty))))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_library_unbox(handle: Handle, ty: u32) -> u64 {
+    let state = runtime();
+    match ty {
+        BOOL => u64::from(state.boolean(handle)),
+        R32 | R64 => state.native_real(handle).map_or(0, |(value, _)| value.to_bits()),
+        _ => state.fixed(handle).map_or(0, |value| value.bits as u64),
+    }
 }
 
 fn read_text<'a>(text: *const u8, size: u64) -> &'a str {

@@ -485,6 +485,10 @@ pub fn context(raw: u64) -> (u32, (u32, u32)) {
     (ty, (digits, base))
 }
 
+pub(super) fn decimal_grid(coefficient: BigInt, (digits, radix): (u32, u32)) -> NumericResult<Number> {
+    Ok(Number::Decimal(Decimal::new(coefficient, -i64::from(digits), radix)?))
+}
+
 pub fn coerce(ratio: Ratio, ty: u32, (digits, base): (u32, u32)) -> NumericResult<Number> {
     let out = match ty {
         R32 => Number::Float(f64::from(ratio.as_f64() as f32), ty),

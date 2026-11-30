@@ -1,9 +1,13 @@
 mod cli;
+mod c_types;
 mod expr;
 mod pointer;
+pub(crate) mod modules;
+mod random;
 mod stmt;
 mod stdlib;
 mod system;
+mod text;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -14,6 +18,37 @@ use crate::ast::{self, Binding, Expr, Stmt, TypeName};
 use crate::ir::{self, Arg, BlockId, End, Instr, Slot};
 use crate::syntax::{Error, Pos, Result};
 
+fn bind_arguments<'a>(
+    function: &str,
+    params: &[&str],
+    args: &'a [Expr],
+) -> Result<Vec<(usize, &'a Expr)>> {
+    let mut used = vec![false; params.len()];
+    let mut positional = 0;
+    args.iter().map(|arg| {
+        let (index, value) = match &arg.kind {
+            ast::ExprKind::NamedArgument(name, value) => {
+                let index = params.iter().position(|p| *p == name).ok_or_else(|| {
+                    Error::new(arg.pos, format!("{function} has no parameter named {name}"))
+                })?;
+                (index, value.as_ref())
+            }
+            _ => {
+                let index = positional;
+                positional += 1;
+                if index >= params.len() {
+                    return Err(Error::new(arg.pos, format!("{function} expects at most {} arguments", params.len())));
+                }
+                (index, arg)
+            }
+        };
+        if std::mem::replace(&mut used[index], true) {
+            return Err(Error::new(arg.pos, format!("parameter {} was supplied more than once", params[index])));
+        }
+        Ok((index, value))
+    }).collect()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 enum Ty {
     Scalar(u32),
@@ -21,6 +56,9 @@ enum Ty {
     Record(String, Vec<Ty>, Option<BTreeMap<String, Ty>>),
     Enum(String),
     CliArgs(String),
+    Rng,
+    Weights,
+    Pattern,
     Multi(Vec<Ty>),
     Pointer(Box<Ty>),
     System(system::Kind),
@@ -77,6 +115,9 @@ impl Ty {
             Self::Record(name, _, _) | Self::Enum(name) => name.clone(),
             Self::Void => "procedure".into(),
             Self::CliArgs(name) => format!("parsed {name}"),
+            Self::Rng => "Rng".into(),
+            Self::Weights => "WeightedSampler".into(),
+            Self::Pattern => "Pattern".into(),
             Self::Multi(items) => format!("({})", items.iter().map(Ty::describe).collect::<Vec<_>>().join(", ")),
             Self::Pointer(inner) => format!("{}*", inner.describe()),
             Self::System(kind) => kind.name().into(),
@@ -84,7 +125,7 @@ impl Ty {
     }
 }
 
-fn scalar_name(code: u32) -> &'static str {
+pub(crate) fn scalar_name(code: u32) -> &'static str {
     const NAMES: &[&str] = &[
         "", "str", "bool", "char", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64",
         "u128", "r32", "r64", "r128", "Integer", "Fraction", "Decimal", "null", "any",
@@ -94,6 +135,9 @@ fn scalar_name(code: u32) -> &'static str {
 
 fn scalar(name: &str) -> Option<Ty> {
     let code = match name {
+        "Rng" => return Some(Ty::Rng),
+        "Pattern" => return Some(Ty::Pattern),
+        "WeightedSampler" => return Some(Ty::Weights),
         "int" => I32,
         "uint" => U8 + 2,
         "real" => R64,
@@ -156,6 +200,7 @@ enum NameSource {
 
 #[derive(Clone, Default)]
 struct Scope {
+    module: Vec<String>,
     vars: HashMap<String, Variable>,
     hidden: HashMap<Slot, Variable>,
     funcs: HashMap<String, usize>,
@@ -163,6 +208,7 @@ struct Scope {
     names: HashMap<String, NameSource>,
     macros: HashMap<String, usize>,
     macro_args: HashMap<String, (Expr, Rc<Scope>)>,
+    default_args: HashMap<String, Value>,
     parameters: BTreeSet<String>,
     concrete: BTreeMap<String, Ty>,
     precision: u64,
@@ -173,6 +219,7 @@ struct Scope {
 struct Record {
     fields: Vec<ast::Field>,
     generics: Vec<String>,
+    scope: Scope,
 }
 
 #[derive(Clone)]
@@ -223,13 +270,20 @@ struct Compiler {
     instances: HashMap<(usize, Vec<Ty>), usize>,
     lowered: BTreeMap<usize, (Ty, ir::Function)>,
     active: BTreeSet<usize>,
+    active_defaults: BTreeSet<(usize, usize)>,
     global_access: HashMap<Slot, String>,
     global_moves: Vec<(Slot, Pos)>,
     thread_entries: Vec<(usize, Pos)>,
     warnings: Vec<Warning>,
     globals: Scope,
+    modules: modules::Modules,
     pointer_bits: u32,
     target: system::Target,
+    native_imports_supported: bool,
+    c_signatures: BTreeMap<String, (Vec<Ty>, Ty, Pos)>,
+    record_modules: bool,
+    project_features: Option<BTreeSet<String>>,
+    dependency_features: BTreeMap<String, BTreeSet<String>>,
     depth: usize,
     types: Rc<RefCell<ir::TypeTable>>,
 }
@@ -290,6 +344,7 @@ struct Lower {
     return_shapes: Vec<Ty>,
     entry: bool,
     echo: bool,
+    probe: bool,
     types: Rc<RefCell<ir::TypeTable>>,
 }
 
@@ -308,6 +363,7 @@ impl Lower {
             types,
             entry: id == 0,
             echo: false,
+            probe: false,
         }
     }
 
@@ -404,7 +460,7 @@ pub fn compile(
     stmts: &[Stmt],
     pointer_bits: u32,
 ) -> Result<(Vec<ir::Function>, ir::TypeTable, Vec<Error>)> {
-    compile_for(stmts, pointer_bits, env!("AXC_HOST"))
+    compile_entries_for([(stmts, false)], pointer_bits, env!("AXC_HOST"), false)
 }
 
 pub fn compile_for(
@@ -412,7 +468,7 @@ pub fn compile_for(
     pointer_bits: u32,
     target: &str,
 ) -> Result<(Vec<ir::Function>, ir::TypeTable, Vec<Error>)> {
-    compile_entries_for([(stmts, false)], pointer_bits, target)
+    compile_entries_for([(stmts, false)], pointer_bits, target, crate::driver::supports_native_libraries(target))
 }
 
 /// Lower successive submissions in one file scope. Only the last entry is
@@ -421,17 +477,19 @@ pub fn compile_entries<'a>(
     entries: impl IntoIterator<Item = (&'a [Stmt], bool)>,
     pointer_bits: u32,
 ) -> Result<(Vec<ir::Function>, ir::TypeTable, Vec<Error>)> {
-    compile_entries_for(entries, pointer_bits, env!("AXC_HOST"))
+    compile_entries_for(entries, pointer_bits, env!("AXC_HOST"), false)
 }
 
 fn compile_entries_for<'a>(
     entries: impl IntoIterator<Item = (&'a [Stmt], bool)>,
     pointer_bits: u32,
     target: &str,
+    native_imports_supported: bool,
 ) -> Result<(Vec<ir::Function>, ir::TypeTable, Vec<Error>)> {
     let mut c = Compiler {
         pointer_bits,
         target: system::Target::new(target),
+        native_imports_supported,
         ..Compiler::default()
     };
     let mut env = Scope::default();
@@ -447,16 +505,18 @@ fn compile_entries_for<'a>(
             && let Some(&id) = env.funcs.get("main")
         {
             let def = c.functions[id].clone();
-            if def.syntax.params.is_empty() {
-                let job = c.instantiate(id, vec![], def.syntax.pos)?;
-                main.call(job.id, vec![], job.result);
+            if def.syntax.params.iter().all(|p| p.default.is_some()) {
+                c.user_call(&mut main, &mut env, id, None, &[], def.syntax.pos)?;
             }
         }
         main.ending(End::Return(0.into()));
         entry = main.function;
     }
-    let mut ir = vec![entry];
+    finish(c, entry)
+}
 
+fn finish(mut c: Compiler, entry: ir::Function) -> Result<(Vec<ir::Function>, ir::TypeTable, Vec<Error>)> {
+    let mut ir = vec![entry];
     for id in 0..c.functions.len() {
         let def = &c.functions[id];
         if def.syntax.params.iter().any(|p| {
@@ -619,6 +679,7 @@ impl Compiler {
             _ => None,
         };
         if let Some(ty) = address_type
+            .or(self.c_scalar(&spec.name, pos)?)
             .or_else(|| scalar(&spec.name))
             .or_else(|| scope.concrete.get(&spec.name).cloned())
             .or(self.system_type(scope, &spec.name, pos)?)
@@ -628,10 +689,11 @@ impl Compiler {
             }
             return Ok(ty);
         }
-        if self.enums.contains_key(&spec.name) && spec.args.is_empty() {
-            return Ok(Ty::Enum(spec.name.clone()));
+        let key = self.type_key(scope, &spec.name);
+        if self.enums.contains_key(&key) && spec.args.is_empty() {
+            return Ok(Ty::Enum(key));
         }
-        if let Some(record) = self.records.get(&spec.name) {
+        if let Some(record) = self.records.get(&key) {
             let args = spec
                 .args
                 .iter()
@@ -647,7 +709,7 @@ impl Compiler {
                     ),
                 ));
             }
-            return Ok(Ty::Record(spec.name.clone(), args, None));
+            return Ok(Ty::Record(key, args, None));
         }
         if scope.parameters.contains(&spec.name) {
             return Err(Error::new(
@@ -710,7 +772,7 @@ impl Compiler {
             .collect();
         let field_scope = Scope {
             concrete,
-            ..Scope::default()
+            ..spec.scope.clone()
         };
         spec.fields
             .iter()
@@ -758,7 +820,7 @@ impl Compiler {
         &self,
         spec: &TypeName,
         actual: &Ty,
-        params: &BTreeSet<String>,
+        scope: &Scope,
         bindings: &mut BTreeMap<String, Ty>,
         pos: Pos,
     ) -> Result<()> {
@@ -768,14 +830,14 @@ impl Compiler {
             {
                 let mut spec = spec.clone();
                 spec.array = None;
-                return self.bind_generic(&spec, elem, params, bindings, pos);
+                return self.bind_generic(&spec, elem, scope, bindings, pos);
             }
             return Err(Error::new(
                 pos,
                 format!("{} does not match an array parameter", actual.describe()),
             ));
         }
-        if spec.pointers > 0 && contains_parameter(spec, params) {
+        if spec.pointers > 0 && contains_parameter(spec, &scope.parameters) {
             let mut base = spec.clone();
             base.pointers = 0;
             let mut pointee = actual;
@@ -785,9 +847,9 @@ impl Compiler {
                 };
                 pointee = inner;
             }
-            return self.bind_generic(&base, pointee, params, bindings, pos);
+            return self.bind_generic(&base, pointee, scope, bindings, pos);
         }
-        if params.contains(&spec.name) {
+        if scope.parameters.contains(&spec.name) {
             if let Some(previous) = bindings.get(&spec.name) {
                 if previous.nominal() != actual.nominal() {
                     return Err(Error::new(
@@ -804,10 +866,10 @@ impl Compiler {
                 bindings.insert(spec.name.clone(), actual.clone());
             }
         } else if let Ty::Record(name, args, _) = actual
-            && *name == spec.name
+            && *name == self.type_key(scope, &spec.name)
         {
             for (spec, actual) in spec.args.iter().zip(args) {
-                self.bind_generic(spec, actual, params, bindings, pos)?;
+                self.bind_generic(spec, actual, scope, bindings, pos)?;
             }
         }
         Ok(())
@@ -834,7 +896,7 @@ impl Compiler {
                 self.bind_generic(
                     spec,
                     actual,
-                    &def.scope.parameters,
+                    &def.scope,
                     &mut scope.concrete,
                     pos,
                 )?;
@@ -844,10 +906,7 @@ impl Compiler {
                 }
             }
         }
-        let result = match &def.syntax.result {
-            Some(ty) => self.resolve_type(ty, &scope, pos, false)?,
-            None => Ty::Void,
-        };
+        let result = self.function_result(def.syntax.result.as_ref(), &scope, pos)?;
         let job = Job {
             id: self.jobs.len() + 1,
             definition: id,
@@ -992,6 +1051,19 @@ impl Compiler {
 
     fn lower_function(&mut self, job: &Job, def: &Definition) -> Result<(Ty, ir::Function)> {
         let mut l = Lower::new(job.id, job.result.clone(), self.types.clone());
+        if self.record_modules {
+            l.function.module = def.scope.module.clone();
+        }
+        if let Some(import) = &def.syntax.foreign {
+            l.function.foreign = Some(import.clone());
+            for ty in &job.args {
+                let slot = l.temp();
+                l.function.args.push(slot);
+                l.function.arg_types.push(type_id(&self.types, ty));
+            }
+            l.ending(End::Return(0.into()));
+            return Ok((job.result.clone(), l.function));
+        }
         let mut env = def.scope.clone();
         env.unsafe_allowed = false;
         env.vars.retain(|_, v| v.slot.global);
@@ -1000,10 +1072,24 @@ impl Compiler {
                 variable.ty = variable.ty.nominal();
             }
         }
-        if def.global {
+        if def.global && env.module.is_empty() {
             env.funcs.extend(self.globals.funcs.clone());
         }
         env.concrete = job.bindings.clone();
+        if def.syntax.params.iter().any(|p| p.default.is_some()) {
+            let mut defaults = self.default_scope(def);
+            defaults.concrete = job.bindings.clone();
+            let mut check = Lower::new(job.id, Ty::Void, self.types.clone());
+            check.probe = true;
+            for (index, (p, ty)) in def.syntax.params.iter().zip(&job.args).enumerate() {
+                if let Some(default) = &p.default {
+                    let value = self.parameter_default(&mut check, &mut defaults, job.definition, index, default, Some(ty))?;
+                    self.convert(&mut check, &defaults, value, ty, default.pos, false)?;
+                }
+                defaults.names.insert(p.name.clone(), NameSource::Value);
+                defaults.default_args.insert(p.name.clone(), Value::new(0, ty.clone()));
+            }
+        }
         for (p, ty) in def.syntax.params.iter().zip(&job.args) {
             if p.name != "self" {
                 self.binding_name(&p.name, &env, p.pos)?;

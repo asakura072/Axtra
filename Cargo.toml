@@ -6,10 +6,18 @@ description = "The Axtra language compiler"
 
 [dependencies]
 unicode-width = "=0.2.2"
+sha3.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true
+gix-encoding.workspace = true
+serde.workspace = true
+toml.workspace = true
+zlib-rs = { version = "=0.6.9", default-features = false, features = ["std"] }
 
 [workspace]
-members = ["ax", "ax/runtime", "runtime"]
-default-members = [".", "ax", "runtime"]
+members = ["axship", "axtra", "axtra/runtime", "runtime"]
+default-members = [".", "axship", "axtra"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -18,6 +26,14 @@ num-integer = "=0.1.46"
 num-traits = "=0.2.19"
 rustc_apfloat = "=0.2.3"
 libc = "=0.2.189"
+getrandom = "0.4"
+rand_chacha = "0.10"
+sha3 = "0.10"
+rand_distr = "0.6"
+gix-encoding = { version = "=0.1.0", default-features = false, features = ["legacy", "asian"] }
+unicode-general-category = "=1.1.0"
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
 
 [profile.release]
 strip = "debuginfo"

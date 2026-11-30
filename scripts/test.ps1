@@ -59,6 +59,33 @@ try {
         }
     }
 
+    $textFixture = Join-Path $directory 'text-patterns-fixture.ax'
+    @'
+def str greet(str name, str greeting = "Hello", str punctuation = "!")
+    (greeting + ", " + name + punctuation)
+end def
+
+assert(greet("Ada") == "Hello, Ada!")
+assert(greet(punctuation = "?", name = "Ada") == "Hello, Ada?")
+assert(join(find("ABCC", A and B or C), "|") == "")
+assert(join(find("ABCC", (A and B) or C), "|") == "C|C")
+assert(find("1234-56-78, 9999-99-99", (1..9) * 4 + "-" + (1..9) * 2 + "-" + (1..9) * 2, reverse = true)[0] == "9999-99-99")
+assert(replace("ab ab", "a" before "b", "X", all = false) == "Xb ab")
+assert(replace("ab ab", "b" after "a", "X") == "aX aX")
+assert(find("hello1world2world", "hello" + any(lazy) + "world", false)[0] == "hello1world")
+assert(find("hello1world2world", "hello" + any(greedy) + "world", false)[0] == "hello1world2world")
+assert(replace("ab", "", "_") == "_a_b_")
+assert(contains("\u4E2D", 0xD6 in gb18030[0]))
+assert(contains("\u4E7A", 0xE7 in unicode))
+assert(contains("\uE7", 0xA7 in utf-8[1]))
+assert(not contains("\uE7", 0xA7 in utf-8[2]))
+println("text patterns OK")
+'@ | Set-Content -LiteralPath $textFixture -Encoding utf8
+    Assert-Program 'text-patterns' $textFixture @('text patterns OK')
+    Assert-Diagnostic 'duplicate_named_argument' 'find("abc", "abc", false, all = true)' 'parameter all was supplied more than once'
+    Assert-Diagnostic 'unknown_pattern_encoding' 'val _p = 0x80 in unknown-encoding' 'unknown encoding unknown-encoding'
+    Assert-Diagnostic 'invalid_parameter_default' ('def greet(str name = true)', 'end def' -join [char]10) 'cannot convert bool to str'
+
     Assert-Program 'tour' 'examples/main.ax' @(
         'integer=-3, real=0.75'
         'point={ x: 3, y: 4, label: null }, length=5.00'
@@ -179,6 +206,10 @@ try {
     ) -ProgramArgs @('a b.txt','-o','explicit output.txt','--max-count=255','-d','-42','-v')
 
     $cli = Join-Path $directory "cli$suffix"
+    $noArguments = & $cli
+    if ($LASTEXITCODE -ne 0 -or $noArguments -cne 'no arguments') {
+        throw 'CLI parsing did not return null without process arguments.'
+    }
     $helpText = & $cli --help
     if ($LASTEXITCODE -ne 0 -or $helpText[0] -cne 'Usage: cli <input> [options]') {
         throw 'CLI help failed without a positional argument.'
@@ -380,7 +411,8 @@ end unsafe
     Assert-Diagnostic 'duplicate_import' ('use std.math.sin', 'use std.math.sin' -join [char]10) 'duplicate name sin in this scope'
     Assert-Diagnostic 'import_conflict' ('use std.math.sin as sine', 'val sine = 1' -join [char]10) 'duplicate name sine in this scope'
     Assert-Diagnostic 'reserved_std' 'val std = 1' 'std is a reserved name'
-    Assert-Diagnostic 'bad_cli_schema' ('ProgramArgs =', '    flag alpha', '        short "x"', '    end flag', '    flag beta', '        short "x"', '    end flag', 'end' -join [char]10) 'duplicate short option -x'
+    Assert-Diagnostic 'bad_cli_schema' ('args ProgramArgs', '    flag alpha', '        short "x"', '    end flag', '    flag beta', '        short "x"', '    end flag', 'end args' -join [char]10) 'duplicate short option -x'
+    Assert-Diagnostic 'cli_needs_end_args' ('args ProgramArgs', 'end' -join [char]10) 'expected end args'
     Assert-Diagnostic 'cli_needs_schema' 'val _a = parse_args()' 'parse_args expects a named CLI configuration'
     Assert-Diagnostic 'thread_global_access' 'val u64 global = 1
 def u64 worker()
@@ -416,6 +448,10 @@ exit(n)'
         }
         if (@(Get-ChildItem -LiteralPath $standalone -Force -Name | Where-Object { $_ -ne "axtra$suffix" -and $_ -ne 'direct.ax' }).Count) {
             throw 'Interpreter left an output file alongside the source.'
+        }
+        $scriptNoArguments = & $Interpreter (Join-Path $directory 'cli.ax')
+        if ($LASTEXITCODE -ne 0 -or $scriptNoArguments -cne 'no arguments') {
+            throw 'Interpreted CLI parsing did not return null without process arguments.'
         }
         $scriptHelp = & $Interpreter (Join-Path $directory 'cli.ax') --help
         if ($LASTEXITCODE -ne 0 -or ($scriptHelp -join [char]10) -cne $joinedHelp) {

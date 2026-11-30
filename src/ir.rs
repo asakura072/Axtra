@@ -1,3 +1,5 @@
+mod exports;
+mod imports;
 mod native;
 mod optimize;
 
@@ -30,6 +32,10 @@ macro_rules! declare_runtime_symbols {
                 $($op => stringify!($entry),)*
                 _ => system_symbol(op).unwrap_or_else(|| unreachable!("unknown runtime opcode {op}")),
             }
+        }
+        pub(crate) fn valid_vm_opcode(op: u32) -> bool {
+            matches!(op, $($op)|* | LAYOUT_SIZE | LAYOUT_ALIGN | LAYOUT_OFFSET)
+                || system_symbol(op).is_some()
         }
     };
 }
@@ -71,7 +77,7 @@ pub const LOCAL_BASE: usize = 1 << 12;
 pub type TypeId = u32;
 /// A value that is represented by a runtime handle.
 pub const TYPE_BOXED: TypeId = 0;
-const TYPE_AGGREGATE_BASE: TypeId = 1 << 16;
+pub(crate) const TYPE_AGGREGATE_BASE: TypeId = 1 << 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TypeEntry {
@@ -95,6 +101,9 @@ pub struct TypeTable {
 }
 
 impl TypeTable {
+    pub(crate) fn entries(&self) -> &[TypeEntry] {
+        &self.entries
+    }
     pub fn intern(&mut self, entry: TypeEntry) -> TypeId {
         if let Some(id) = self.index.get(&entry) {
             return *id;
@@ -303,6 +312,11 @@ impl Default for Block {
 
 pub struct Function {
     pub id: usize,
+    pub(crate) export: Option<String>,
+    pub(crate) export_parameters: Vec<String>,
+    pub(crate) foreign: Option<crate::ast::ForeignImport>,
+    pub(crate) module: Vec<String>,
+    pub(crate) module_blocks: Vec<(Vec<String>, std::ops::Range<usize>)>,
     pub slots: usize,
     pub globals: usize,
     pub locals: usize,
@@ -316,6 +330,11 @@ impl Function {
     pub fn new(id: usize) -> Self {
         Self {
             id,
+            export: None,
+            export_parameters: Vec::new(),
+            foreign: None,
+            module: Vec::new(),
+            module_blocks: Vec::new(),
             slots: 0,
             globals: 0,
             locals: 0,
@@ -389,6 +408,9 @@ impl Function {
 
 #[derive(Default)]
 struct Writer {
+    uses_dll: bool,
+    unboxes_dll_args: bool,
+    c_declarations: BTreeSet<String>,
     types: TypeTable,
     aggregate_types: HashMap<TypeId, String>,
     native_results: Vec<u32>,
@@ -409,6 +431,7 @@ struct Writer {
     math_symbols: BTreeMap<&'static str, usize>,
     integer_power_widths: BTreeSet<u32>,
     runtime_call_symbols: BTreeSet<&'static str>,
+    uses_default_random: bool,
     value: usize,
     continuation: usize,
 }
@@ -435,7 +458,7 @@ impl Writer {
         }
         let size = self.strings.len();
         let index = *self.strings.entry(text.into()).or_insert(size);
-        format!("ptr @s{index}, i64 {}", text.len())
+        format!("ptr @.s{index}, i64 {}", text.len())
     }
 
     fn wide_string(&self, text: &str) -> String {
@@ -443,7 +466,7 @@ impl Writer {
             return "ptr null, i64 0".into();
         }
         let index = self.strings[text];
-        format!("ptr @w{index}, i64 {}", text.encode_utf16().count())
+        format!("ptr @.w{index}, i64 {}", text.encode_utf16().count())
     }
 
     fn frame(slot: Slot) -> &'static str {
@@ -705,6 +728,12 @@ impl Writer {
                         let text = self.string(text);
                         let symbol = runtime_symbol(*op);
                         self.runtime_call_symbols.insert(symbol);
+                        if (RANDINT..=RAND_POISSON).contains(op)
+                            && !matches!(*op, SECURE_BYTES | WEIGHTED_SAMPLER)
+                            && matches!(args[2], Arg::Const(RAND_DEFAULT))
+                        {
+                            self.uses_default_random = true;
+                        }
                         let result = self.result(format_args!(
                             "call i64 @{symbol}(i64 {a}, i64 {b}, i64 {c}, {text})"
                         ));
@@ -749,11 +778,15 @@ impl Writer {
                         if needs_runtime {
                             self.check(*catch);
                             if used(*target) {
-                                if native == 0 {
-                                    self.store(*target, &value);
-                                } else {
-                                    let value = value.clone();
+                                if self.native_kind((*target).into()) != 0 {
                                     self.store_native(*target, &value);
+                                } else {
+                                    let value = if native == 0 {
+                                        value
+                                    } else {
+                                        self.box_native_value(native, &value)
+                                    };
+                                    self.store(*target, &value);
                                 }
                             }
                         } else if runtime.has_literal_output() {
@@ -832,6 +865,8 @@ pub struct Module {
     pub text: String,
     pub runtime: RuntimeKind,
     pub runtime_symbols: BTreeSet<&'static str>,
+    pub(crate) imported_libraries: BTreeSet<String>,
+    pub(crate) c_sources: Vec<(String, crate::syntax::Pos)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -855,13 +890,14 @@ fn reachable(functions: &[Function], literal_output: RuntimeKind) -> (Vec<Vec<bo
         .collect();
     let mut runtime = RuntimeKind::None;
     let mut pending = vec![(0, 0)];
+    pending.extend(functions.iter().filter(|f| f.export.is_some()).map(|f| (f.id, 0)));
     while let Some((fun, id)) = pending.pop() {
         if std::mem::replace(&mut live[fun][id], true) {
             continue;
         }
         let function = &functions[fun];
         let block = &function.blocks[id];
-        if !function.args.is_empty() {
+        if !function.args.is_empty() || function.foreign.is_some() {
             runtime = RuntimeKind::Full;
         }
         for instruction in &block.instructions {
@@ -912,11 +948,54 @@ pub fn emit(
     optimize: bool,
     wasi: bool,
 ) -> Module {
+    emit_target(functions, types, literal_output, optimize, wasi, false)
+}
+
+pub(crate) fn required_native_libraries(functions: &mut [Function], optimize: bool) -> BTreeSet<String> {
+    if optimize {
+        optimize::fold_branches(functions);
+        optimize::remove_unused(functions);
+    }
+    let (live, _) = reachable(functions, RuntimeKind::Full);
+    live_native_libraries(functions, &live)
+}
+
+fn live_native_libraries(functions: &[Function], live: &[Vec<bool>]) -> BTreeSet<String> {
+    functions.iter().zip(live)
+        .filter(|(_, live)| live[0])
+        .filter_map(|(function, _)| match &function.foreign.as_ref()?.source {
+            crate::ast::ForeignSource::Library(name) => Some(name.clone()),
+            crate::ast::ForeignSource::C(_) => None,
+        })
+        .collect()
+}
+
+pub(crate) fn emit_target(
+    functions: &mut [Function],
+    types: &TypeTable,
+    literal_output: RuntimeKind,
+    optimize: bool,
+    wasi: bool,
+    dll_export: bool,
+) -> Module {
     let reads = optimize.then(|| {
         optimize::fold_branches(functions);
         optimize::remove_unused(functions)
     });
     let (live_blocks, runtime) = reachable(functions, literal_output);
+    let imported_libraries = live_native_libraries(functions, &live_blocks);
+    let c_sources = functions.iter().zip(&live_blocks)
+        .filter(|(_, live)| live[0])
+        .filter_map(|(function, _)| {
+            let import = function.foreign.as_ref()?;
+            match &import.source {
+                crate::ast::ForeignSource::C(path) => Some((path.clone(), import.pos)),
+                crate::ast::ForeignSource::Library(_) => None,
+            }
+        })
+        .collect();
+    let library = functions.iter().any(|f| f.export.is_some());
+    let runtime = if library { RuntimeKind::Full } else { runtime };
     let mut writer = Writer {
         types: types.clone(),
         addressed: functions.iter().zip(&live_blocks).any(|(f, live)| {
@@ -967,7 +1046,11 @@ pub fn emit(
         .collect();
     for ((fun, live), slots) in functions.iter().zip(&live_blocks).zip(&plans) {
         if live[0] {
-            writer.function(fun, live, runtime, reads.as_deref(), slots);
+            if let Some(import) = &fun.foreign {
+                imports::write(&mut writer, fun, import);
+            } else {
+                writer.function(fun, live, runtime, reads.as_deref(), slots);
+            }
         }
     }
     let workers: BTreeSet<_> = functions.iter().zip(&live_blocks)
@@ -999,7 +1082,7 @@ pub fn emit(
     let mut output = String::from("; Axtra LLVM module\n");
     for (index, kind) in writer.native_globals.clone() {
         let ty = writer.type_of(kind);
-        writeln!(output, "@g{index} = internal global {ty} zeroinitializer").unwrap();
+        writeln!(output, "@.g{index} = internal global {ty} zeroinitializer").unwrap();
     }
     if runtime == RuntimeKind::Full {
         output.push_str(
@@ -1025,6 +1108,14 @@ pub fn emit(
     let takes_args = writer.runtime_call_symbols.contains("ax_cli_parse_process")
         || writer.runtime_call_symbols.contains("ax_env_args");
     let mut runtime_symbols = writer.runtime_call_symbols.clone();
+    if writer.uses_dll {
+        output.push_str("declare ptr @ax_load_dll(ptr, i64, ptr, i64)\n");
+        runtime_symbols.insert("ax_load_dll");
+    }
+    if writer.unboxes_dll_args {
+        output.push_str("declare i64 @ax_dll_argument(i64, i32)\n");
+        runtime_symbols.insert("ax_dll_argument");
+    }
     if unbox_worker_result {
         output.push_str("declare i64 @ax_thread_result(i64)\n");
         runtime_symbols.insert("ax_thread_result");
@@ -1032,6 +1123,10 @@ pub fn emit(
     if takes_args {
         output.push_str("declare void @ax_init_args(i32, ptr)\n");
         runtime_symbols.insert("ax_init_args");
+    }
+    if writer.uses_default_random {
+        output.push_str("declare void @ax_init_random()\n");
+        runtime_symbols.insert("ax_init_random");
     }
     for symbol in writer.runtime_call_symbols {
         writeln!(output, "declare i64 @{symbol}(i64, i64, i64, ptr, i64)").unwrap();
@@ -1065,7 +1160,7 @@ pub fn emit(
             .collect::<String>();
         writeln!(
             output,
-            "@s{id} = private unnamed_addr constant [{} x i8] c\"{encoded}\"",
+            "@.s{id} = private unnamed_addr constant [{} x i8] c\"{encoded}\"",
             s.len()
         )
         .unwrap();
@@ -1073,7 +1168,7 @@ pub fn emit(
             let values: Vec<_> = s.encode_utf16().map(|unit| format!("i16 {unit}")).collect();
             writeln!(
                 output,
-                "@w{id} = private unnamed_addr constant [{} x i16] [{}], align 2",
+                "@.w{id} = private unnamed_addr constant [{} x i16] [{}], align 2",
                 values.len(),
                 values.join(", ")
             )
@@ -1081,7 +1176,22 @@ pub fn emit(
         }
     }
     output.push('\n');
+    for declaration in &writer.c_declarations {
+        writeln!(output, "{declaration}").unwrap();
+    }
     output.push_str(&writer.lines);
+    if library {
+        exports::write(
+            &mut output,
+            &mut runtime_symbols,
+            functions,
+            &writer.native_parameters,
+            &writer.native_results,
+            writer.uses_default_random,
+            dll_export,
+        );
+        return Module { text: output, runtime, runtime_symbols, imported_libraries, c_sources };
+    }
     // WASI's CRT selects a different entry symbol according to the signature.
     let entry = match (wasi, takes_args) {
         (true, false) => "__main_void",
@@ -1093,6 +1203,9 @@ pub fn emit(
         output.push_str("  call void @ax_init_args(i32 %argc, ptr %argv)\n");
     } else {
         writeln!(output, "define i32 @{entry}() {{").unwrap();
+    }
+    if writer.uses_default_random {
+        output.push_str("  call void @ax_init_random()\n");
     }
     match runtime {
         RuntimeKind::None => output.push_str("  call i64 @ax_f0()\n  ret i32 0\n"),
@@ -1114,6 +1227,8 @@ pub fn emit(
         text: output,
         runtime,
         runtime_symbols,
+        imported_libraries,
+        c_sources,
     }
 }
 
@@ -1122,6 +1237,53 @@ mod tests {
     use super::{RuntimeKind, TypeEntry, TypeTable, emit, is_aggregate};
     use crate::abi::{I32, I64};
     use crate::{parser, sema};
+
+    #[test]
+    fn c_source_imports_are_direct_and_reachable() {
+        let ast = parser::parse(
+            r#"extern c "calc.c" def c_int add(c_int a, c_int b)
+extern c "unused.c" def c_int unused()
+println("{add(19, 23)}")
+"#,
+        ).unwrap();
+        let (mut functions, types, _) =
+            sema::compile_for(&ast, 64, "x86_64-pc-windows-msvc").unwrap();
+        let module = emit(&mut functions, &types, RuntimeKind::Full, true, false);
+        assert_eq!(module.c_sources.len(), 1);
+        assert_eq!(module.c_sources[0].0, "calc.c");
+        assert!(module.imported_libraries.is_empty());
+        assert!(!module.runtime_symbols.contains("ax_load_dll"));
+        assert!(module.text.contains("call i32 @add(i32 "));
+    }
+
+    #[test]
+    fn c_aliases_lower_to_the_selected_c_abi() {
+        use crate::abi::{BOOL, I8, I16, R32, R64, U8, U16, U32, U64};
+
+        let code = parser::parse(
+            "extern \"vendor\" def c_int sample(c_char ch, c_schar signed_ch, c_uchar byte, \
+             c_short s, c_ushort us, c_uint ui, c_long l, c_ulong ul, c_longlong ll, \
+             c_ulonglong ull, c_bool b, c_float f, c_double d, c_size_t size, c_ptrdiff_t delta)\n\
+             extern \"vendor\" def c_void reset()\n",
+        ).unwrap();
+        for (target, char_type, long_type, ulong_type, size_type, diff_type) in [
+            ("x86_64-pc-windows-msvc", I8, I32, U32, U64, I64),
+            ("x86_64-unknown-linux-musl", I8, I64, U64, U64, I64),
+            ("aarch64-unknown-linux-gnu", U8, I64, U64, U64, I64),
+            ("aarch64-apple-darwin", I8, I64, U64, U64, I64),
+            ("i686-unknown-linux-gnu", I8, I32, U32, U32, I32),
+        ] {
+            let (functions, _, _) =
+                sema::compile_for(&code, crate::driver::target_pointer_bits(target), target).unwrap();
+            let signature = |name| functions.iter().find(|function| {
+                function.foreign.as_ref().is_some_and(|import| import.symbol == name)
+            }).unwrap();
+            assert_eq!(signature("sample").result_type, I32, "{target}");
+            assert_eq!(signature("sample").arg_types, [char_type, I8, U8, I16, U16, U32,
+                long_type, ulong_type, I64, U64, BOOL, R32, R64, size_type, diff_type], "{target}");
+            assert_eq!(signature("reset").result_type, 0, "{target}");
+        }
+    }
 
     #[test]
     fn type_table_interns_records_and_layouts() {
@@ -1164,6 +1326,67 @@ mod tests {
     }
 
     #[test]
+    fn constant_chacha_seeds_skip_runtime_integer_conversion() {
+        let constant = generated("val g = rng(42)\nprintln(\"{g.coin()}\")");
+        assert!(constant.contains("@ax_rng_key"));
+        assert!(!constant.contains("@ax_integer_literal"));
+        assert!(!constant.contains("@ax_rng_seed"));
+
+        let variable = generated("val u64 seed = 42\nval g = rng(seed)\nprintln(\"{g.coin()}\")");
+        assert!(variable.contains("@ax_rng_seed"));
+        assert!(!variable.contains("@ax_rng_key"));
+    }
+
+    #[test]
+    fn bbs_initialization_paths_use_separate_runtime_entries() {
+        let constant = generated("val g = bbs(-1234567890123456789012345678901234567890 as Integer)\nprintln(\"{g.coin()}\")");
+        assert!(constant.contains("@ax_bbs_state"));
+        assert!(!constant.contains("@ax_integer_literal"));
+        assert!(!constant.contains("@ax_bbs_seed"));
+
+        let variable = generated("val Integer seed = 42\nval g = bbs(seed)\nprintln(\"{g.coin()}\")");
+        assert!(variable.contains("@ax_bbs_seed"));
+        assert!(!variable.contains("@ax_bbs_state"));
+
+        let system = generated("val g = bbs()\nprintln(\"{g.coin()}\")");
+        assert!(system.contains("@ax_bbs_system"));
+        assert!(!system.contains("@ax_bbs_seed"));
+    }
+
+    #[test]
+    fn custom_bbs_requires_its_own_constructor() {
+        let literal = generated("val g = bbs(42, rsa = 77)\nprintln(\"{g.coin()}\")");
+        assert!(literal.contains("@ax_bbs_custom_state"));
+        assert!(!literal.contains("@ax_bbs_state"));
+
+        let seeded = generated("val Integer n = 77\nval g = bbs(42, n)\nprintln(\"{g.coin()}\")");
+        assert!(seeded.contains("@ax_bbs_custom_seed"));
+
+        let system = generated("use std.rand.bbs as new_rng\nval g = new_rng(rsa = 77)\nprintln(\"{g.coin()}\")");
+        assert!(system.contains("@ax_bbs_custom_system"));
+        assert!(!system.contains("@ax_init_random"));
+    }
+
+    #[test]
+    fn default_random_startup_is_only_linked_for_implicit_sources() {
+        for source in [
+            "use std.rand.randint",
+            "val g = bbs(42)\nprintln(\"{g.randint(1, 6)}\")",
+            "val g = rng(42)\nprintln(\"{g.randint(1, 6)}\")",
+            "val _bytes = secure_bytes(8)",
+            "val _weights = weighted_sampler([1, 2])",
+            "if false\n    println(\"{randint(1, 6)}\")\nend if",
+        ] {
+            assert!(!generated(source).contains("@ax_init_random"), "{source}");
+        }
+
+        let implicit = generated("println(\"{randint(1, 6)}\")");
+        assert!(implicit.contains("call void @ax_init_random()"));
+        assert!(!implicit.contains("@ax_bbs"));
+        assert!(!implicit.contains("@ax_rand_normal"));
+    }
+
+    #[test]
     fn importing_library_items_does_not_link_the_rest_of_the_module() {
         let ir = generated(
             "use std.math.{sin, cos}\nuse std.fio\nprintln(\"{sin(1.0)} {fio.exists(\"example\")}\")",
@@ -1179,7 +1402,7 @@ mod tests {
 
     #[test]
     fn cli_startup_is_only_linked_for_process_arguments() {
-        let schema = "Settings =\n    flag verbose\n    end flag\nend";
+        let schema = "args Settings\n    flag verbose\n    end flag\nend args";
         let unused = generated(schema);
         assert!(!unused.contains("@ax_cli_parse"));
         assert!(!unused.contains("@ax_init_args"));
@@ -1192,6 +1415,19 @@ mod tests {
         assert!(process.contains("@ax_cli_parse_process("));
         assert!(process.contains("call void @ax_init_args(i32 %argc, ptr %argv)"));
         assert!(!generated("std.assert(true)").contains("@ax_std_assert("));
+    }
+
+    #[test]
+    fn windows_dll_loader_is_linked_only_for_called_imports() {
+        let declaration = "extern \"arithmetic\" def i32 add(i32 a, i32 b)";
+        for (body, called) in [("", false), ("\nprintln(\"{add(19, 23)}\")", true)] {
+            let ast = parser::parse(&format!("{declaration}{body}")).unwrap();
+            let (mut functions, types, _) =
+                sema::compile_for(&ast, 64, "x86_64-pc-windows-msvc").unwrap();
+            let module = emit(&mut functions, &types, RuntimeKind::WindowsOutput, true, false);
+            assert_eq!(module.runtime_symbols.contains("ax_load_dll"), called);
+            assert_eq!(module.text.contains("call i32 %callee(i32"), called);
+        }
     }
 
     #[test]

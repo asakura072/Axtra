@@ -132,7 +132,8 @@ impl Compiler {
                 S::Use(paths) => self.import(&mut local, paths, stmt.pos)?,
                 S::Cli(name, fields) => self.declare_cli(&local, name, fields, stmt.pos, global)?,
                 S::Structure(name, fields) => {
-                    if !type_name(name) || scalar(name).is_some() || self.enums.contains_key(name) {
+                    let key = local.own_type(name);
+                    if !type_name(name) || scalar(name).is_some() || self.enums.contains_key(&key) {
                         return Err(Error::new(
                             stmt.pos,
                             "a struct needs an unused type name starting with a capital letter",
@@ -160,17 +161,18 @@ impl Compiler {
                     if self
                         .records
                         .insert(
-                            name.clone(),
+                            key.clone(),
                             Record {
                                 fields: fields.clone(),
                                 generics,
+                                scope: local.clone(),
                             },
                         )
                         .is_some()
                     {
                         return Err(Error::new(stmt.pos, format!("duplicate type {name}")));
                     }
-                    self.register_layout(name, stmt.pos);
+                    self.register_layout(&key, stmt.pos);
                 }
                 S::Enum(name, ty, values) => {
                     self.enumeration(&local, stmt.pos, name, ty, values)?
@@ -194,6 +196,8 @@ impl Compiler {
                     env.names.insert(fun.name.clone(), NameSource::Function);
                 }
                 S::Impl(owner, methods) => {
+                    let mut owner = owner.clone();
+                    owner.name = env.own_type(&owner.name);
                     if !self.records.contains_key(&owner.name) {
                         return Err(Error::new(
                             stmt.pos,
@@ -260,7 +264,7 @@ impl Compiler {
                 }
                 S::Impl(owner, methods) => {
                     for fun in methods {
-                        let id = self.methods[&(owner.name.clone(), fun.name.clone())];
+                        let id = self.methods[&(local.own_type(&owner.name), fun.name.clone())];
                         self.functions[id].scope = local.clone();
                     }
                 }
@@ -281,6 +285,64 @@ impl Compiler {
         env: &Scope,
         global: bool,
     ) -> Result<usize> {
+        if let Some(import) = &fun.foreign {
+            let c_source = matches!(import.source, ast::ForeignSource::C(_));
+            if !self.native_imports_supported {
+                let what = if c_source { "C source imports" } else { "native library imports" };
+                return Err(Error::new(import.pos, format!("{what} require a compiled Windows, Linux, or macOS program")));
+            }
+            if !global {
+                return Err(Error::new(fun.pos, "declare foreign functions at file scope"));
+            }
+            match &import.source {
+                ast::ForeignSource::Library(name) => {
+                    if name.is_empty() || name.trim() != name
+                        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' '))
+                    {
+                        return Err(Error::new(import.pos, "extern expects a library name without a path or file extension")
+                            .help("use extern c \"file.c\" to compile C source"));
+                    }
+                    if import.symbol.is_empty() || !import.symbol.bytes().all(|byte| byte.is_ascii_graphic()) {
+                        return Err(Error::new(fun.pos, "a native library symbol must use printable ASCII without spaces"));
+                    }
+                }
+                ast::ForeignSource::C(path) => {
+                    if path.contains('\0') || std::path::Path::new(path).extension().is_none_or(|ext| ext != "c") {
+                        return Err(Error::new(import.pos, "extern c expects a path to a .c source file"));
+                    }
+                    let mut symbol = import.symbol.bytes();
+                    if !symbol.next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                        || !symbol.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                        || import.symbol == "main" || import.symbol.starts_with("ax_")
+                    {
+                        return Err(Error::new(fun.pos, "extern c requires an unreserved C function symbol"));
+                    }
+                }
+            }
+            let mut arguments = Vec::new();
+            for p in &fun.params {
+                let spec = p.ty.as_ref().ok_or_else(|| Error::new(p.pos, "foreign parameters require explicit types"))?;
+                let ty = self.resolve_type(spec, env, p.pos, false)?;
+                if !modules::foreign_scalar(&ty) || p.default.is_some() || p.moved {
+                    return Err(Error::new(p.pos, "foreign parameters need ABI scalar types without defaults or moves"));
+                }
+                arguments.push(ty);
+            }
+            let result = self.function_result(fun.result.as_ref(), env, fun.pos)?;
+            if result != Ty::Void && !modules::foreign_scalar(&result) {
+                return Err(Error::new(fun.pos, "a foreign result needs an ABI scalar type"));
+            }
+            if c_source {
+                if let Some((old_args, old_result, pos)) = self.c_signatures.get(&import.symbol) {
+                    if *old_args != arguments || *old_result != result {
+                        return Err(Error::new(fun.pos, format!("conflicting C signatures for {}", import.symbol))
+                            .related(*pos, "previous declaration"));
+                    }
+                } else {
+                    self.c_signatures.insert(import.symbol.clone(), (arguments, result, fun.pos));
+                }
+            }
+        }
         let mut names = BTreeSet::new();
         for p in &fun.params {
             if p.ty.is_none() && (p.name != "self" || owner.is_none() || p.moved) {
@@ -330,6 +392,7 @@ impl Compiler {
                 ));
             }
             let path = expand_path(env, parts);
+            let path = self.module_import(env, &path).unwrap_or(path);
             let local = alias.as_ref().unwrap_or_else(|| parts.last().unwrap());
             if builtin(local) || path.last().is_some_and(|p| builtin(p)) {
                 return Err(Error::new(pos, "built-ins cannot be imported or shadowed"));
@@ -337,9 +400,13 @@ impl Compiler {
             let enum_member = path.len() == 2
                 && self
                     .enums
-                    .get(&path[0])
+                    .get(&self.type_key(env, &path[0]))
                     .is_some_and(|e| e.variants.iter().any(|(n, _)| *n == path[1]));
-            if !super::stdlib::valid_module(&path) && !enum_member && !self.system_import(&path, pos)? {
+            if self.module_item(&path).is_none()
+                && !super::stdlib::valid_module(&path)
+                && !enum_member
+                && !self.system_import(&path, pos)?
+            {
                 return Err(Error::new(
                     pos,
                     format!("unknown import {}", path.join(".")),
@@ -371,10 +438,11 @@ impl Compiler {
         ty: &Option<TypeName>,
         values: &[Expr],
     ) -> Result<()> {
+        let key = env.own_type(name);
         if !type_name(name)
             || scalar(name).is_some()
-            || self.records.contains_key(name)
-            || self.enums.contains_key(name)
+            || self.records.contains_key(&key)
+            || self.enums.contains_key(&key)
         {
             return Err(Error::new(
                 pos,
@@ -425,7 +493,7 @@ impl Compiler {
             variants.push((variant, expr));
         }
         self.enums.insert(
-            name.into(),
+            key,
             Enumeration {
                 element: elem,
                 variants,
@@ -542,13 +610,13 @@ impl Compiler {
             S::Function(fun) => self.functions[env.funcs[&fun.name]].scope = env.clone(),
             S::Impl(owner, methods) => {
                 for fun in methods {
-                    self.functions[self.methods[&(owner.name.clone(), fun.name.clone())]].scope =
+                    self.functions[self.methods[&(env.own_type(&owner.name), fun.name.clone())]].scope =
                         env.clone();
                 }
             }
             S::Macro(name, ..) => self.macro_defs[env.macros[name]].scope = env.clone(),
             S::Structure(name, _) => {
-                let rec = &self.records[name];
+                let rec = &self.records[&env.own_type(name)];
                 for f in &rec.fields {
                     if !contains_parameter(&f.ty, &env.parameters) {
                         self.resolve_type(&f.ty, env, f.pos, false)?;
@@ -1879,6 +1947,7 @@ impl Compiler {
                 "ThreadError",
                 "SyncError",
                 "ClipboardError",
+                "LibraryError",
             ];
             if !TYPES.contains(&error.name.as_str())
                 || error.array.is_some()

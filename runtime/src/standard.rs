@@ -109,7 +109,7 @@ impl State {
         self.allocate(Value::Number(Number::Float(n, R64)))
     }
 
-    fn std_box_text(&mut self, text: impl Into<Rc<str>>) -> Handle {
+    pub(super) fn std_box_text(&mut self, text: impl Into<Rc<str>>) -> Handle {
         self.allocate(Value::Text(text.into()))
     }
 
@@ -121,7 +121,7 @@ impl State {
         })
     }
 
-    fn std_box_strings(&mut self, values: impl IntoIterator<Item = String>) -> Handle {
+    pub(super) fn std_box_strings(&mut self, values: impl IntoIterator<Item = String>) -> Handle {
         let handles = values
             .into_iter()
             .map(|value| self.std_box_text(value))

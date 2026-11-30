@@ -124,7 +124,7 @@ impl Decimal {
         Ok((division.quotient, remainder))
     }
 
-    fn new(coefficient: BigInt, exponent: i64, radix: u32) -> NumericResult<Self> {
+    pub(super) fn new(coefficient: BigInt, exponent: i64, radix: u32) -> NumericResult<Self> {
         let exponent = if coefficient.is_zero() {
             0
         } else {

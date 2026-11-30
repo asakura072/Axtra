@@ -63,7 +63,7 @@ pub fn normalize(source: &str) -> Cow<'_, str> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextLiteral {
     pub text: String,
-    openings: Vec<(usize, Pos)>,
+    pub(crate) openings: Vec<(usize, Pos)>,
     pub(crate) template_only: bool,
 }
 
@@ -300,9 +300,13 @@ impl<'a> Lexer<'a> {
                 '\'' => '\'',
                 'u' => {
                     let mut code = 0;
-                    for _ in 0..4 {
-                        code =
-                            code * 16 + self.take().and_then(|c| c.to_digit(16)).ok_or_else(err)?;
+                    for i in 0..4 {
+                        let Some(digit) = self.ch(0).and_then(|c| c.to_digit(16)) else {
+                            if i == 2 { break; }
+                            return Err(err());
+                        };
+                        self.take();
+                        code = code * 16 + digit;
                     }
                     char::from_u32(code).ok_or_else(err)?
                 }

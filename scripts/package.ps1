@@ -1,6 +1,7 @@
 param(
     [string[]]$Target = @(),
-    [switch]$Offline
+    [switch]$Offline,
+    [switch]$LargeRuntime
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,42 +13,44 @@ try {
     $release = Join-Path $targetDirectory 'release'
     $package = Join-Path $targetDirectory 'dist'
     $runtimeBuild = Join-Path $targetDirectory 'build/runtime'
-    $trimmedBuild = Join-Path $targetDirectory 'build/runtime-min'
+    $smallBuild = Join-Path $targetDirectory 'build/runtime-min'
     $cargoFlags = @('--locked')
     if ($Offline) { $cargoFlags += '--offline' }
     $native = Get-AxtraHostTarget
-    $runtimeInputs = @(Get-Item -LiteralPath 'Cargo.toml', 'Cargo.lock', 'runtime/Cargo.toml', 'src/abi.rs', 'src/system_apis.rs') +
-        @(Get-ChildItem -LiteralPath 'runtime/src' -File -Recurse)
-    $runtimeChanged = ($runtimeInputs | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
-    cargo build -p axc -p axtra --bins --release --target-dir $targetDirectory @cargoFlags
-    if ($LASTEXITCODE -ne 0) { throw 'Native build failed.' }
-
-    New-Item -ItemType Directory -Force -Path $package | Out-Null
-    $suffix = if ($native -like '*windows*') { '.exe' } else { '' }
-    foreach ($tool in 'axc', 'axtra') {
-        Copy-Item -LiteralPath (Join-Path $release "$tool$suffix") -Destination $package
-    }
-    Copy-Item -LiteralPath 'README.md', 'README.en.md' -Destination $package
+    $archives = [ordered]@{}
 
     foreach ($triple in @($native) + $Target | Select-Object -Unique) {
         if ($triple -notmatch '^[a-zA-Z0-9_]+(-[a-zA-Z0-9_]+)+$') { throw "Invalid Rust target $triple" }
         $archive = Get-AxtraRuntimeFileName $triple $triple
         $name = Get-AxtraRuntimeFileName $triple $native
-        $trimmed = Get-Item -LiteralPath (Join-Path $trimmedBuild "$triple/runtime-release/$archive") -ErrorAction SilentlyContinue
-        if ($trimmed -and $trimmed.LastWriteTimeUtc -ge $runtimeChanged) {
-            $built = $trimmed.FullName
-        } else {
+        if ($LargeRuntime) {
             $runtimeTarget = if ($triple -ne $native) { @('--target', $triple) } else { @() }
             cargo build -p axrt --profile runtime-release --target-dir $runtimeBuild @runtimeTarget @cargoFlags
-            if ($LASTEXITCODE -ne 0) { throw "Runtime build failed for $triple." }
+            if ($LASTEXITCODE -ne 0) { throw "Large runtime build failed for $triple." }
             $profile = if ($triple -eq $native) { 'runtime-release' } else { "$triple/runtime-release" }
             $built = Join-Path $runtimeBuild "$profile/$archive"
+        } else {
+            & (Join-Path $PSScriptRoot 'build-runtime-min.ps1') -Target $triple -Offline:$Offline | Write-Host
+            $built = Join-Path $smallBuild "$triple/runtime-release/$archive"
         }
-        Copy-Item -LiteralPath $built -Destination (Join-Path $package $name) -Force
-        Copy-Item -LiteralPath $built -Destination (Join-Path $release $name) -Force
+        $archives[$name] = (Get-Item -LiteralPath $built).FullName
+    }
+
+    cargo build -p axc -p axship -p axtra --bins --release --target-dir $targetDirectory @cargoFlags
+    if ($LASTEXITCODE -ne 0) { throw 'Native build failed.' }
+
+    New-Item -ItemType Directory -Force -Path $package | Out-Null
+    $suffix = if ($native -like '*windows*') { '.exe' } else { '' }
+    foreach ($tool in 'axc', 'axship', 'axtra') {
+        Copy-Item -LiteralPath (Join-Path $release "$tool$suffix") -Destination $package
+    }
+    Copy-Item -LiteralPath 'README.md', 'README.en.md' -Destination $package
+
+    foreach ($name in $archives.Keys) {
+        Copy-Item -LiteralPath $archives[$name] -Destination (Join-Path $package $name) -Force
+        Copy-Item -LiteralPath $archives[$name] -Destination (Join-Path $release $name) -Force
     }
     Write-Output $package
 } finally {
     Pop-Location
 }
-

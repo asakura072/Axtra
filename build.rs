@@ -1,3 +1,4 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -9,6 +10,42 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=runtime/src/windows_output.rs");
     println!("cargo:rerun-if-changed=runtime/src/windows_console.rs");
+
+    let mut schema = DefaultHasher::new();
+    env!("CARGO_PKG_VERSION").hash(&mut schema);
+    for path in [
+        "src/alib.rs",
+        "src/alib_codec.rs",
+        "src/ast.rs",
+        "src/parser.rs",
+        "src/project.rs",
+        "src/sema/mod.rs",
+        "src/sema/expr.rs",
+        "src/sema/modules.rs",
+        "src/syntax.rs",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+        std::fs::read(path)
+            .expect("could not read compiler source")
+            .hash(&mut schema);
+    }
+    println!("cargo:rustc-env=AXC_ALIB_SCHEMA={:016x}", schema.finish());
+    let mut bytecode = DefaultHasher::new();
+    for path in [
+        "src/bytecode.rs",
+        "src/alib_codec.rs",
+        "src/abi.rs",
+        "src/system_apis.rs",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+        std::fs::read(path)
+            .expect("could not read bytecode format source")
+            .hash(&mut bytecode);
+    }
+    println!(
+        "cargo:rustc-env=AXC_BYTECODE_SCHEMA={:016x}",
+        bytecode.finish()
+    );
 
     let targets = Command::new(&rustc)
         .args(["--print", "target-list"])

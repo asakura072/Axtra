@@ -25,6 +25,20 @@ fn thread_error(message: &str) -> Fault {
     Fault::new("ThreadError", message)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn ax_library_enter() -> *mut std::ffi::c_void {
+    THREADING.store(true, Ordering::Relaxed);
+    let state = Box::into_raw(Box::new(State::default()));
+    WORKER.with(|worker| worker.replace(state)).cast()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ax_library_leave(previous: *mut std::ffi::c_void) {
+    let state = WORKER.with(|worker| worker.replace(previous.cast()));
+    // SAFETY: generated wrappers pair this call with ax_library_enter on this thread.
+    unsafe { drop(Box::from_raw(state)) };
+}
+
 type Entry = extern "C" fn(Handle) -> Handle;
 
 impl State {

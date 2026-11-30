@@ -1,0 +1,11 @@
+[package]
+name = "axship"
+version = "0.1.0"
+edition = "2024"
+description = "The Axtra project tool"
+
+[dependencies]
+axc = { path = ".." }
+serde.workspace = true
+sha3.workspace = true
+toml.workspace = true
