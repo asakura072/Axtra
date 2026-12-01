@@ -24,6 +24,7 @@ pub(super) fn signature(path: &[String]) -> Option<u32> {
         "remove_prefix" => TEXT_REMOVE_PREFIX,
         "remove_suffix" => TEXT_REMOVE_SUFFIX,
         "join" => TEXT_JOIN,
+        "regex" => PAT_REGEX,
         _ => return None,
     })
 }
@@ -132,6 +133,13 @@ impl Compiler {
             return self
                 .resolve_type(result, &definition.scope, expr.pos, false)
                 .ok();
+        }
+        if let E::Call(callee, _) = &expr.kind
+            && let Some(path) = super::expr::access_path(callee)
+            && super::expr::namespace_root(env, &path[0])
+            && signature(&super::expr::expand_path(env, &path)) == Some(PAT_REGEX)
+        {
+            return Some(Ty::Pattern);
         }
         self.obvious_type(env, expr)
     }
@@ -370,6 +378,7 @@ impl Compiler {
             TEXT_REMOVE_PREFIX => ("remove_prefix", &["source", "pattern"], &[], STR_T),
             TEXT_REMOVE_SUFFIX => ("remove_suffix", &["source", "pattern"], &[], STR_T),
             TEXT_JOIN => ("join", &["parts", "separator"], &[], STR_T),
+            PAT_REGEX => ("regex", &["pattern"], &[], Ty::Pattern),
             _ => unreachable!(),
         };
         let mut values = [None, None, None, None];

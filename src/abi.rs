@@ -317,6 +317,7 @@ pub const TEXT_LITERAL_REPLACE: u32 = 294;
 pub const TEXT_LITERAL_REMOVE: u32 = 295;
 pub const TEXT_LITERAL_REMOVE_PREFIX: u32 = 296;
 pub const TEXT_LITERAL_REMOVE_SUFFIX: u32 = 297;
+pub const PAT_REGEX: u32 = 298;
 pub const RAND_DEFAULT: u64 = u64::MAX - 2;
 pub const NATIVE_POINTER: u32 = 22;
 // Compiler-only layout queries. LLVM folds these using the target data layout.
@@ -620,6 +621,7 @@ macro_rules! runtime_entries {
             TEXT_LITERAL_REMOVE => ax_text_literal_remove,
             TEXT_LITERAL_REMOVE_PREFIX => ax_text_literal_remove_prefix,
             TEXT_LITERAL_REMOVE_SUFFIX => ax_text_literal_remove_suffix,
+            PAT_REGEX => ax_pat_regex,
             RANDINT => ax_randint,
             RANDREAL => ax_randreal,
             RANDBITS => ax_randbits,

@@ -7,6 +7,8 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 
 use super::*;
 
+mod regex_pattern;
+
 type Node = Rc<Pattern>;
 
 pub(super) enum Pattern {
@@ -18,6 +20,15 @@ pub(super) enum Pattern {
     Repeat(Node, usize, Option<usize>, bool),
     Not(Node, Width),
     Pair(Combine, Node, Node),
+    Regex(Box<dyn RegexPattern>),
+}
+
+// Native programs using only Axtra patterns can link the ordinary matcher
+// without linking the regex engine.
+pub(super) trait RegexPattern {
+    fn width(&self) -> Width;
+    fn ends(&self, text: &str, start: usize, dir: Direction, first: bool) -> Vec<usize>;
+    fn forward_matches(&self, text: &str, all: bool, anchored: bool) -> Vec<Range<usize>>;
 }
 
 #[derive(Clone, Copy)]
@@ -42,7 +53,7 @@ impl Width {
 }
 
 impl Pattern {
-    fn width(&self) -> Width {
+    fn width<const REGEX: bool>(&self) -> Width {
         match self {
             Self::Literal(s) => Width::fixed(s.chars().count()),
             Self::Range(..) | Self::Class(_) | Self::Encoded(_) => Width::fixed(1),
@@ -51,19 +62,21 @@ impl Pattern {
                 max: usize::MAX,
             },
             Self::Not(_, width) => *width,
+            Self::Regex(regex) if REGEX => regex.width(),
+            Self::Regex(_) => unreachable!(),
             Self::Repeat(child, min, max, _) => {
-                let child = child.width();
+                let child = child.width::<REGEX>();
                 Width {
                     min: child.min.saturating_mul(*min),
                     max: child.max.saturating_mul(max.unwrap_or(usize::MAX)),
                 }
             }
             Self::Pair(op, a, b) => {
-                let a = a.width();
+                let a = a.width::<REGEX>();
                 match op {
                     Combine::Before | Combine::After => a,
                     _ => {
-                        let b = b.width();
+                        let b = b.width::<REGEX>();
                         match op {
                             Combine::Sequence => Width {
                                 min: a.min.saturating_add(b.min),
@@ -87,21 +100,21 @@ impl Pattern {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
-enum Direction {
+pub(super) enum Direction {
     Forward,
     Reverse,
 }
 
 type Ends = Rc<[usize]>;
 
-struct Matcher<'a> {
+struct Matcher<'a, const REGEX: bool> {
     source: &'a str,
     offsets: Vec<usize>,
     chars: Vec<char>,
     memo: HashMap<(*const Pattern, usize, Direction), Ends>,
 }
 
-impl<'a> Matcher<'a> {
+impl<'a, const REGEX: bool> Matcher<'a, REGEX> {
     fn new(source: &'a str) -> Self {
         let (mut offsets, chars): (Vec<_>, Vec<_>) = source.char_indices().unzip();
         offsets.push(source.len());
@@ -150,6 +163,22 @@ impl<'a> Matcher<'a> {
         })
     }
 
+    fn regex_ends(
+        &self,
+        regex: &dyn RegexPattern,
+        start: usize,
+        dir: Direction,
+        first: bool,
+    ) -> impl Iterator<Item = usize> {
+        regex.ends(self.source, self.offsets[start], dir, first)
+            .into_iter()
+            .map(|end| {
+                self.offsets
+                    .binary_search(&end)
+                    .expect("regex match is a UTF-8 boundary")
+            })
+    }
+
     fn edges(&mut self, pattern: &Node, start: usize, dir: Direction) -> Ends {
         if let Some(end) = self.atom(pattern, start, dir) {
             return end.into_iter().collect();
@@ -159,9 +188,6 @@ impl<'a> Matcher<'a> {
             return ends.clone();
         }
         let ends: Ends = match pattern.as_ref() {
-            Pattern::Literal(_) | Pattern::Range(..) | Pattern::Class(_) | Pattern::Encoded(_) => {
-                unreachable!()
-            }
             Pattern::Any(lazy) => {
                 let limit = self.remaining(start, dir);
                 let widths = 0..=limit;
@@ -186,6 +212,10 @@ impl<'a> Matcher<'a> {
                 self.repeat(child, start, dir, *min, *max, *lazy).into()
             }
             Pattern::Pair(op, a, b) => self.combine(*op, a, b, start, dir).into(),
+            Pattern::Regex(regex) if REGEX => {
+                self.regex_ends(regex.as_ref(), start, dir, false).collect()
+            }
+            _ => unreachable!(),
         };
         self.memo.insert(key, ends.clone());
         ends
@@ -201,6 +231,9 @@ impl<'a> Matcher<'a> {
             Pattern::Any(true) => Some(start),
             Pattern::Any(false) => self.step(start, self.remaining(start, dir), dir),
             Pattern::Literal(s) => self.literal(start, s, dir),
+            Pattern::Regex(regex) if REGEX => {
+                self.regex_ends(regex.as_ref(), start, dir, true).next()
+            }
             Pattern::Pair(Either, a, b) => self
                 .first(a, start, dir)
                 .or_else(|| self.first(b, start, dir)),
@@ -397,7 +430,7 @@ fn literal_matches(
     }
 }
 
-fn matches(
+fn matches<const REGEX: bool>(
     source: &str,
     pattern: &Node,
     dir: Direction,
@@ -408,7 +441,13 @@ fn matches(
     if let Pattern::Literal(value) = pattern.as_ref() {
         return literal_matches(source, value, dir, all, anchored);
     }
-    let mut matcher = Matcher::new(source);
+    if REGEX
+        && dir == Forward
+        && let Pattern::Regex(regex) = pattern.as_ref()
+    {
+        return regex.forward_matches(source, all, anchored);
+    }
+    let mut matcher = Matcher::<REGEX>::new(source);
     let mut start = if dir == Forward {
         0
     } else {
@@ -436,6 +475,35 @@ fn matches(
         start = next;
     }
     found
+}
+
+#[cfg(test)]
+mod regex_tests {
+    use super::*;
+
+    #[test]
+    fn regex_edges_preserve_context_and_can_complete_a_sequence() {
+        let regex = |source| Rc::new(Pattern::Regex(regex_pattern::compile(source).ok().unwrap()));
+        let sequence = Rc::new(Pattern::Pair(
+            Combine::Sequence,
+            regex("a|ab"),
+            Rc::new(Pattern::Literal("c".into())),
+        ));
+        assert_eq!(
+            matches::<true>("abc", &sequence, Direction::Forward, false, false),
+            [0..3]
+        );
+        assert_eq!(
+            matches::<true>("abc", &sequence, Direction::Reverse, false, true),
+            [0..3]
+        );
+        assert!(matches::<true>("ba", &regex("^a"), Direction::Reverse, false, true).is_empty());
+        let text = "山 café";
+        assert_eq!(
+            matches::<true>(text, &regex(r"\bcafé\b"), Direction::Reverse, false, true),
+            [4..9]
+        );
+    }
 }
 
 fn decimal_digit(c: char) -> bool {
@@ -581,7 +649,7 @@ impl State {
             .ok_or_else(|| Fault::new("ValueError", "pattern repetition count is out of range"))
     }
 
-    pub(super) fn pattern_operation<const OP: u32>(
+    pub(super) fn pattern_operation<const OP: u32, const REGEX: bool>(
         &mut self,
         a: Handle,
         b: Handle,
@@ -632,7 +700,7 @@ impl State {
             }
             PAT_NOT => {
                 let child = self.text_pattern(a)?;
-                let mut width = child.width();
+                let mut width = child.width::<REGEX>();
                 // Disjoint lengths still have a useful scalar complement.
                 if width.min > width.max {
                     width = Width::fixed(1);
@@ -662,6 +730,7 @@ impl State {
                 return Ok(self.allocate(Value::Number(Number::Fixed(Fixed::new(count, U128)))));
             }
             PAT_UNICODE => Pattern::Encoded(unicode_contains(text)),
+            PAT_REGEX => Pattern::Regex(regex_pattern::compile(&self.word(a)?)?),
             PAT_ENCODED | PAT_UTF => {
                 let (label, hex) = text.split_once(':').expect("validated encoding and hex");
                 let index = self.text_index(a)?;
@@ -677,7 +746,7 @@ impl State {
         Ok(self.allocate(Value::Pattern(Rc::new(pattern))))
     }
 
-    pub(super) fn text_operation<const OP: u32, const LITERAL: bool>(
+    pub(super) fn text_operation<const OP: u32, const LITERAL: bool, const REGEX: bool>(
         &mut self,
         a: Handle,
         b: Handle,
@@ -730,7 +799,7 @@ impl State {
         let found = if LITERAL {
             literal_matches(&source, &self.word(b)?, dir, all, anchored)
         } else {
-            matches(&source, &self.text_pattern(b)?, dir, all, anchored)
+            matches::<REGEX>(&source, &self.text_pattern(b)?, dir, all, anchored)
         };
         match OP {
             TEXT_CONTAINS | TEXT_STARTS | TEXT_ENDS => {

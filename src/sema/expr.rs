@@ -1959,7 +1959,7 @@ fn member_root(mut expr: &Expr) -> Option<&str> {
     }
 }
 
-fn access_path(expr: &Expr) -> Option<Vec<String>> {
+pub(super) fn access_path(expr: &Expr) -> Option<Vec<String>> {
     let mut expr = expr;
     let mut path = Vec::new();
     while let E::Field(parent, member) = &expr.kind {
@@ -1974,7 +1974,7 @@ fn access_path(expr: &Expr) -> Option<Vec<String>> {
     Some(path)
 }
 
-fn namespace_root(env: &Scope, root: &str) -> bool {
+pub(super) fn namespace_root(env: &Scope, root: &str) -> bool {
     !env.macro_args.contains_key(root)
         && matches!(env.names.get(root), None | Some(NameSource::Import))
 }

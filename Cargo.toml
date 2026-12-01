@@ -32,6 +32,8 @@ sha3 = "0.10"
 rand_distr = "0.6"
 gix-encoding = { version = "=0.1.0", default-features = false, features = ["legacy", "asian"] }
 unicode-general-category = "=1.1.0"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "nfa-pikevm", "unicode"] }
+regex-syntax = "0.8"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
 

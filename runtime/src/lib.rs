@@ -9,6 +9,9 @@ pub mod interpreter;
 mod literal;
 mod number;
 mod output;
+#[cfg(not(feature = "interpreter"))]
+#[path = "../../src/pattern_entries.rs"]
+mod pattern_entries;
 mod pointer;
 mod random;
 #[path = "../../src/random_seed.rs"]
@@ -753,7 +756,7 @@ impl State {
     }
 
     #[inline(always)]
-    fn execute<const OP: u32>(
+    fn execute<const OP: u32, const REGEX: bool>(
         &mut self,
         a: Handle,
         b: Handle,
@@ -761,17 +764,23 @@ impl State {
         text: &str,
     ) -> FaultResult<Handle> {
         match OP {
-            PAT_LITERAL..=PAT_ENCODED | PAT_UNICODE..=PAT_COUNT => self.pattern_operation::<OP>(a, b, c, text),
-            TEXT_CONTAINS..=TEXT_OPTIONS => self.text_operation::<OP, false>(a, b, c),
-            TEXT_LITERAL_CONTAINS => self.text_operation::<TEXT_CONTAINS, true>(a, b, c),
-            TEXT_LITERAL_STARTS => self.text_operation::<TEXT_STARTS, true>(a, b, c),
-            TEXT_LITERAL_ENDS => self.text_operation::<TEXT_ENDS, true>(a, b, c),
-            TEXT_LITERAL_FIND => self.text_operation::<TEXT_FIND, true>(a, b, c),
-            TEXT_LITERAL_SPLIT => self.text_operation::<TEXT_SPLIT, true>(a, b, c),
-            TEXT_LITERAL_REPLACE => self.text_operation::<TEXT_REPLACE, true>(a, b, c),
-            TEXT_LITERAL_REMOVE => self.text_operation::<TEXT_REMOVE, true>(a, b, c),
-            TEXT_LITERAL_REMOVE_PREFIX => self.text_operation::<TEXT_REMOVE_PREFIX, true>(a, b, c),
-            TEXT_LITERAL_REMOVE_SUFFIX => self.text_operation::<TEXT_REMOVE_SUFFIX, true>(a, b, c),
+            PAT_LITERAL..=PAT_ENCODED | PAT_UNICODE..=PAT_COUNT | PAT_REGEX => {
+                self.pattern_operation::<OP, REGEX>(a, b, c, text)
+            }
+            TEXT_CONTAINS..=TEXT_OPTIONS => self.text_operation::<OP, false, REGEX>(a, b, c),
+            TEXT_LITERAL_CONTAINS => self.text_operation::<TEXT_CONTAINS, true, false>(a, b, c),
+            TEXT_LITERAL_STARTS => self.text_operation::<TEXT_STARTS, true, false>(a, b, c),
+            TEXT_LITERAL_ENDS => self.text_operation::<TEXT_ENDS, true, false>(a, b, c),
+            TEXT_LITERAL_FIND => self.text_operation::<TEXT_FIND, true, false>(a, b, c),
+            TEXT_LITERAL_SPLIT => self.text_operation::<TEXT_SPLIT, true, false>(a, b, c),
+            TEXT_LITERAL_REPLACE => self.text_operation::<TEXT_REPLACE, true, false>(a, b, c),
+            TEXT_LITERAL_REMOVE => self.text_operation::<TEXT_REMOVE, true, false>(a, b, c),
+            TEXT_LITERAL_REMOVE_PREFIX => {
+                self.text_operation::<TEXT_REMOVE_PREFIX, true, false>(a, b, c)
+            }
+            TEXT_LITERAL_REMOVE_SUFFIX => {
+                self.text_operation::<TEXT_REMOVE_SUFFIX, true, false>(a, b, c)
+            }
             ADDRESS..=PTR_CAST => self.pointer_operation::<OP>(a, b, c, text),
             CLI_PARSE => self.parse_cli::<false>(a, b, text),
             CLI_PARSE_PROCESS => self.parse_cli::<true>(a, b, text),
@@ -1321,19 +1330,35 @@ fn read_text<'a>(text: *const u8, size: u64) -> &'a str {
 }
 
 macro_rules! export_runtime_entries {
-    ($($op:ident => $entry:ident,)*) => {
+    ($regex:expr; $($op:ident => $entry:ident,)*) => {
         $(
             #[unsafe(no_mangle)]
             pub extern "C" fn $entry(
                 a: Handle, b: Handle, c: Handle, text: *const u8, size: u64,
             ) -> Handle {
-                dispatch(State::execute::<$op>, a, b, c, text, size)
+                dispatch(State::execute::<$op, { $regex }>, a, b, c, text, size)
             }
         )*
     };
 }
 
-runtime_entries!(export_runtime_entries);
+macro_rules! export_default_runtime_entries {
+    ($($entries:tt)*) => {
+        export_runtime_entries!(cfg!(feature = "interpreter"); $($entries)*);
+    };
+}
+
+runtime_entries!(export_default_runtime_entries);
+
+#[cfg(not(feature = "interpreter"))]
+macro_rules! export_regex_pattern_entries {
+    ($($entries:tt)*) => {
+        export_runtime_entries!(true; $($entries)*);
+    };
+}
+
+#[cfg(not(feature = "interpreter"))]
+pattern_entries::regex_pattern_entries!(export_regex_pattern_entries);
 
 macro_rules! export_native_math_entry {
     (llvm($name:literal, $arity:literal)) => {};

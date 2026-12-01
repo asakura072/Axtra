@@ -215,7 +215,7 @@ impl State {
         let old = self.select(root, std::slice::from_ref(selector))?;
         let value = self.replace(old, rest, value)?;
         match selector {
-            Selector::Field(name) => self.execute::<FIELD_SET>(root, value, 0, name),
+            Selector::Field(name) => self.execute::<FIELD_SET, false>(root, value, 0, name),
             Selector::Index(index) => self.store_element(root, *index, value),
         }
     }

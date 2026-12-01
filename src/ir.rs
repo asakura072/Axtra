@@ -2,6 +2,8 @@ mod exports;
 mod imports;
 mod native;
 mod optimize;
+#[path = "pattern_entries.rs"]
+mod pattern_entries;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -41,6 +43,19 @@ macro_rules! declare_runtime_symbols {
 }
 
 runtime_entries!(declare_runtime_symbols);
+
+macro_rules! declare_regex_pattern_symbols {
+    ($($op:ident => $entry:ident,)*) => {
+        fn regex_pattern_symbol(op: u32) -> &'static str {
+            match op {
+                $($op => stringify!($entry),)*
+                _ => runtime_symbol(op),
+            }
+        }
+    };
+}
+
+pattern_entries::regex_pattern_entries!(declare_regex_pattern_symbols);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Slot {
@@ -431,6 +446,7 @@ struct Writer {
     math_symbols: BTreeMap<&'static str, usize>,
     integer_power_widths: BTreeSet<u32>,
     runtime_call_symbols: BTreeSet<&'static str>,
+    uses_regex: bool,
     uses_default_random: bool,
     value: usize,
     continuation: usize,
@@ -726,7 +742,11 @@ impl Writer {
                             a = format!("ptrtoint (ptr @ax_worker{id} to i64)");
                         }
                         let text = self.string(text);
-                        let symbol = runtime_symbol(*op);
+                        let symbol = if self.uses_regex {
+                            regex_pattern_symbol(*op)
+                        } else {
+                            runtime_symbol(*op)
+                        };
                         self.runtime_call_symbols.insert(symbol);
                         if (RANDINT..=RAND_POISSON).contains(op)
                             && !matches!(*op, SECURE_BYTES | WEIGHTED_SAMPLER)
@@ -998,6 +1018,13 @@ pub(crate) fn emit_target(
     let runtime = if library { RuntimeKind::Full } else { runtime };
     let mut writer = Writer {
         types: types.clone(),
+        uses_regex: functions.iter().zip(&live_blocks).any(|(f, live)| {
+            f.blocks.iter().zip(live).any(|(block, &live)| {
+                live && block.instructions.iter().any(|instruction| {
+                    matches!(instruction, Instr::Op { op: PAT_REGEX, .. })
+                })
+            })
+        }),
         addressed: functions.iter().zip(&live_blocks).any(|(f, live)| {
             f.blocks.iter().zip(live).any(|(b, &live)| {
                 live && b
@@ -1303,6 +1330,29 @@ println("{add(19, 23)}")
         let ast = parser::parse(source).unwrap();
         let (mut functions, types, _) = sema::compile(&ast, usize::BITS).unwrap();
         emit(&mut functions, &types, RuntimeKind::Full, true, false).text
+    }
+
+    #[test]
+    fn native_patterns_link_regex_matching_only_when_reachable() {
+        let source = r#"
+def Pattern pattern_from_regex()
+    (regex("a+"))
+end def
+assert(contains("123", digit * any))
+"#;
+        let unused = generated(source);
+        assert!(unused.contains("@ax_text_contains("));
+        assert!(!unused.contains("@ax_pat_regex("));
+        assert!(!unused.contains("@ax_text_contains_regex("));
+
+        let used = generated(&format!(
+            "{source}\nassert(contains(\"aaa\", not pattern_from_regex()))"
+        ));
+        assert!(used.contains("@ax_pat_regex("));
+        assert!(used.contains("@ax_text_contains_regex("));
+        assert!(used.contains("@ax_pat_not_regex("));
+        assert!(!used.contains("@ax_text_contains("));
+        assert!(!used.contains("@ax_pat_not("));
     }
 
     #[test]
