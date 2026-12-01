@@ -23,7 +23,6 @@ Axtra is a statically typed programming language. Use `axtra` to run source dire
   - [6.5 Native library projects](#65-native-library-projects) · [6.6 Calling native shared libraries](#66-calling-native-shared-libraries) · [6.7 Deploying subproject artifacts](#67-deploying-subproject-artifacts) · [6.8 Bytecode and project archives](#68-bytecode-and-project-archives)
 - [7 Installation and command reference](#7-installation-and-command-reference)
   - [7.1 Interpreter commands](#71-interpreter-commands) · [7.2 Compiler commands](#72-compiler-commands) · [7.3 Backend options](#73-backend-options) · [7.4 Packaging and cross-compilation](#74-packaging-and-cross-compilation) · [7.5 Binary size](#75-binary-size) · [7.6 Runtime linkage and optimization](#76-runtime-linkage-and-optimization) · [7.7 Verification](#77-verification)
-- [8 Current limitations](#8-current-limitations)
 
 ## 1 Quick start
 
@@ -1191,11 +1190,5 @@ The compiler keeps booleans, fixed-width integers, `r32`, and `r64` values as na
 Run `cargo test --locked --workspace` to check the tests in the repository. With the local fixtures in `examples/` and `tests/`, you can also run `.\scripts\test.ps1` to check native and interpreted output and diagnostics.
 
 Errors and warnings show the file location, source line, and a marker. Diagnostics for moves, generic instantiation, optional fields, and block alignment also point to related locations. Errors in string interpolation point to the expression in the original source.
-
-[Back to contents](#contents)
-
-## 8 Current limitations
-
-Axship supports project modules and direct Axtra source dependencies. General native library bindings, transitive dependency resolution, traits, `finally`, custom exception raising, custom literals, `ref`, and type reinterpretation are pending. Optional-field presence and move state must be apparent from static control flow. Recursive aggregate returns, changing an existing object's field presence in a loop, macros that accept arbitrary token fragments, and the full set of IEEE special values for `r128` have limitations. The standard library ships in the Rust runtime archive, and only actual calls generate link references. LTO across the Rust runtime and the program IR is pending.
 
 [Back to contents](#contents)
