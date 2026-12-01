@@ -59,6 +59,36 @@ try {
         }
     }
 
+    $warningSource = Join-Path $directory 'unused-bindings.ax'
+    @'
+def int compute(int unused_parameter, int _quiet_parameter)
+    val unused_local = 1
+    val _readable = 9
+    println("{_readable}")
+    (42)
+end def
+
+val _quiet_result = compute(1, 2)
+'@ | Set-Content -LiteralPath $warningSource -Encoding utf8
+    $compilerWarnings = & $Compiler $warningSource --check 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -or
+        [regex]::Matches($compilerWarnings, '(?m)^warning:').Count -ne 2 -or
+        !$compilerWarnings.Contains('unused parameter unused_parameter') -or
+        !$compilerWarnings.Contains('unused variable unused_local') -or
+        !$compilerWarnings.Contains('rename it to _unused_local')) {
+        throw "Unexpected compiler warnings for unused bindings. Actual: $compilerWarnings"
+    }
+    if ($Interpreter) {
+        $interpreterWarnings = & $Interpreter $warningSource 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0 -or
+            [regex]::Matches($interpreterWarnings, '(?m)^warning:').Count -ne 2 -or
+            !$interpreterWarnings.Contains('unused parameter unused_parameter') -or
+            !$interpreterWarnings.Contains('unused variable unused_local') -or
+            $interpreterWarnings -notmatch '(?m)^9\r?$') {
+            throw "Unexpected interpreter result for unused bindings. Actual: $interpreterWarnings"
+        }
+    }
+
     $textFixture = Join-Path $directory 'text-patterns-fixture.ax'
     @'
 def str greet(str name, str greeting = "Hello", str punctuation = "!")
@@ -82,6 +112,221 @@ assert(not contains("\uE7", 0xA7 in utf-8[2]))
 println("text patterns OK")
 '@ | Set-Content -LiteralPath $textFixture -Encoding utf8
     Assert-Program 'text-patterns' $textFixture @('text patterns OK')
+
+    $jumpFixture = Join-Path $directory 'jump-blocks-fixture.ax'
+    @'
+def int answer()
+    var int result
+    goto set_result
+    start set_result
+        result = 42
+    end set_result
+    (result)
+end def
+
+start untouched
+    println("unreachable")
+end untouched
+
+var total = 0
+if total == 0
+    goto add_value
+end if
+total = 100
+start add_value
+    total += 7
+    goto resumed
+    total = 200
+end add_value
+@resumed
+println("{total}:{answer()}")
+'@ | Set-Content -LiteralPath $jumpFixture -Encoding utf8
+    Assert-Program 'jump-blocks' $jumpFixture @('7:42')
+
+    $threePartFixture = Join-Path $directory 'three-part-for-fixture.ax'
+    @'
+var sum = 0
+for int i = 1 | i <= 100 | i++
+    sum += i
+end for
+
+var powers = 0
+for int i = 1 | i <= 256 | i *= 2
+    powers += i
+end for
+
+val i = 100
+var digits = 0
+for int i = 0 | i < 5 | i++
+    i += 1
+    if i == 3
+        skip
+    end if
+    digits = digits * 10 + i
+end for
+
+var bits = 0
+for mask = (1 | 2) | (mask | 2) < 8 | mask <<= 1
+    bits += mask
+end for
+
+var updates = 0
+for j = 1 | j < 1 | updates++
+    assert(false)
+end for
+for j = 1 | j < 2 | updates++
+    break
+end for
+println("{sum}:{powers}:{i}:{digits}:{bits}:{updates}")
+'@ | Set-Content -LiteralPath $threePartFixture -Encoding utf8
+    Assert-Program 'three-part-for' $threePartFixture @('5050:511:100:15:9:0')
+
+    $freeStepFixture = Join-Path $directory 'for-free-step-fixture.ax'
+    @'
+def int successor(int current)
+    (current + 3)
+end def
+
+var positions = 0
+for i = 1 | i < 10 | i = successor(i)
+    positions += i
+end for
+
+var active = true
+for _ = 0 | active | println("ran the step")
+    active = false
+end for
+
+var visits = 0
+for j = 1 | j < 5 | break
+    visits += 1
+end for
+
+var total = 0
+for k = 1 | k <= 5 | ...
+    if k < 3
+        k += 2
+        skip
+    else
+        k++
+    end if
+    total += k
+end for
+
+var reads = 0
+for n = 1 | n < 3 | val _snapshot = n
+    reads += n
+    n++
+end for
+println("{positions}:{visits}:{total}:{reads}")
+'@ | Set-Content -LiteralPath $freeStepFixture -Encoding utf8
+    Assert-Program 'for-free-step' $freeStepFixture @('ran the step', '12:1:13:3')
+
+    $lengthFixture = Join-Path $directory 'length-and-multidimensional-fixture.ax'
+    @'
+def bool keep_growing(str value)
+    (len(value) < 4)
+end def
+
+for str word = "a" | keep_growing(word) | word += "a"
+    println("{word}")
+end for
+for phase = "cold" | phase != "done" | phase = "done"
+    println("{phase}")
+end for
+
+var series = 0
+for (left, right, tag) = (1, 2, "") | left <= 8 and len(tag) <= 5 | (left, right, tag) = (right, left + right, tag + "*")
+    series = series * 10 + left
+end for
+assert(series == 12358)
+
+val str message = "山🙂"
+assert(len(message) == 2 and len("山🙂") == 2)
+assert(len("e\u0301") == 2 and len("") == 0)
+val mixed[] = [message, [1, 2, 3], 5]
+assert(len(mixed[0]) == 2 and len(mixed[1]) == 3)
+try
+    val _invalid = len(mixed[2])
+    assert(false)
+except ValueError
+end try
+
+var int[3][2] prefix
+var int suffix[3][2]
+var int[2] split[3]
+prefix[2][1] = 6
+suffix[2][1] = 7
+split[2][1] = 8
+assert(prefix[0][1] == 0 and suffix[1][1] == 0 and split[1][0] == 0)
+assert(len(prefix) == 3 and len(prefix[0]) == 2 and len(suffix) == suffix.len())
+assert(prefix[2][1] == 6 and suffix[2][1] == 7 and split[2][1] == 8)
+var int[][2] growing
+growing[3] = [3, 4]
+growing[1][1] = 9
+assert(len(growing) == 4 and growing[0][1] == 0 and growing[2][1] == 0 and growing[1][1] == 9)
+
+def int last(int grid[3][2])
+    (grid[2][1])
+end def
+assert(last(prefix) == 6)
+val int[][] uneven = [[1], [2, 3, 4]]
+val cube = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
+var int[2][3][4] volume
+var int tensor[2][3][4][5]
+volume[1][2][3] = 31
+tensor[1][2][3][4] = 47
+assert(volume[1][2][3] == 31 and volume[0][2][3] == 0)
+assert(tensor[1][2][3][4] == 47 and tensor[1][0][3][4] == 0)
+assert(len(volume) == 2 and len(volume[0]) == 3 and len(volume[0][0]) == 4)
+assert(len(tensor[0][0][0]) == 5)
+assert(len([]) == 0 and len(uneven[0]) == 1 and len(uneven[1]) == 3)
+assert(cube[1][0][1] == 6 and len(cube[1][0]) == 2)
+println("length and dimensions OK")
+'@ | Set-Content -LiteralPath $lengthFixture -Encoding utf8
+    Assert-Program 'length-and-multidimensional' $lengthFixture @('a', 'aa', 'aaa', 'cold', 'length and dimensions OK')
+    $freeFixture = Join-Path $directory 'free-array-fixture.ax'
+    @'
+def discard(mv int items[])
+    assert(items[0] == 10)
+    free(items)
+end def
+
+var int scores[2]
+scores[0] = 10
+scores[1] = 20
+val backup = scores
+free(scores)
+assert(backup[0] == 10 and backup[1] == 20)
+
+val original = [10, 30]
+val mv replacement = original
+discard(replacement)
+
+var int board[2][3]
+board[1][2] = 7
+val second_board = board
+free(board)
+assert(second_board[1][2] == 7)
+
+for i in range [0, 5)
+    var int scratch[2]
+    scratch[0] = i
+    assert(scratch[0] == i)
+    free(scratch)
+end for
+println("free OK")
+'@ | Set-Content -LiteralPath $freeFixture -Encoding utf8
+    Assert-Program 'free-array' $freeFixture @('free OK')
+    Assert-Diagnostic 'free_twice' ('var int scores[2]', 'free(scores)', 'free(scores)' -join [char]10) 'scores was freed'
+    Assert-Diagnostic 'free_then_read' ('var int scores[2]', 'free(scores)', 'println("{scores[0]}")' -join [char]10) 'scores was freed'
+    Assert-Diagnostic 'free_then_write' ('var int scores[2]', 'free(scores)', 'scores[0] = 2' -join [char]10) 'scores was freed'
+    Assert-Diagnostic 'free_conditional' ('var int scores[2]', 'if true', '    free(scores)', 'end if', 'println("{len(scores)}")' -join [char]10) 'scores was freed'
+    Assert-Diagnostic 'free_then_skip' ('var int scores[2]', 'while true', '    if scores[0] == 0', '        free(scores)', '        skip', '    end if', 'end while' -join [char]10) 'loop may use scores after freeing it'
+    Assert-Diagnostic 'free_then_read_from_macro' ('var int scores[2]', 'macro discard()', '    free(scores)', 'end macro', 'discard()', 'println("{len(scores)}")' -join [char]10) 'scores was freed'
+    Assert-Diagnostic 'free_scalar' ('val score = 1', 'free(score)' -join [char]10) 'free expects an array variable'
+    Assert-Diagnostic 'free_temporary' 'free([1, 2])' 'free expects an array variable'
+    Assert-Diagnostic 'free_borrowed' ('def discard(int items[])', '    free(items)', 'end def' -join [char]10) 'cannot free borrowed array parameter items'
     Assert-Diagnostic 'duplicate_named_argument' 'find("abc", "abc", false, all = true)' 'parameter all was supplied more than once'
     Assert-Diagnostic 'unknown_pattern_encoding' 'val _p = 0x80 in unknown-encoding' 'unknown encoding unknown-encoding'
     Assert-Diagnostic 'invalid_parameter_default' ('def greet(str name = true)', 'end def' -join [char]10) 'cannot convert bool to str'
@@ -360,7 +605,21 @@ end def'
     Assert-Diagnostic 'real_context' 'var n = 3.0 / 4.0' 'needs an expected result type'
     Assert-Diagnostic 'partial_return_group' ('def int answer()', '    (2 + 3) ** 2', 'end def' -join [char]10) 'can finish without returning a value'
     Assert-Diagnostic 'bad_end' ('if true', '    println("hi")', '    end if' -join [char]10) 'must align'
-    Assert-Diagnostic 'backward_goto' ('@start', 'println("hi")', 'goto start' -join [char]10) 'only jump downward'
+    Assert-Diagnostic 'backward_goto' ('@earlier', 'println("hi")', 'goto earlier' -join [char]10) 'only jump downward'
+    Assert-Diagnostic 'backward_goto_block' ('start earlier', 'end earlier', 'goto earlier' -join [char]10) 'only jump downward'
+    Assert-Diagnostic 'backward_goto_from_macro' ('macro jump_back()', '    goto earlier', 'end macro', '@earlier', 'jump_back()' -join [char]10) 'only jump downward'
+    Assert-Diagnostic 'same_line_goto' 'goto destination; @destination' 'only jump downward'
+    Assert-Diagnostic 'duplicate_jump_target' ('@destination', 'if true', '    start destination', '    end destination', 'end if' -join [char]10) 'duplicate label destination'
+    Assert-Diagnostic 'reserved_jump_target' 'goto int' 'goto target int is a reserved name'
+    Assert-Diagnostic 'keyword_jump_target' 'goto while' 'cannot use a language keyword or literal'
+    Assert-Diagnostic 'declared_jump_target' ('goto destination', 'val destination = 1', '@destination' -join [char]10) 'conflicts with a declaration'
+    Assert-Diagnostic 'misaligned_jump_block' ('start destination', '    end destination' -join [char]10) 'must align'
+    Assert-Diagnostic 'for_missing_separator' ('for int i = 1 | i++', 'end for' -join [char]10) 'expected |'
+    Assert-Diagnostic 'for_step_body_scope' ('for i = 1 | i < 3 | i += body_value', '    val body_value = 1', 'end for' -join [char]10) 'unknown variable body_value'
+    Assert-Diagnostic 'for_duplicate_initializer_name' ('for (x, x) = (1, 2) | x < 3 | x++', 'end for' -join [char]10) 'duplicate name x'
+    Assert-Diagnostic 'removed_collect' 'collect()' 'unknown function collect'
+    Assert-Diagnostic 'len_arity' 'val _value = len()' 'len expects one argument'
+    Assert-Diagnostic 'len_type' 'val _value = len(1)' 'len expects an array or a string'
     Assert-Diagnostic 'uninitialized' ('goto ready', 'var x = 1', '@ready', 'println("{x}")' -join [char]10) 'may be uninitialized after goto'
     Assert-Diagnostic 'delayed_read' ('var value', 'println("{value}")' -join [char]10) 'may be read before it is assigned'
     Assert-Diagnostic 'delayed_partial_branch' ('var i32 value', 'if true', '    value = 1', 'end if', 'println("{value}")' -join [char]10) 'may be read before it is assigned'

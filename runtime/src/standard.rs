@@ -82,10 +82,6 @@ impl ByteCache {
     pub(super) fn has_storage(&self, values: &Rc<Vec<Handle>>) -> bool {
         std::ptr::eq(self.values.as_ptr(), Rc::as_ptr(values))
     }
-
-    pub(super) fn expired(&self) -> bool {
-        self.values.strong_count() == 0
-    }
 }
 
 impl State {

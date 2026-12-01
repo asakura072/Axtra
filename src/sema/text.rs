@@ -29,7 +29,7 @@ pub(super) fn signature(path: &[String]) -> Option<u32> {
     })
 }
 
-fn is_class(name: &str) -> bool {
+pub(super) fn is_class(name: &str) -> bool {
     matches!(
         name,
         "letter" | "digit" | "whitespace" | "lowercase" | "uppercase" | "alphanumeric"

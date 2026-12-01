@@ -1,5 +1,7 @@
 use super::*;
-use crate::system_apis::system_apis;
+#[path = "../../src/system_apis.rs"]
+mod system_apis;
+use system_apis::system_apis;
 use std::ffi::c_void;
 
 #[allow(dead_code)]

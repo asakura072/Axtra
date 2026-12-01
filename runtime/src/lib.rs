@@ -20,8 +20,7 @@ mod standard;
 mod text;
 #[cfg(windows)]
 mod windows_loader;
-#[path = "../../src/system_apis.rs"]
-mod system_apis;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod system;
 #[cfg(windows)]
 mod windows_console;
@@ -101,11 +100,6 @@ impl From<String> for Fault {
     }
 }
 
-struct Entry {
-    marked: bool,
-    value: Value,
-}
-
 struct Booleans {
     false_value: Value,
     true_value: Value,
@@ -122,8 +116,7 @@ impl Default for Booleans {
 
 #[derive(Default)]
 struct State {
-    values: Vec<Option<Entry>>,
-    free: Vec<usize>,
+    values: Vec<Option<Value>>,
     roots: Vec<Vec<Handle>>,
     depth: usize,
     regions: pointer::Regions,
@@ -190,18 +183,8 @@ impl State {
         if let Value::Bool(flag) = value {
             return if flag { TRUE_HANDLE } else { FALSE_HANDLE };
         }
-        let entry = Some(Entry {
-            marked: false,
-            value,
-        });
-        let index = if let Some(index) = self.free.pop() {
-            self.values[index] = entry;
-            index
-        } else {
-            self.values.push(entry);
-            self.values.len() - 1
-        };
-        index as u64 + 1
+        self.values.push(Some(value));
+        self.values.len() as Handle
     }
 
     fn value(&self, id: Handle) -> Option<&Value> {
@@ -211,58 +194,26 @@ impl State {
             TRUE_HANDLE => return Some(&self.booleans.true_value),
             _ => {}
         }
-        self.values
-            .get(id as usize - 1)?
-            .as_ref()
-            .map(|entry| &entry.value)
+        self.values.get(id as usize - 1)?.as_ref()
     }
 
-    fn collect(&mut self) {
-        let mut todo: Vec<_> = self
-            .roots[..self.depth]
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|h| *h != 0)
-            .collect();
-        while let Some(id) = todo.pop() {
-            let Some(entry) = self
-                .values
-                .get_mut(id as usize - 1)
-                .and_then(Option::as_mut)
-            else {
-                continue;
-            };
-            if entry.marked {
-                continue;
-            }
-            entry.marked = true;
-            match &entry.value {
-                Value::Array { values, zero, .. } => {
-                    todo.extend(values.iter().chain([zero]).copied().filter(|h| *h != 0));
-                }
-                Value::Object { fields, .. } => {
-                    todo.extend(fields.iter().map(|(_, h)| *h).filter(|h| *h != 0))
-                }
-                Value::Enum { value, .. } if *value != 0 => todo.push(*value),
-                Value::Cli(args) => todo.extend(args.handles().filter(|h| *h != 0)),
-                _ => {}
-            }
+    fn free_array(&mut self, id: Handle) -> FaultResult<Handle> {
+        if id == 0 {
+            return Ok(0);
         }
-        for (index, entry) in self.values.iter_mut().enumerate() {
-            if let Some(value) = entry {
-                if value.marked {
-                    value.marked = false;
-                } else {
-                    *entry = None;
-                    self.free.push(index);
-                }
-            }
-        }
+        let entry = self.values.get_mut((id - 1) as usize);
+        let Some(entry) = entry else {
+            return Err(Fault::new("ValueError", "free expects a live array"));
+        };
+        let Some(Value::Array { values, .. }) = entry.as_ref() else {
+            return Err(Fault::new("ValueError", "free expects a live array"));
+        };
         let cache = self.byte_cache.get_mut();
-        if cache.as_ref().is_some_and(standard::ByteCache::expired) {
+        if cache.as_ref().is_some_and(|cache| cache.has_storage(values)) {
             *cache = None;
         }
+        *entry = None;
+        Ok(0)
     }
 
     fn number(&self, id: Handle) -> FaultResult<Number> {
@@ -525,6 +476,19 @@ impl State {
         }
     }
 
+    fn copy_array_fill(&mut self, zero: Handle, count: usize) -> Option<Vec<Handle>> {
+        if count != 0
+            && matches!(
+                self.value(zero),
+                Some(Value::Array { .. } | Value::Object { .. } | Value::Enum { .. })
+            )
+        {
+            Some((0..count).map(|_| self.own_value(zero)).collect())
+        } else {
+            None
+        }
+    }
+
     #[inline(never)]
     fn field_handle(&self, id: Handle, name: &str) -> Option<Handle> {
         match self.value(id) {
@@ -544,14 +508,10 @@ impl State {
         let Some(index) = array.checked_sub(1).map(|i| i as usize) else {
             return Err(Fault::new("ValueError", "expected an array"));
         };
-        let (bound, _zero, current) = match self.values.get(index).and_then(Option::as_ref) {
-            Some(Entry {
-                value:
-                    Value::Array {
-                        values, bound, zero, ..
-                    },
-                ..
-            }) => (*bound, *zero, values.get(at).copied()),
+        let (bound, zero, current, length) = match self.values.get(index).and_then(Option::as_ref) {
+            Some(Value::Array { values, bound, zero }) => {
+                (*bound, *zero, values.get(at).copied(), values.len())
+            }
             _ => return Err(Fault::new("ValueError", "expected an array")),
         };
         if let Some(bound) = bound
@@ -563,18 +523,19 @@ impl State {
             return Ok(array);
         }
         let value = self.own_value(value);
-        let Some(Entry {
-            value:
-                Value::Array {
-                    values, zero, ..
-                },
-            ..
-        }) = self.values[index].as_mut()
+        let padding = self.copy_array_fill(zero, at.saturating_sub(length));
+        let Some(Value::Array { values, zero, .. }) =
+            self.values.get_mut(index).and_then(Option::as_mut)
         else {
             return Err(Fault::new("ValueError", "expected an array"));
         };
         let zero = *zero;
         let values = Rc::make_mut(values);
+        if let Some(padding) = padding {
+            values.extend(padding);
+            values.push(value);
+            return Ok(array);
+        }
         if at >= values.len() {
             values.resize(at + 1, zero);
         }
@@ -617,13 +578,9 @@ impl State {
             .checked_sub(1)
             .and_then(|index| self.values.get_mut(index as usize))
             .and_then(Option::as_mut);
-        let Some(Entry {
-            value:
-                Value::Array {
-                    values,
-                    bound: None,
-                    ..
-                },
+        let Some(Value::Array {
+            values,
+            bound: None,
             ..
         }) = entry
         else {
@@ -1085,13 +1042,15 @@ impl State {
                     Some(a as usize)
                 };
                 let length = if c == 0 { 0 } else { bound.unwrap_or(0) };
+                let values = self.copy_array_fill(b, length).unwrap_or_else(|| vec![b; length]);
                 Ok(self.allocate(Value::Array {
-                    values: Rc::new(vec![b; length]),
+                    values: Rc::new(values),
                     bound,
                     zero: b,
                 }))
             }
             ARRAY_APPEND => self.append_owned(a, b),
+            ARRAY_FREE => self.free_array(a),
             PUSH | SET | SET_FIXED => {
                 let at = if OP == PUSH {
                     self.array(a)?.0.len()
@@ -1136,13 +1095,29 @@ impl State {
                 let len = self.array(a)?.0.len();
                 Ok(self.allocate(Value::Number(Number::Fixed(Fixed::new(len as u128, I32)))))
             }
+            STR_LEN | DYNAMIC_LEN => {
+                let len = match self.value(a) {
+                    Some(Value::Text(text)) => text.chars().count(),
+                    Some(Value::Array { values, .. }) if OP == DYNAMIC_LEN => values.len(),
+                    _ => return Err(Fault::new("ValueError", "len expects an array or a string")),
+                };
+                Ok(self.allocate(Value::Number(Number::Fixed(Fixed::new(len as u128, I32)))))
+            }
             SIZE => {
-                let (values, _, zero) = self.array(a)?;
                 let bound = if b == u64::MAX {
                     None
                 } else {
                     Some(b as usize)
                 };
+                if c != 0 {
+                    let entry = a.checked_sub(1).and_then(|i| self.values.get_mut(i as usize));
+                    let Some(Some(Value::Array { bound: current, .. })) = entry else {
+                        return Err(Fault::new("ValueError", "expected an array"));
+                    };
+                    *current = bound;
+                    return Ok(a);
+                }
+                let (values, _, zero) = self.array(a)?;
                 Ok(self.allocate(Value::Array {
                     values: values.clone(),
                     bound,
@@ -1167,12 +1142,8 @@ impl State {
                 }
                 let value = self.own_value(b);
                 let index = a.checked_sub(1).map(|i| i as usize);
-                let Some(Entry {
-                    value: Value::Object { fields, .. },
-                    ..
-                }) = index
-                    .and_then(|i| self.values.get_mut(i))
-                    .and_then(Option::as_mut)
+                let Some(Value::Object { fields, .. }) =
+                    index.and_then(|i| self.values.get_mut(i)).and_then(Option::as_mut)
                 else {
                     return Err(Fault::new("ValueError", "expected a struct value"));
                 };
@@ -1280,11 +1251,6 @@ pub extern "C" fn ax_leave_addressed(frame: u64) {
     let s = runtime();
     s.drop_addressed(frame as usize);
     s.depth = frame as usize;
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn ax_collect() {
-    runtime().collect();
 }
 
 #[unsafe(no_mangle)]

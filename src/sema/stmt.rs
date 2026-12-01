@@ -33,18 +33,18 @@ impl Compiler {
         code: &[Stmt],
         global: bool,
     ) -> Result<()> {
-        self.check_scope_names(code)?;
+        let declared = self.check_scope_names(code)?;
         self.prepare(env, code, global)?;
-        let mut labels = HashMap::new();
+        let mut targets = HashMap::new();
         for stmt in code {
-            if let S::Label(name) = &stmt.kind
-                && labels
+            if let S::Label(name) | S::JumpBlock(name, _) = &stmt.kind
+                && targets
                     .insert(
                         name.clone(),
                         LabelTarget {
                             pos: stmt.pos,
                             block: l.block(),
-                            incoming: vec![],
+                            incoming: Some(vec![]),
                         },
                     )
                     .is_some()
@@ -52,7 +52,7 @@ impl Compiler {
                 return Err(Error::new(stmt.pos, format!("duplicate label {name}")));
             }
         }
-        l.labels.push(labels);
+        l.labels.push(LabelScope { targets, declared });
         let mut previous_label = None;
         for stmt in code {
             self.statement(l, env, stmt, previous_label.take(), global)?;
@@ -64,7 +64,7 @@ impl Compiler {
         Ok(())
     }
 
-    fn check_scope_names(&self, code: &[Stmt]) -> Result<()> {
+    fn check_scope_names(&self, code: &[Stmt]) -> Result<HashMap<String, Pos>> {
         let mut positions = HashMap::new();
         let mut add = |name: &str, pos| {
             if name == "_" {
@@ -109,6 +109,41 @@ impl Compiler {
                 }
                 _ => {}
             }
+        }
+        Ok(positions)
+    }
+
+    fn check_goto_name(&self, l: &Lower, env: &Scope, name: &str, pos: Pos) -> Result<()> {
+        let path = [name.to_owned()];
+        if builtin(name)
+            || scalar(name).is_some()
+            || matches!(name, "isize" | "usize" | "any" | "before" | "after")
+            || self.c_scalar(name, pos).map_or(true, |ty| ty.is_some())
+            || text::is_class(name)
+            || text::signature(&path).is_some()
+            || random::library_operation(&path).is_some()
+            || stdlib::is_root(name)
+            || stdlib::constant(&path).is_some()
+            || stdlib::signature(&path).is_some()
+            || stdlib::is_format(&path)
+            || stdlib::is_feature(&path)
+            || system::is_api_root(name)
+        {
+            return Err(Error::new(pos, format!("goto target {name} is a reserved name")));
+        }
+        if let Some(&declaration) = l.labels.iter().rev().find_map(|scope| scope.declared.get(name)) {
+            return Err(Error::new(pos, format!("goto target {name} conflicts with a declaration"))
+                .related(declaration, "name declared here"));
+        }
+        let type_key = self.type_key(env, name);
+        if env.names.contains_key(name)
+            || env.parameters.contains(name)
+            || env.macro_args.contains_key(name)
+            || self.records.contains_key(&type_key)
+            || self.enums.contains_key(&type_key)
+            || self.system_type(env, name, pos).is_ok_and(|ty| ty.is_some())
+        {
+            return Err(Error::new(pos, format!("goto target {name} conflicts with a visible name")));
         }
         Ok(())
     }
@@ -533,12 +568,14 @@ impl Compiler {
                     l.value(PRINT, [text.arg, 1.into(), 0.into()], "", Ty::Void);
                 } else if v.ty != Ty::Void {
                     self.warning(
-                        pos,
-                        if matches!(e.kind, E::Call(..)) {
-                            "unused return value"
-                        } else {
-                            "expression has no used result"
-                        },
+                        Error::new(
+                            pos,
+                            if matches!(e.kind, E::Call(..)) {
+                                "unused return value"
+                            } else {
+                                "expression has no used result"
+                            },
+                        ),
                         false,
                     );
                 }
@@ -547,6 +584,9 @@ impl Compiler {
             S::While(condition, body) => self.while_stmt(l, env, Some(condition), body, label)?,
             S::Loop(body) => self.while_stmt(l, env, None, body, label)?,
             S::For(name, iter, body) => self.for_stmt(l, env, name, iter, body, label, pos)?,
+            S::ThreePartFor { init, cond, next, body } => {
+                self.three_part_for(l, env, init, cond, next, body, label)?
+            }
             S::Switch(value, cases) => self.switch_stmt(l, env, value, cases)?,
             S::Unsafe(body) => {
                 let mut scope = env.clone();
@@ -557,7 +597,6 @@ impl Compiler {
             S::Try(body, handlers) => self.try_stmt(l, env, body, handlers, pos)?,
             S::Break(label) | S::Skip(label) => {
                 let is_break = matches!(stmt.kind, S::Break(_));
-                let reachable_break = is_break && l.function.reaches(l.current);
                 let target = l
                     .loops
                     .iter_mut()
@@ -569,34 +608,49 @@ impl Compiler {
                             "break or skip requires an enclosing loop with that label",
                         )
                     })?;
-                if reachable_break {
-                    target.breaks.push(env.clone());
+                let incoming = if is_break {
+                    &mut target.breaks
+                } else {
+                    &mut target.continues
+                };
+                if l.function.reaches(l.current) {
+                    incoming.push(env.clone());
                 }
                 let destination = if is_break { target.exit } else { target.step };
                 l.jump(destination);
                 l.fresh();
             }
             S::Label(name) => {
-                let label = l.labels.last_mut().unwrap().get_mut(name).unwrap();
+                let label = l.labels.last_mut().unwrap().targets.get_mut(name).unwrap();
                 let target = label.block;
-                if !label.incoming.is_empty() {
-                    label.incoming.push(env.clone());
-                    merge_scope(env, &label.incoming);
+                let mut incoming = label.incoming.take().unwrap();
+                if !incoming.is_empty() {
+                    if l.function.reaches(l.current) {
+                        incoming.push(env.clone());
+                    }
+                    merge_scope(env, &incoming);
                 }
                 l.jump(target);
                 l.start(target);
             }
+            S::JumpBlock(name, body) => self.jump_block(l, env, name, body)?,
             S::Goto(name) => {
+                self.check_goto_name(l, env, name, pos)?;
+                let reachable = l.function.reaches(l.current);
                 let target = l
                     .labels
                     .iter_mut()
                     .rev()
-                    .find_map(|labels| labels.get_mut(name))
+                    .find_map(|scope| scope.targets.get_mut(name))
                     .ok_or_else(|| Error::new(pos, format!("no visible label {name}")))?;
-                if target.pos.line <= pos.line {
-                    return Err(Error::new(pos, "goto can only jump downward"));
+                let target_pos = target.pos;
+                let Some(incoming) = target.incoming.as_mut().filter(|_| target_pos.line > pos.line) else {
+                    return Err(Error::new(pos, "goto can only jump downward")
+                        .related(target_pos, "jump target is here"));
+                };
+                if reachable {
+                    incoming.push(env.clone());
                 }
-                target.incoming.push(env.clone());
                 let block = target.block;
                 l.jump(block);
                 l.fresh();
@@ -625,6 +679,27 @@ impl Compiler {
             }
             S::Enum(..) => {}
         }
+        Ok(())
+    }
+
+    fn jump_block(&mut self, l: &mut Lower, env: &mut Scope, name: &str, body: &[Stmt]) -> Result<()> {
+        let normal = l.function.reaches(l.current).then(|| env.clone());
+        let target = l.labels.last_mut().unwrap().targets.get_mut(name).unwrap();
+        let entry = target.block;
+        let incoming = target.incoming.take().unwrap();
+        let done = l.block();
+        l.jump(done);
+
+        let mut inside = env.clone();
+        merge_scope(&mut inside, &incoming);
+        l.start(entry);
+        self.lower_block(l, &mut inside, body, false)?;
+        let entered = l.function.reaches(l.current).then_some(inside);
+        l.jump(done);
+
+        l.start(done);
+        let outputs: Vec<_> = normal.into_iter().chain(entered).collect();
+        merge_scope(env, &outputs);
         Ok(())
     }
 
@@ -744,8 +819,8 @@ impl Compiler {
             if data.binding != Binding::Var {
                 return Err(Error::new(place.pos, format!("{name} is immutable")));
             }
-            if let Some(moved_at) = data.moved {
-                return Err(moved_error(name, place.pos, moved_at));
+            if let Some(consumption) = data.consumed {
+                return Err(consumed_error(name, place.pos, consumption));
             }
             targets.push(Some((name, data)));
         }
@@ -785,6 +860,13 @@ impl Compiler {
         } else {
             None
         };
+        let declared_type = |dimensions: &[Option<usize>]| {
+            if dimensions.is_empty() {
+                base.clone()
+            } else {
+                Some(base.clone().unwrap_or(ANY_T).with_dimensions(dimensions))
+            }
+        };
         if d.moved && (d.binding == Binding::Fin || d.value.is_none() || d.targets.len() != 1) {
             return Err(Error::new(
                 pos,
@@ -799,11 +881,8 @@ impl Compiler {
             }
         }
         if d.binding == Binding::Var && d.value.is_none() {
-            for (name, array) in &d.targets {
-                let ty = match array {
-                    Some(bound) => Some(Ty::Array(Box::new(base.clone().unwrap_or(ANY_T)), *bound)),
-                    None => base.clone(),
-                };
+            for (name, dimensions) in &d.targets {
+                let ty = declared_type(dimensions);
                 // An array declarator creates its declared storage.
                 let value = if let Some(ty @ Ty::Array(..)) = &ty {
                     Some(self.default_value(l, env, ty, pos)?)
@@ -827,7 +906,7 @@ impl Compiler {
                 return Err(Error::new(pos, "multi-binding declarations require input"));
             };
             if !matches!(&callee.kind, E::Name(n) if n == "input")
-                || d.targets.iter().any(|(_, a)| a.is_some())
+                || d.targets.iter().any(|(_, dimensions)| !dimensions.is_empty())
             {
                 return Err(Error::new(
                     pos,
@@ -853,17 +932,15 @@ impl Compiler {
             }
             return Ok(());
         }
-        let (name, array) = &d.targets[0];
-        let ty = if let Some(bound) = array {
-            Some(Ty::Array(Box::new(base.unwrap_or(ANY_T)), *bound))
-        } else {
-            base
-        };
+        let (name, dimensions) = &d.targets[0];
+        let ty = declared_type(dimensions);
         let got = if let Some(expr) = &d.value {
             let value = self.expression(l, env, expr, ty.as_ref())?;
-            if d.moved {
-                self.move_source(l, env, expr)?;
-            }
+            let value = if d.moved {
+                self.move_value(l, env, expr, value)?
+            } else {
+                value
+            };
             if let Some(to) = &ty {
                 self.convert(l, env, value, to, expr.pos, false)?
             } else {
@@ -915,7 +992,7 @@ impl Compiler {
 
     /// Gives a stored aggregate its own handle so that a later in-place update
     /// of one binding cannot be observed through another binding.
-    fn own(&self, l: &mut Lower, value: Value) -> Value {
+    pub(super) fn own(&self, l: &mut Lower, value: Value) -> Value {
         if value.fresh {
             return value;
         }
@@ -949,11 +1026,7 @@ impl Compiler {
         } else {
             declared.clone().unwrap_or(ANY_T)
         };
-        let warning = self.warning(
-            pos,
-            format!("unused variable {name}"),
-            name.starts_with('_') || global && l.echo,
-        );
+        let warning = self.binding_warning(pos, name, "variable", global && l.echo);
         env.macro_args.remove(name);
         env.names.insert(name.into(), NameSource::Value);
         if let Some(previous) = env.vars.insert(
@@ -964,7 +1037,8 @@ impl Compiler {
                 declared: Rc::new(declared.map(OnceCell::from).unwrap_or_default()),
                 ty,
                 binding,
-                moved: None,
+                consumed: None,
+                borrowed_array: false,
                 maybe_uninit: deferred_init,
                 deferred_init,
                 warning,
@@ -1066,8 +1140,8 @@ impl Compiler {
         if data.binding != Binding::Var {
             return Err(Error::new(root.pos, format!("{name} is immutable")));
         }
-        if let Some(moved_at) = data.moved {
-            return Err(moved_error(name, root.pos, moved_at));
+        if let Some(consumption) = data.consumed {
+            return Err(consumed_error(name, root.pos, consumption));
         }
         if data.slot.global && !l.entry {
             self.global_access.insert(data.slot, name.clone());
@@ -1304,14 +1378,22 @@ impl Compiler {
             exit,
             step: check,
             breaks: vec![],
+            continues: vec![],
         });
         self.lower_block(l, &mut scope, body, false)?;
-        let mut breaks = l.loops.pop().unwrap().breaks;
+        let LoopTarget { mut breaks, mut continues, .. } = l.loops.pop().unwrap();
+        if l.function.reaches(l.current) {
+            continues.push(scope);
+        }
         l.jump(check);
         l.start(exit);
-        verify_loop(env, &scope, body.first().map_or(Pos::default(), |s| s.pos))?;
+        let pos = body.first().map_or(Pos::default(), |s| s.pos);
+        for scope in &continues {
+            verify_loop(env, scope, pos)?;
+        }
         if cond.is_some() || breaks.is_empty() {
-            breaks.extend([env.clone(), scope]);
+            breaks.push(env.clone());
+            breaks.extend(continues);
         }
         merge_scope(env, &breaks);
         Ok(())
@@ -1330,6 +1412,71 @@ impl Compiler {
         self.lower_iteration(l, env, name, iter, label, pos, |compiler, l, inner| {
             compiler.lower_block(l, inner, body, false)
         })
+    }
+
+    fn three_part_for(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        init: &Stmt,
+        cond: &Expr,
+        next: &Stmt,
+        body: &[Stmt],
+        label: Option<String>,
+    ) -> Result<()> {
+        let mut header = env.clone();
+        self.lower_block(l, &mut header, std::slice::from_ref(init), false)?;
+        let before_check = header.clone();
+        let check = l.block();
+        let enter = l.block();
+        let advance = l.block();
+        let exit = l.block();
+
+        l.jump(check);
+        l.start(check);
+        let condition = self.expression(l, &mut header, cond, Some(&BOOL_T))?;
+        self.boolean(&condition, cond.pos)?;
+        l.fork(condition.arg, enter, exit);
+
+        l.start(enter);
+        let mut inner = header.clone();
+        l.loops.push(LoopTarget {
+            label,
+            exit,
+            step: advance,
+            breaks: vec![],
+            continues: vec![],
+        });
+        self.lower_block(l, &mut inner, body, false)?;
+        let target = l.loops.last_mut().unwrap();
+        let mut repeat = std::mem::take(&mut target.continues);
+        target.step = check;
+        if l.function.reaches(l.current) {
+            repeat.push(inner);
+        }
+        l.jump(advance);
+
+        l.start(advance);
+        let mut step_scope = header.clone();
+        // The step sees updated header variables, with body-local names out of scope.
+        merge_scope(&mut step_scope, &repeat);
+        self.lower_block(l, &mut step_scope, std::slice::from_ref(next), false)?;
+        let target = l.loops.pop().unwrap();
+        let mut loop_back = target.continues;
+        let mut outputs = target.breaks;
+        if l.function.reaches(l.current) {
+            loop_back.push(step_scope);
+        }
+        for scope in &loop_back {
+            verify_loop(&before_check, scope, init.pos)?;
+        }
+        outputs.extend(loop_back);
+        l.jump(check);
+
+        l.start(exit);
+        outputs.push(header);
+        merge_scope(env, &outputs);
+        Ok(())
     }
 
     pub(super) fn lower_iteration<T>(
@@ -1782,9 +1929,13 @@ impl Compiler {
             exit,
             step: advance,
             breaks: vec![],
+            continues: vec![],
         });
         let result = body(self, l, &mut inner)?;
-        let mut breaks = l.loops.pop().unwrap().breaks;
+        let LoopTarget { mut breaks, mut continues, .. } = l.loops.pop().unwrap();
+        if l.function.reaches(l.current) {
+            continues.push(inner);
+        }
         l.jump(advance);
         l.start(advance);
         if let Some(step) = step {
@@ -1840,8 +1991,11 @@ impl Compiler {
             l.jump(check);
         }
         l.start(exit);
-        verify_loop(env, &inner, pos)?;
-        breaks.extend([env.clone(), inner]);
+        for scope in &continues {
+            verify_loop(env, scope, pos)?;
+        }
+        breaks.push(env.clone());
+        breaks.extend(continues);
         merge_scope(env, &breaks);
         Ok(result)
     }
@@ -1950,7 +2104,7 @@ impl Compiler {
                 "LibraryError",
             ];
             if !TYPES.contains(&error.name.as_str())
-                || error.array.is_some()
+                || !error.dimensions.is_empty()
                 || !error.args.is_empty()
                 || !seen.insert(&error.name)
             {
@@ -1996,14 +2150,19 @@ impl Compiler {
 fn verify_loop(before: &Scope, after: &Scope, pos: Pos) -> Result<()> {
     for (name, prior) in &before.vars {
         if let Some(next) = after.vars.get(name)
-            && prior.slot == next.slot
+            .filter(|next| next.slot == prior.slot)
+            .or_else(|| after.hidden.get(&prior.slot))
         {
-            if let Some(moved_at) = next.moved.filter(|_| prior.moved.is_none()) {
+            if let Some(consumption) = next.consumed.filter(|_| prior.consumed.is_none()) {
+                let (action, at, note) = match consumption {
+                    Consumption::Moved(at) => ("moving", at, "ownership moved during the loop here"),
+                    Consumption::Freed(at) => ("freeing", at, "array freed during the loop here"),
+                };
                 return Err(Error::new(
                     pos,
-                    format!("loop may use {name} after moving it in an earlier iteration"),
+                    format!("loop may use {name} after {action} it in an earlier iteration"),
                 )
-                .related(moved_at, "ownership moved during the loop here"));
+                .related(at, note));
             }
             if shape_differs(&prior.ty, &next.ty) {
                 return Err(Error::new(

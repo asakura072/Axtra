@@ -12,8 +12,8 @@ Axtra is a statically typed programming language. Use `axtra` to run source dire
   - [2.5 Strings and input/output](#25-strings-and-inputoutput) · [2.6 Arrays and indexing](#26-arrays-and-indexing) · [2.7 Branches and loops](#27-branches-and-loops) · [2.8 Functions and return values](#28-functions-and-return-values)
   - [2.9 Default parameters and named arguments](#29-default-parameters-and-named-arguments) · [2.10 Multiple values](#210-multiple-values) · [2.11 First complete program](#211-first-complete-program)
 - [3 Advanced language features](#3-advanced-language-features)
-  - [3.1 Structs, methods, and enums](#31-structs-methods-and-enums) · [3.2 Array comprehensions](#32-array-comprehensions) · [3.3 Advanced control flow](#33-advanced-control-flow) · [3.4 Precision and mixed numeric arithmetic](#34-precision-and-mixed-numeric-arithmetic) · [3.5 Exceptions](#35-exceptions)
-  - [3.6 Moves and shadowing](#36-moves-and-shadowing) · [3.7 Module imports](#37-module-imports) · [3.8 Generics and macros](#38-generics-and-macros) · [3.9 Explicit garbage collection](#39-explicit-garbage-collection)
+  - [3.1 Structs, methods, and enums](#31-structs-methods-and-enums) · [3.2 Array comprehensions](#32-array-comprehensions) · [3.3 Advanced control flow](#33-advanced-control-flow) · [3.3.1 Three-part loops](#331-three-part-loops) · [3.4 Precision and mixed numeric arithmetic](#34-precision-and-mixed-numeric-arithmetic) · [3.5 Exceptions](#35-exceptions)
+  - [3.6 Moves and shadowing](#36-moves-and-shadowing) · [3.7 Module imports](#37-module-imports) · [3.8 Generics and macros](#38-generics-and-macros)
 - [4 Standard library](#4-standard-library)
   - [4.1 Name lookup and common modules](#41-name-lookup-and-common-modules) · [4.2 String formatting and output buffering](#42-string-formatting-and-output-buffering) · [4.3 Text patterns](#43-text-patterns) · [4.4 Random numbers](#44-random-numbers) · [4.5 Command-line arguments](#45-command-line-arguments)
 - [5 System and native interoperability](#5-system-and-native-interoperability)
@@ -87,6 +87,8 @@ println("{count}") // 2
 ~~~
 
 A `fin` declaration requires an initial value. You can read and copy it.
+
+An unused variable or parameter triggers a warning. For an intentionally unused binding, prefix the name with `_`, as in `val _result = compute()`. The binding remains readable, and its initializer retains its side effects. Use `_` by itself to discard a result.
 
 ### 2.3 Built-in types and literals
 
@@ -197,7 +199,7 @@ Second line""")
 
 ### 2.6 Arrays and indexing
 
-An array stores values in order. Use `[a, b]` for an array literal, `[]` for an empty array, and `[a]` for a single element. The first element has index `0`, so `scores[1]` reads the second element. `scores.len()` returns the number of elements.
+An array stores values in order. Use `[a, b]` for an array literal, `[]` for an empty array, and `[a]` for a single element. The first element has index `0`, so `scores[1]` reads the second element. Both `len(scores)` and `scores.len()` count the elements. The built-in `len(value)` returns an `int` and also counts Unicode scalar values in strings. For example, `len("山🙂")` is `2`.
 
 ~~~ax
 val scores = [72, 85, 91]
@@ -207,6 +209,15 @@ println("{scores.len()}") // 3
 ~~~
 
 Declare a fixed-length array with `val int fixed[3] = [3, 5, 7]`. Declare a dynamic array with `var int values[] = [2, 4]`. Assigning beyond the end of a dynamic array, as in `values[3] = 8`, grows it and fills the gap with default values. `var int items[]` creates an empty array, and `var int items[3]` fills three positions with the default value.
+
+An array can contain other arrays. Use `grid[row][column]` to index one level at a time. Dimensions are written from outermost to innermost. `int[3][2] grid`, `int grid[3][2]`, and `int[2] grid[3]` each declare three rows of two integers. Add brackets for more dimensions, as in `int[2][3][4] volume`. `len(grid)` counts the rows, and `len(grid[row])` counts the elements in that row. An `int[][]` can hold rows of different lengths.
+
+~~~ax
+var int grid[3][2]
+grid[2][1] = 6
+val int[][] rows = [[1], [2, 3, 4]]
+println("{grid[2][1]} {len(grid)} {len(rows[1])}") // 6 3 3
+~~~
 
 Declare `val values[]` to allow different element types in the same array. Use `as` to convert an element to a concrete type after reading it.
 
@@ -222,6 +233,19 @@ println("{typed:?} {inferred:?}")
 ~~~
 
 </details>
+
+
+Use `free(array_variable)` to explicitly release the element buffer of a fixed-length or dynamic array. Separately allocated elements, including nested arrays, have their own storage. The binding cannot be read, assigned to, or freed again. Copies made before the call remain usable.
+
+~~~ax
+var int scores[2]
+scores[0] = 10
+scores[1] = 20
+println("{scores[0]}, {scores[1]}")
+free(scores)
+~~~
+
+A function can take ownership of an array with an `mv` parameter, as in `def discard(mv int items[])`, and then free it.
 
 ### 2.7 Branches and loops
 
@@ -428,7 +452,24 @@ println("{sign(-4)}")
 - Leave the second item empty for an unbounded range, as in `range [0,)`. Keep the empty slot when specifying a step, as in `range [0,,2)`. An omitted endpoint allows any nonzero step. An explicit `inf` requires a positive step.
 - A custom loop can use `for term in { var n | n = 1; n < 6; n *= 2 }` to give initialization, a continuation condition, and an update in that order.
 - `break` exits a loop and `skip` advances to its next iteration. Put `@outer` alone on the line before a loop to target it with `break outer` or `skip outer`.
-- `goto label` jumps forward to a standalone `@label` in the current block or an enclosing block.
+- `goto label` jumps to a target in the current block or an enclosing block. The target must have a greater source line number. Jump target names must be unique within a source file. A `goto` target name must avoid keywords, built-in names, and visible declarations.
+- `start label … end label` declares a block entered through `goto`. Ordinary execution skips the entire block. After a jump into the block, execution reaching `end label` continues with the following statement. Align `end label` with `start label`.
+- A standalone `@label` marks a jump location. Ordinary execution continues through that location.
+
+~~~ax
+start unused_path
+    println("Skipped during normal execution")
+end unused_path
+
+goto example
+println("Skipped by goto")
+start example
+    println("Jumped into the block")
+end example
+
+@continue_here
+println("Continued after the block")
+~~~
 
 ~~~ax
 var int total = 0
@@ -455,6 +496,44 @@ case 0, 1
 case _
     println("{total}")
 end switch
+~~~
+
+#### 3.3.1 Three-part loops
+
+`for Type name = initial | condition | step statement` initializes once, checks the boolean condition before each iteration, and runs the step statement after the body. The loop binding is mutable. Omit its type to infer it from the initial value. Parenthesize bitwise OR expressions in the initial value or condition.
+
+Use any valid binding name and any suitable type, including strings. For example, `for word = "a" | len(word) < 4 | word += "a"` visits `"a"`, `"aa"`, and `"aaa"` in order. The condition can be any expression that produces a `bool`.
+
+The last clause accepts an ordinary Axtra statement. It can assign a value, call a procedure, update another binding, or use an `if` block. Use `...` for a longer step statement. The loop body begins after the step statement ends. A `skip` in the body proceeds to the step. A `skip` in the step proceeds to the condition. `break` exits the loop.
+
+~~~ax
+var sum = 0
+for int i = 1 | i <= 100 | i++
+    sum += i
+end for
+println("{sum}") // 5050
+
+for int i = 1 | i <= 256 | i *= 2
+    println("{i}") // Prints 1, 2, 4, and so on through 256
+end for
+~~~
+
+~~~ax
+def int successor(int current)
+    (current + 3)
+end def
+
+for int i = 1 | i < 10 | i = successor(i)
+    println("{i}") // 1, 4, 7
+end for
+~~~
+
+Use `(first, second, ...)` to initialize multiple loop bindings. The compiler infers each type separately. Multiple-value assignment in the step evaluates every right-hand value before updating the bindings.
+
+~~~ax
+for (left, right, tag) = (1, 2, "") | left <= 8 | (left, right, tag) = (right, left + right, tag + "*")
+    println("{left} {tag}")
+end for
 ~~~
 
 ### 3.4 Precision and mixed numeric arithmetic
@@ -532,10 +611,6 @@ end macro
 
 show_value(first([10, 20, 30]))
 ~~~
-
-### 3.9 Explicit garbage collection
-
-Call `collect()` to reclaim unreachable runtime values immediately. Garbage collection runs only when the program executes this call. Memory usage can keep growing in long-running programs that allocate runtime values without calling it.
 
 [Back to contents](#contents)
 

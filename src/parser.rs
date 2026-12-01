@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use crate::ast::*;
 use crate::syntax::{self, At, Error, Pos, Result, Token};
 
@@ -5,7 +8,9 @@ struct Parser {
     input: Vec<char>,
     tokens: Vec<At>,
     next: usize,
-    blocks: Vec<(&'static str, Pos)>,
+    blocks: Vec<(Cow<'static, str>, Pos)>,
+    jump_points: HashMap<String, Pos>,
+    jumps: Vec<(String, Pos)>,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -20,14 +25,14 @@ pub fn parse(source: &str) -> Result<Vec<Stmt>> {
 }
 
 pub(crate) fn parse_at(source: &str, line: usize) -> Result<Vec<Stmt>> {
-    Parser::new(source, Pos { line, col: 1 }).body()
+    Parser::new(source, Pos { line, col: 1 }).program()
 }
 
 pub fn parse_interactive(source: &str, line: usize) -> Result<Vec<Stmt>> {
     let source = syntax::normalize(source);
     let source = source.strip_suffix('\n').unwrap_or(&source);
     let mut p = Parser::new(source, Pos { line, col: 1 });
-    p.body().map_err(|err| {
+    p.program().map_err(|err| {
         let eof = p.tokens.last().unwrap().pos;
         let incomplete = err.incomplete || p.eof() && err.pos == eof;
         err.at_eof(incomplete)
@@ -54,6 +59,8 @@ impl Parser {
             tokens,
             next: 0,
             blocks: vec![],
+            jump_points: HashMap::new(),
+            jumps: vec![],
         }
     }
 
@@ -140,6 +147,48 @@ impl Parser {
         }
     }
 
+    fn jump_name(&mut self) -> Result<String> {
+        let at = self.bump();
+        match at.token {
+            Token::Word(name)
+                if !KEYWORDS.contains(&name.as_str())
+                    && !matches!(
+                        name.as_str(),
+                        "start" | "extern" | "args" | "self" | "of" | "inf" | "_"
+                            | "argument" | "option" | "flag" | "type" | "short" | "default" | "required"
+                    ) =>
+            {
+                Ok(name)
+            }
+            Token::Word(_) | Token::Bool(_) => {
+                Err(Error::new(at.pos, "a jump target cannot use a language keyword or literal"))
+            }
+            Token::Error(error) => Err(error),
+            _ => Err(Error::new(at.pos, "expected a jump target name")),
+        }
+    }
+
+    fn jump_point(&mut self, name: &str, pos: Pos) -> Result<()> {
+        if let Some(previous) = self.jump_points.insert(name.to_owned(), pos) {
+            return Err(Error::new(pos, format!("duplicate label {name}"))
+                .related(previous, "first jump target is here"));
+        }
+        Ok(())
+    }
+
+    fn program(&mut self) -> Result<Vec<Stmt>> {
+        let items = self.body()?;
+        for (name, at) in &self.jumps {
+            if let Some(&target) = self.jump_points.get(name)
+                && target.line <= at.line
+            {
+                return Err(Error::new(*at, "goto can only jump downward")
+                    .related(target, "jump target is here"));
+            }
+        }
+        Ok(items)
+    }
+
     fn lines(&mut self) {
         while matches!(self.look(0), Token::Line) {
             self.bump();
@@ -190,16 +239,16 @@ impl Parser {
             {
                 self.foreign_declarations(&mut items)?;
             } else {
-                items.push(self.statement()?);
+                items.push(self.statement(true)?);
             }
             self.finish()?;
         }
         Ok(items)
     }
 
-    fn open(&mut self, kind: &'static str, pos: Pos) -> Result<()> {
+    fn open(&mut self, kind: impl Into<Cow<'static, str>>, pos: Pos) -> Result<()> {
         self.finish()?;
-        self.blocks.push((kind, pos));
+        self.blocks.push((kind.into(), pos));
         Ok(())
     }
 
@@ -208,17 +257,17 @@ impl Parser {
             return false;
         }
         let col = self.at().pos.col;
-        let (_, current) = self.blocks[self.blocks.len() - 1];
+        let (_, current) = self.blocks.last().unwrap();
         col == current.col
             || !self.blocks[..self.blocks.len() - 1]
                 .iter()
-                .any(|(k, p)| *k == kind && p.col == col)
+                .any(|(k, p)| k.as_ref() == kind && p.col == col)
     }
 
     fn close(&mut self, allow_omission: bool) -> Result<()> {
         let (kind, start) = self.blocks.pop().unwrap();
         let col = self.at().pos.col;
-        if self.word("end") && self.word_at(1) == Some(kind) && col == start.col {
+        if self.word("end") && self.word_at(1) == Some(kind.as_ref()) && col == start.col {
             self.bump();
             self.bump();
             return Ok(());
@@ -226,7 +275,7 @@ impl Parser {
         let matches_outer = if self.word("end") {
             self.blocks
                 .iter()
-                .any(|(k, p)| self.word_at(1) == Some(k) && p.col == col)
+                .any(|(k, p)| self.word_at(1) == Some(k.as_ref()) && p.col == col)
         } else {
             let owner = match self.word_at(0) {
                 Some("else") => "if",
@@ -234,12 +283,12 @@ impl Parser {
                 Some("except") => "try",
                 _ => "",
             };
-            self.blocks.iter().any(|(k, _)| *k == owner)
+            self.blocks.iter().any(|(k, _)| k.as_ref() == owner)
         };
         if allow_omission && matches_outer {
             return Ok(());
         }
-        if self.word("end") && self.word_at(1) == Some(kind) {
+        if self.word("end") && self.word_at(1) == Some(kind.as_ref()) {
             return Err(Error::new(
                 self.at().pos,
                 format!(
@@ -254,22 +303,12 @@ impl Parser {
             .related(start, format!("{kind} block starts here")))
     }
 
-    fn statement(&mut self) -> Result<Stmt> {
+    fn statement(&mut self, allow_return: bool) -> Result<Stmt> {
         let pos = self.at().pos;
         let kind = match self.word_at(0) {
             Some("var" | "val" | "fin") if self.look(1) == &Token::Symbol("(") => {
                 let binding = self.binding().unwrap();
-                self.need("(")?;
-                self.lines();
-                let mut names = vec![self.name()?];
-                while self.eat(",") {
-                    self.lines();
-                    names.push(self.name()?);
-                }
-                if names.len() < 2 {
-                    return self.error("a multi-value declaration needs at least two names");
-                }
-                self.need(")")?;
+                let names = self.multi_binding_names()?;
                 self.need("=")?;
                 StmtKind::MultiDecl(binding, names, self.expr(0)?)
             }
@@ -350,6 +389,15 @@ impl Parser {
                 self.close(true)?;
                 StmtKind::Unsafe(body)
             }
+            Some("start") if matches!(self.look(1), Token::Word(_) | Token::Bool(_)) => {
+                self.bump();
+                let name = self.jump_name()?;
+                self.jump_point(&name, pos)?;
+                self.open(name.clone(), pos)?;
+                let body = self.body()?;
+                self.close(false)?;
+                StmtKind::JumpBlock(name, body)
+            }
             Some("try") => {
                 self.bump();
                 self.open("try", pos)?;
@@ -376,7 +424,9 @@ impl Parser {
                 let cmd = self.word_at(0).unwrap().to_string();
                 self.bump();
                 if cmd == "goto" {
-                    StmtKind::Goto(self.name()?)
+                    let name = self.jump_name()?;
+                    self.jumps.push((name.clone(), pos));
+                    StmtKind::Goto(name)
                 } else {
                     self.eat("@");
                     let target = if self.done() {
@@ -402,13 +452,13 @@ impl Parser {
                     let opt = self.eat_word("opt");
                     let ty = self.ty()?;
                     let name = self.name()?;
-                    let array = self.array_suffix()?;
+                    let dimensions = self.array_dimensions()?;
                     fields.push(Field {
                         pos,
                         opt,
                         ty,
                         name,
-                        array,
+                        dimensions,
                     });
                     self.finish()?;
                 }
@@ -489,39 +539,93 @@ impl Parser {
             }
             _ if self.symbol("@") => {
                 self.bump();
-                let name = self.name()?;
+                let name = self.jump_name()?;
                 if pos.line == self.at().pos.line && !self.eof() && self.look(0) != &Token::Line {
                     return self.error("a label must occupy its own line");
                 }
+                self.jump_point(&name, pos)?;
                 StmtKind::Label(name)
             }
             _ if self.looks_typed() => StmtKind::Decl(self.declaration()?),
-            _ => self.simple()?,
+            _ => self.simple(allow_return)?,
         };
         Ok(Stmt { pos, kind })
     }
 
     fn for_stmt(&mut self, pos: Pos) -> Result<StmtKind> {
         self.need_word("for")?;
+        let initial = self.at().pos;
+        if self.symbol("(") {
+            let names = self.multi_binding_names()?;
+            self.need("=")?;
+            let values = self.expression(0, true)?;
+            let init = StmtKind::MultiDecl(Binding::Var, names, values);
+            return self.three_part_for(pos, Stmt { pos: initial, kind: init });
+        }
         let declared = if self.looks_typed() {
             Some(self.ty()?)
         } else {
             None
         };
         let name = self.name()?;
+        if self.eat("=") {
+            let value = self.expression(0, true)?;
+            let init = StmtKind::Decl(Decl {
+                binding: Binding::Var,
+                moved: false,
+                ty: declared,
+                targets: vec![(name, vec![])],
+                value: Some(value),
+            });
+            return self.three_part_for(pos, Stmt { pos: initial, kind: init });
+        }
         self.need_word("in")?;
-        let iter = if self.symbol("{") && self.word_at(1) == Some("var") {
+        let iter = self.for_source(declared)?;
+        self.open("for", pos)?;
+        let body = self.body()?;
+        self.close(true)?;
+        Ok(StmtKind::For(name, Box::new(iter), body))
+    }
+
+    fn three_part_for(&mut self, pos: Pos, init: Stmt) -> Result<StmtKind> {
+        self.need("|")?;
+        let cond = self.expression(0, true)?;
+        self.need("|")?;
+        let next = Box::new(self.statement(false)?);
+        self.open("for", pos)?;
+        let body = self.body()?;
+        self.close(true)?;
+        Ok(StmtKind::ThreePartFor { init: Box::new(init), cond, next, body })
+    }
+
+    fn multi_binding_names(&mut self) -> Result<Vec<String>> {
+        self.need("(")?;
+        self.lines();
+        let mut names = vec![self.name()?];
+        while self.eat(",") {
+            self.lines();
+            names.push(self.name()?);
+        }
+        if names.len() < 2 {
+            return self.error("a multi-value declaration needs at least two names");
+        }
+        self.need(")")?;
+        Ok(names)
+    }
+
+    fn for_source(&mut self, declared: Option<TypeName>) -> Result<Iter> {
+        Ok(if self.symbol("{") && self.word_at(1) == Some("var") {
             self.bump();
             self.need_word("var")?;
             let counter = self.name()?;
             self.need("|")?;
             let initial = self.at().pos;
-            let init = self.simple()?;
+            let init = self.simple(true)?;
             self.need(";")?;
             let cond = self.expr(0)?;
             self.need(";")?;
             let advance = self.at().pos;
-            let next = self.simple()?;
+            let next = self.simple(true)?;
             self.need("}")?;
             Iter::Custom {
                 counter,
@@ -541,11 +645,7 @@ impl Parser {
             // `[...]` is an array literal: `for int i in [1, 5]` walks two
             // elements, while `for i in range [1, 5)` walks a numeric range.
             Iter::Array(self.expr(0)?, declared)
-        };
-        self.open("for", pos)?;
-        let body = self.body()?;
-        self.close(true)?;
-        Ok(StmtKind::For(name, Box::new(iter), body))
+        })
     }
 
     fn range(&mut self, ty: Option<TypeName>) -> Result<Iter> {
@@ -707,11 +807,11 @@ impl Parser {
         self.word_at(0).is_some_and(|w| !KEYWORDS.contains(&w))
             && (self.word_at(self.type_path_width()).is_some_and(|w| !KEYWORDS.contains(&w))
                 || self
-                    .after_generic()
-                    .is_some_and(|n| self.word_at(n).is_some()))
+                    .after_type_brackets()
+                    .is_some_and(|n| self.word_at(n).is_some_and(|word| !KEYWORDS.contains(&word))))
     }
 
-    fn after_generic(&self) -> Option<usize> {
+    fn after_type_brackets(&self) -> Option<usize> {
         let path = self.type_path_width();
         if self.look(path) != &Token::Symbol("[") {
             return None;
@@ -722,8 +822,9 @@ impl Parser {
                 Token::Symbol("[") => depth += 1,
                 Token::Symbol("]") => {
                     depth -= 1;
-                    if depth == 0 {
-                        return Some(n + path + 1);
+                    let after = n + path + 1;
+                    if depth == 0 && self.look(after) != &Token::Symbol("[") {
+                        return Some(after);
                     }
                 }
                 Token::Line | Token::Eof => return None,
@@ -754,12 +855,12 @@ impl Parser {
         if offset == start {
             return false;
         }
-        if self.look(offset) == &Token::Symbol("[") {
-            offset += if matches!(self.look(offset + 1), Token::Num(_)) {
-                3
-            } else {
-                2
-            };
+        while self.look(offset) == &Token::Symbol("[") {
+            offset += 1 + usize::from(matches!(self.look(offset + 1), Token::Num(_)));
+            if self.look(offset) != &Token::Symbol("]") {
+                return false;
+            }
+            offset += 1;
         }
         self.word_at(offset).is_some_and(|w| !KEYWORDS.contains(&w))
     }
@@ -816,7 +917,7 @@ impl Parser {
             name,
             args,
             pointers,
-            array: self.array_suffix()?,
+            dimensions: self.array_dimensions()?,
         })
     }
 
@@ -830,16 +931,17 @@ impl Parser {
         Err(Error::new(at.pos, "expected a nonnegative decimal integer"))
     }
 
-    fn array_suffix(&mut self) -> Result<Option<Option<usize>>> {
-        if !self.eat("[") {
-            return Ok(None);
+    fn array_dimensions(&mut self) -> Result<Vec<Option<usize>>> {
+        let mut dimensions = vec![];
+        while self.eat("[") {
+            if self.eat("]") {
+                dimensions.push(None);
+            } else {
+                dimensions.push(Some(self.small_number()? as usize));
+                self.need("]")?;
+            }
         }
-        if self.eat("]") {
-            return Ok(Some(None));
-        }
-        let size = self.small_number()? as usize;
-        self.need("]")?;
-        Ok(Some(Some(size)))
+        Ok(dimensions)
     }
 
     fn declaration(&mut self) -> Result<Decl> {
@@ -850,16 +952,16 @@ impl Parser {
                 && self.word_at(0).is_some()
                 && (self.pointer_before_name(self.type_path_width())
                     || self
-                        .after_generic()
+                        .after_type_brackets()
                         .is_some_and(|n| self.pointer_before_name(n)))
         {
             Some(self.ty()?)
         } else {
             None
         };
-        let mut targets = vec![(self.name()?, self.array_suffix()?)];
+        let mut targets = vec![(self.name()?, self.array_dimensions()?)];
         while self.eat(",") {
-            targets.push((self.name()?, self.array_suffix()?));
+            targets.push((self.name()?, self.array_dimensions()?));
         }
         let value = if self.eat("=") {
             Some(self.expr(0)?)
@@ -933,7 +1035,7 @@ impl Parser {
             if args.len() < 2 {
                 return self.error("a multi-value return type needs at least two types");
             }
-            Some(TypeName { name: String::new(), args, pointers: 0, array: None })
+            Some(TypeName { name: String::new(), args, pointers: 0, dimensions: vec![] })
         } else if self.word_at(0).is_some() {
             let ty = self.ty()?;
             if method && self.symbol("(") && ty.pointers > 0 {
@@ -986,16 +1088,13 @@ impl Parser {
                     Some(self.ty()?)
                 };
                 let name = self.name()?;
-                if let Some(size) = self.array_suffix()? {
+                let mut dimensions = self.array_dimensions()?;
+                if !dimensions.is_empty() {
                     let spec = ty
                         .as_mut()
                         .ok_or_else(|| Error::new(pos, "self cannot be an array parameter"))?;
-                    if spec.array.replace(size).is_some() {
-                        return Err(Error::new(
-                            pos,
-                            "array size is already specified in the parameter type",
-                        ));
-                    }
+                    dimensions.append(&mut spec.dimensions);
+                    spec.dimensions = dimensions;
                 }
                 let default = if self.eat("=") {
                     if ty.is_none() {
@@ -1052,7 +1151,7 @@ impl Parser {
         })
     }
 
-    fn simple(&mut self) -> Result<StmtKind> {
+    fn simple(&mut self, allow_return: bool) -> Result<StmtKind> {
         let expr = self.expr(0)?;
         if let Token::Symbol(
             op @ ("=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<="
@@ -1069,8 +1168,8 @@ impl Parser {
             return Ok(StmtKind::Assign(expr, op.to_owned(), rhs));
         }
         Ok(match expr.kind {
-            ExprKind::Group(inner) => StmtKind::Return(Some(*inner)),
-            ExprKind::Multi(ref elements) if elements.is_empty() => {
+            ExprKind::Group(inner) if allow_return => StmtKind::Return(Some(*inner)),
+            ExprKind::Multi(ref elements) if allow_return && elements.is_empty() => {
                 StmtKind::Return(None)
             }
             _ => StmtKind::Expr(expr),
@@ -1296,7 +1395,7 @@ impl Parser {
             let start = self.next;
             let pos = self.at().pos;
             if let Ok(ty) = self.ty()
-                && (ty.pointers != 0 || ty.array.is_some() || !ty.args.is_empty())
+                && (ty.pointers != 0 || !ty.dimensions.is_empty() || !ty.args.is_empty())
             {
                 self.lines();
                 if self.symbol(")") || self.symbol(",") {

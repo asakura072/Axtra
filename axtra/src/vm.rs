@@ -101,7 +101,6 @@ impl Program {
                 frame.next += 1;
                 match instruction {
                     Instr::Set(slot, arg) => self.store(frame, *slot, self.load(frame, *arg)),
-                    Instr::Collect => axrt::ax_collect(),
                     Instr::Op {
                         target,
                         op,

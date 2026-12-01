@@ -323,7 +323,6 @@ fn validate(functions: &[Function], types: &[TypeEntry]) -> bool {
             for instruction in &block.instructions {
                 let valid = match instruction {
                     Instr::Set(target, value) => slot(*target) && arg(*value),
-                    Instr::Collect => true,
                     Instr::Call {
                         target,
                         fun,
@@ -425,7 +424,7 @@ variants!(End {
 });
 variants!(Instr {
     0 Op { target, op, ty, args, text, catch }, 1 Call { target, fun, args, catch },
-    2 Set(target, value), 3 Collect
+    2 Set(target, value)
 });
 variants!(TypeEntry { 0 Array { element, length }, 1 Record { name, fields } });
 

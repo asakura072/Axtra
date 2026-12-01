@@ -47,12 +47,6 @@ impl ParsedArgs {
     pub(super) fn is_empty(&self) -> bool {
         self.empty
     }
-
-    pub(super) fn handles(&self) -> impl Iterator<Item = Handle> + '_ {
-        self.fields
-            .iter()
-            .flat_map(|field| [field.provided, field.default])
-    }
 }
 
 struct Field {

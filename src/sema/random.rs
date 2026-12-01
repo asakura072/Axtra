@@ -413,7 +413,7 @@ fn constant_seed_literal(e: &Expr, negative: bool) -> Option<(&str, u32, bool)> 
         E::Cast(inner, ty)
             if ty.name == "Integer"
                 && ty.pointers == 0
-                && ty.array.is_none()
+                && ty.dimensions.is_empty()
                 && ty.args.is_empty() =>
         {
             constant_seed_literal(inner, negative)

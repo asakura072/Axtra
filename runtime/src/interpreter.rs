@@ -28,8 +28,13 @@ macro_rules! dispatch_entries {
         pub fn execute(op: u32, [a, b, c]: [u64; 3], text: &str) -> u64 {
             match op {
                 $($op => $entry(a, b, c, text.as_ptr(), text.len() as u64),)*
-                _ => system::execute(op, [a, b, c], text)
-                    .unwrap_or_else(|| fault(format!("unknown interpreter operation {op}"))),
+                _ => {
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    if let Some(value) = system::execute(op, [a, b, c], text) {
+                        return value;
+                    }
+                    fault(format!("unknown interpreter operation {op}"))
+                }
             }
         }
     };

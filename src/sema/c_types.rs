@@ -75,7 +75,7 @@ impl Compiler {
                 if spec.name == "c_void"
                     && spec.args.is_empty()
                     && spec.pointers == 0
-                    && spec.array.is_none() =>
+                    && spec.dimensions.is_empty() =>
             {
                 Ok(Ty::Void)
             }

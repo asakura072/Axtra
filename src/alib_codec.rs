@@ -280,7 +280,7 @@ record!(TypeName {
     name,
     args,
     pointers,
-    array
+    dimensions
 });
 record!(Expr { pos, kind });
 record!(Comprehension {
@@ -314,7 +314,7 @@ record!(Field {
     opt,
     ty,
     name,
-    array
+    dimensions
 });
 record!(Function {
     pos,
@@ -363,4 +363,6 @@ variants!(StmtKind {
     15 Unsafe(body), 16 Return(value), 17 Function(function), 18 Structure(name, fields),
     19 Impl(ty, methods), 20 Precision(digits, mode), 21 TParam(name),
     22 Enum(name, ty, values), 23 Use(paths), 24 Macro(name, args, body),
+    25 JumpBlock(name, body),
+    26 ThreePartFor { init, cond, next, body },
 });

@@ -205,7 +205,6 @@ pub enum Instr {
         catch: BlockId,
     },
     Set(Slot, Arg),
-    Collect,
 }
 
 impl Instr {
@@ -221,7 +220,6 @@ impl Instr {
             Self::Op { target, .. } | Self::Call { target, .. } | Self::Set(target, _) => {
                 Some(*target)
             }
-            Self::Collect => None,
         }
     }
 
@@ -230,7 +228,6 @@ impl Instr {
             Self::Op { args, .. } => args,
             Self::Call { args, .. } => args,
             Self::Set(_, arg) => std::slice::from_ref(arg),
-            Self::Collect => &[],
         }
     }
 
@@ -732,11 +729,10 @@ impl Writer {
                         op,
                         target,
                         args,
-                        ty,
                         text,
                         catch,
+                        ..
                     } => {
-
                         let [mut a, b, c] = args.map(|arg| self.load(arg));
                         if let Some(id) = instr.worker() {
                             a = format!("ptrtoint (ptr @ax_worker{id} to i64)");
@@ -822,9 +818,6 @@ impl Writer {
                             let value = self.load(*arg);
                             self.store(*slot, &value);
                         }
-                    }
-                    Instr::Collect => {
-                        self.instruction("call void @ax_collect()");
                     }
                 }
             }
@@ -945,7 +938,6 @@ fn reachable(functions: &[Function], literal_output: RuntimeKind) -> (Vec<Vec<bo
                     pending.extend([(*callee, 0), (fun, *catch)]);
                 }
                 Instr::Set(..) => runtime = RuntimeKind::Full,
-                Instr::Collect => runtime = RuntimeKind::Full,
             }
         }
         match block.end {
@@ -1120,7 +1112,6 @@ pub(crate) fn emit_target(
          declare i64 @ax_get_addressed(i64, i64)\n\
          declare void @ax_leave_addressed(i64)\n\
          declare void @ax_set(i64, i64, i64)\n\
-         declare void @ax_collect()\n\
          declare i32 @ax_truth(i64)\n\
          declare i32 @ax_pending()\n\
          declare i32 @ax_matches(ptr, i64)\n\
@@ -1500,17 +1491,5 @@ assert(contains("123", digit * any))
         assert!(ir.contains("@ax_format_fixed_array("));
         assert!(!ir.contains("@ax_array_set("));
         assert!(!ir.contains("@ax_format("));
-    }
-
-    #[test]
-    fn collection_is_only_emitted_for_an_explicit_call() {
-        let source = "var int n = 0\nwhile n < 3\n    n += 1\nend while\nprintln(\"{n}\")";
-        assert!(!generated(source).contains("call void @ax_collect("));
-        assert_eq!(
-            generated(&format!("{source}\ncollect()"))
-                .matches("call void @ax_collect(")
-                .count(),
-            1
-        );
     }
 }

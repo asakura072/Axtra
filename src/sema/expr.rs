@@ -1,5 +1,12 @@
 use super::stdlib::Constant;
 use super::*;
+
+fn ungroup(mut expr: &Expr) -> &Expr {
+    while let E::Group(inner) = &expr.kind {
+        expr = inner;
+    }
+    expr
+}
 use crate::ast::ExprKind as E;
 use crate::{parser, syntax};
 
@@ -97,76 +104,6 @@ impl Compiler {
             [Expr { kind: E::Text(text), .. }] if !text.template_only => Ok(features.contains(&text.text)),
             _ => Err(Error::new(callee.pos, "feature expects one string literal")),
         })
-    }
-
-    /// Reads a multi-step path through a native aggregate with GEPs instead of
-    /// materialising every intermediate value.
-    fn native_place_read(
-        &mut self,
-        l: &mut Lower,
-        env: &mut Scope,
-        expr: &Expr,
-    ) -> Result<Option<Value>> {
-        let mut steps: Vec<(&Expr, bool)> = vec![];
-        let mut root = expr;
-        loop {
-            match &root.kind {
-                E::Group(inner) => root = inner,
-                E::Index(inner, _) => {
-                    steps.push((root, true));
-                    root = inner;
-                }
-                E::Field(inner, _) => {
-                    steps.push((root, false));
-                    root = inner;
-                }
-                _ => break,
-            }
-        }
-        if steps.len() < 2 {
-            return Ok(None);
-        }
-        let E::Name(name) = &root.kind else {
-            return Ok(None);
-        };
-        let Some(var) = env.vars.get(name) else {
-            return Ok(None);
-        };
-        if env.names.get(name) != Some(&NameSource::Value) || !self.native_value(&var.ty) {
-            return Ok(None);
-        }
-        let slot = var.slot;
-        let mut ty = var.ty.clone();
-        let mut place = Arg::Slot(slot);
-        for (node, indexed) in steps.iter().rev() {
-            if *indexed {
-                let E::Index(inner, index) = &node.kind else {
-                    return Ok(None);
-                };
-                let _ = inner;
-                let Ty::Array(element, bound) = ty.clone() else {
-                    return Ok(None);
-                };
-                check_static_bound(index, bound)?;
-                let index = self.index_expr(l, env, index)?;
-                let next = *element;
-                let value = l.value(PLACE_INDEX, [place, index.arg, 0.into()], "", next.clone());
-                place = value.arg;
-                ty = next;
-            } else {
-                let E::Field(_, field) = &node.kind else {
-                    return Ok(None);
-                };
-                let record = type_id(&self.types, &ty);
-                let next = self.field(&ty, field, node.pos, false)?;
-                let text = format!("{record}`{field}");
-                let value = l.value(PLACE_FIELD, [place, 0.into(), 0.into()], text, next.clone());
-                place = value.arg;
-                ty = next;
-            }
-        }
-        let value = l.value(PLACE_LOAD, [place, 0.into(), 0.into()], "", ty);
-        Ok(Some(value))
     }
 
     pub(super) fn expression(
@@ -518,9 +455,16 @@ impl Compiler {
         {
             let ty = Ty::Array(if **b == ANY_T { b.clone() } else { a.clone() }, *expected);
             return Ok(if bound != expected {
-                l.value(SIZE, [val.arg, u64::MAX.into(), 0.into()], "", ty)
+                let mut converted = l.value(
+                    SIZE,
+                    [val.arg, u64::MAX.into(), u64::from(val.fresh).into()],
+                    "",
+                    ty,
+                );
+                converted.fresh = val.fresh;
+                converted
             } else {
-                Value::new(val.arg, ty)
+                Value { ty, ..val }
             });
         }
         if val.ty == NULL_T && explicit {
@@ -895,8 +839,8 @@ impl Compiler {
     }
 
     fn read_variable(&mut self, l: &mut Lower, name: &str, var: &Variable, pos: Pos) -> Result<Value> {
-        if let Some(moved_at) = var.moved {
-            return Err(moved_error(name, pos, moved_at));
+        if let Some(consumption) = var.consumed {
+            return Err(consumed_error(name, pos, consumption));
         }
         if var.maybe_uninit {
             return Err(Error::new(
@@ -1170,7 +1114,7 @@ impl Compiler {
         for arg in members {
             array = l.value(PUSH, [array.arg, arg, 0.into()], "", ty.clone());
         }
-        Ok(array)
+        Ok(Value::fresh(array.arg, array.ty))
     }
 
     pub(super) fn record(
@@ -1223,14 +1167,13 @@ impl Compiler {
                     .ok_or_else(|| Error::new(expr.pos, format!("unknown field {field}")))?;
                 if contains_parameter(&info.ty, &field_scope.parameters) {
                     let value = self.expression(l, env, expr, None)?;
-                    let data = if info.array.is_some() {
-                        let Ty::Array(elem, _) = &value.ty else {
+                    let mut data = &value.ty;
+                    for _ in &info.dimensions {
+                        let Ty::Array(elem, _) = data else {
                             return Err(Error::new(expr.pos, "expected an array field"));
                         };
-                        elem.as_ref()
-                    } else {
-                        &value.ty
-                    };
+                        data = elem;
+                    }
                     self.bind_generic(&info.ty, data, &field_scope, &mut bound, expr.pos)?;
                     evaluated.insert(field.clone(), value);
                 }
@@ -1308,15 +1251,14 @@ impl Compiler {
                 if matches!(n.as_str(), "size_of" | "align_of" | "offset_of") {
                     return self.layout_query(l, env, n, args, pos);
                 }
-                if n == "collect" {
-                    if !args.is_empty() {
-                        return Err(Error::new(pos, "collect takes no arguments"));
-                    }
-                    l.instruction(ir::Instr::Collect);
-                    return Ok(Value::void());
-                }
                 if n == "input" {
                     return self.read_input(l, env, args, expected, pos, 1);
+                }
+                if n == "len" {
+                    return self.length_call(l, env, args, pos);
+                }
+                if n == "free" {
+                    return self.free_call(l, env, args, pos);
                 }
                 self.formatted_call(l, env, n, args, pos)
             }
@@ -1370,6 +1312,65 @@ impl Compiler {
         }
     }
 
+    fn length_call(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        args: &[Expr],
+        pos: Pos,
+    ) -> Result<Value> {
+        let [arg] = args else {
+            return Err(Error::new(pos, "len expects one argument"));
+        };
+        if let E::Text(text) = &arg.kind
+            && !text.template_only
+        {
+            let count = text.text.chars().count().to_string();
+            return self.literal(l, env, INT_T, &count, arg.pos);
+        }
+        let value = self.expression(l, env, arg, None)?;
+        let op = match value.ty {
+            Ty::Array(..) => LEN,
+            STR_T => STR_LEN,
+            ANY_T => DYNAMIC_LEN,
+            ty => {
+                return Err(Error::new(
+                    arg.pos,
+                    format!("len expects an array or a string, got {}", ty.describe()),
+                ));
+            }
+        };
+        Ok(l.value(op, [value.arg, 0.into(), 0.into()], "", INT_T))
+    }
+
+    fn free_call(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        args: &[Expr],
+        pos: Pos,
+    ) -> Result<Value> {
+        let [arg] = args else {
+            return Err(Error::new(pos, "free expects one array variable"));
+        };
+        let arg = ungroup(arg);
+        let E::Name(name) = &arg.kind else {
+            return Err(Error::new(arg.pos, "free expects an array variable"));
+        };
+        let var = env.vars.get(name)
+            .filter(|_| env.names.get(name) == Some(&NameSource::Value))
+            .cloned()
+            .ok_or_else(|| Error::new(arg.pos, format!("free expects an array variable, got {name}")))?;
+        let value = self.read_variable(l, name, &var, arg.pos)?;
+        if !matches!(value.ty, Ty::Array(..)) {
+            return Err(Error::new(arg.pos, "free expects an array variable"));
+        }
+        self.consume_binding(l, env, name, Consumption::Freed(arg.pos))?;
+        let value = l.value(ARRAY_FREE, [value.arg, 0.into(), 0.into()], "", Ty::Void);
+        l.set(var.slot, 0.into());
+        Ok(value)
+    }
+
     pub(super) fn user_call(
         &mut self,
         l: &mut Lower,
@@ -1403,11 +1404,12 @@ impl Compiler {
             let value = self.expression(l, env, e, known.as_ref())?;
             self.bind_generic(spec, &value.ty, &def.scope, &mut outer.concrete, e.pos)?;
             let ty = self.resolve_type(spec, &outer, e.pos, true)?;
-            let value = self.convert(l, env, value, &ty, e.pos, false)?;
-            if param.moved {
-                self.move_source(l, env, e)?;
-            }
-            values[index] = Some(value);
+            let value = if param.moved {
+                self.move_value(l, env, e, value)?
+            } else {
+                value
+            };
+            values[index] = Some(self.convert(l, env, value, &ty, e.pos, false)?);
         }
 
         let mut types = Vec::with_capacity(params.len());
@@ -1427,6 +1429,7 @@ impl Compiler {
             } else {
                 receiver.clone().ok_or_else(|| Error::new(pos, format!("{} expects an instance", def.syntax.name)))?
             };
+            let value = if param.moved { self.own(l, value) } else { value };
             arguments.push(value.arg);
             types.push(value.ty.clone());
             outer.names.insert(param.name.clone(), NameSource::Value);
@@ -1473,34 +1476,68 @@ impl Compiler {
         result
     }
 
-    pub(super) fn move_source(&mut self, l: &mut Lower, env: &mut Scope, e: &Expr) -> Result<()> {
+    pub(super) fn move_value(
+        &mut self,
+        l: &mut Lower,
+        env: &mut Scope,
+        e: &Expr,
+        mut value: Value,
+    ) -> Result<Value> {
+        let e = ungroup(e);
         match &e.kind {
-            E::Group(e) => self.move_source(l, env, e),
             E::Name(name) => {
-                let var = env.vars.get_mut(name).ok_or_else(|| {
-                    Error::new(e.pos, "move requires a local variable or a temporary")
-                })?;
-                if var.moved.is_some() || var.binding == Binding::Fin {
-                    return Err(Error::new(e.pos, format!("cannot move {name}")));
+                let slot = self.consume_binding(l, env, name, Consumption::Moved(e.pos))?;
+                if matches!(value.arg, Arg::Slot(source) if source == slot) {
+                    let snapshot = l.temp();
+                    l.set(snapshot, value.arg);
+                    value.arg = snapshot.into();
+                    value.fresh = true;
                 }
-                if var.slot.global {
-                    if !l.entry {
-                        return Err(Error::new(e.pos, "move a file-level binding at file scope"));
-                    }
-                    if !l.probe {
-                        self.global_moves.push((var.slot, e.pos));
-                    }
-                }
-                var.moved = Some(e.pos);
-                l.set(var.slot, 0.into());
-                Ok(())
+                l.set(slot, 0.into());
+                Ok(value)
             }
             E::Field(..) | E::Index(..) => Err(Error::new(
                 e.pos,
                 "move the whole variable instead of a field or element",
             )),
-            _ => Ok(()),
+            _ => Ok(value),
         }
+    }
+
+    fn consume_binding(
+        &mut self,
+        l: &Lower,
+        env: &mut Scope,
+        name: &str,
+        consumption: Consumption,
+    ) -> Result<Slot> {
+        let (action, pos) = match consumption {
+            Consumption::Moved(pos) => ("move", pos),
+            Consumption::Freed(pos) => ("free", pos),
+        };
+        let var = env.vars.get_mut(name).ok_or_else(|| {
+            Error::new(pos, format!("{action} requires a variable"))
+        })?;
+        if let Some(previous) = var.consumed {
+            return Err(consumed_error(name, pos, previous));
+        }
+        if var.binding == Binding::Fin {
+            return Err(Error::new(pos, format!("cannot {action} fin binding {name}")));
+        }
+        if var.borrowed_array {
+            return Err(Error::new(pos, format!("cannot {action} borrowed array parameter {name}"))
+                .help("copy the array into a local binding or declare the parameter with mv"));
+        }
+        if var.slot.global {
+            if !l.entry {
+                return Err(Error::new(pos, format!("{action} a file-level binding at file scope")));
+            }
+            if !l.probe {
+                self.global_consumptions.push((var.slot, consumption));
+            }
+        }
+        var.consumed = Some(consumption);
+        Ok(var.slot)
     }
 
     fn expand_macro(
@@ -1520,6 +1557,14 @@ impl Compiler {
         }
         let mut scope = def.scope;
         scope.unsafe_allowed = env.unsafe_allowed;
+        for (name, variable) in &mut scope.vars {
+            if let Some(current) = env.vars.get(name)
+                .filter(|current| current.slot == variable.slot)
+                .or_else(|| env.hidden.get(&variable.slot))
+            {
+                variable.consumed = current.consumed.or(variable.consumed);
+            }
+        }
         let caller = Rc::new(env.clone());
         scope.macro_args.extend(
             def.args
@@ -1530,6 +1575,19 @@ impl Compiler {
         let result = self.lower_block(l, &mut scope, &def.body, false);
         self.depth -= 1;
         result?;
+        for (name, variable) in &mut env.vars {
+            if let Some(expanded) = scope.vars.get(name)
+                .filter(|expanded| expanded.slot == variable.slot)
+                .or_else(|| scope.hidden.get(&variable.slot))
+            {
+                variable.consumed = variable.consumed.or(expanded.consumed);
+            }
+        }
+        for expanded in scope.vars.values().chain(scope.hidden.values()) {
+            if let Some(variable) = env.hidden.get_mut(&expanded.slot) {
+                variable.consumed = variable.consumed.or(expanded.consumed);
+            }
+        }
         Ok(Value::void())
     }
 
@@ -1734,7 +1792,7 @@ impl Compiler {
             }
             E::LayoutType(spec, _) => self.resolve_type(spec, env, input.pos, false)?,
             E::Name(name) if !is_value(name) => self.resolve_type(
-                &TypeName { name: name.clone(), args: vec![], pointers: 0, array: None },
+                &TypeName { name: name.clone(), args: vec![], pointers: 0, dimensions: vec![] },
                 env, input.pos, false,
             )?,
             _ => self.expression(&mut probe, &mut env.clone(), input, None)?.ty,

@@ -89,6 +89,12 @@ impl Ty {
         matches!(self.code(), INTEGER..=DECIMAL)
     }
 
+    fn with_dimensions(self, dimensions: &[Option<usize>]) -> Self {
+        dimensions.iter().rev().fold(self, |element, &size| {
+            Self::Array(Box::new(element), size)
+        })
+    }
+
     fn nominal(&self) -> Self {
         match self {
             Self::Record(n, args, _) => {
@@ -103,8 +109,19 @@ impl Ty {
     fn describe(&self) -> String {
         match self {
             Self::Scalar(n) => scalar_name(*n).into(),
-            Self::Array(elem, Some(size)) => format!("{}[{size}]", elem.describe()),
-            Self::Array(elem, None) => format!("{}[]", elem.describe()),
+            Self::Array(..) => {
+                let mut element = self;
+                let mut dimensions = String::new();
+                while let Self::Array(inner, size) = element {
+                    dimensions.push('[');
+                    if let Some(size) = size {
+                        dimensions.push_str(&size.to_string());
+                    }
+                    dimensions.push(']');
+                    element = inner;
+                }
+                format!("{}{dimensions}", element.describe())
+            }
             Self::Record(name, _, _) if name.is_empty() => "anonymous struct".into(),
             Self::Record(name, args, _) if !args.is_empty() => {
                 format!(
@@ -184,10 +201,17 @@ struct Variable {
     ty: Ty,
     declared: Rc<OnceCell<Ty>>,
     binding: Binding,
-    moved: Option<Pos>,
+    consumed: Option<Consumption>,
+    borrowed_array: bool,
     maybe_uninit: bool,
     deferred_init: bool,
     warning: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Consumption {
+    Moved(Pos),
+    Freed(Pos),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -272,7 +296,7 @@ struct Compiler {
     active: BTreeSet<usize>,
     active_defaults: BTreeSet<(usize, usize)>,
     global_access: HashMap<Slot, String>,
-    global_moves: Vec<(Slot, Pos)>,
+    global_consumptions: Vec<(Slot, Consumption)>,
     thread_entries: Vec<(usize, Pos)>,
     warnings: Vec<Warning>,
     globals: Scope,
@@ -294,13 +318,20 @@ struct LoopTarget {
     exit: BlockId,
     step: BlockId,
     breaks: Vec<Scope>,
+    continues: Vec<Scope>,
 }
 
 #[derive(Clone)]
 struct LabelTarget {
     pos: Pos,
     block: BlockId,
-    incoming: Vec<Scope>,
+    // The incoming states are consumed when lowering reaches this target.
+    incoming: Option<Vec<Scope>>,
+}
+
+struct LabelScope {
+    targets: HashMap<String, LabelTarget>,
+    declared: HashMap<String, Pos>,
 }
 
 /// Maps a language type to the IR type table. Scalars keep their ABI code,
@@ -339,7 +370,7 @@ struct Lower {
     current: BlockId,
     fault: BlockId,
     loops: Vec<LoopTarget>,
-    labels: Vec<HashMap<String, LabelTarget>>,
+    labels: Vec<LabelScope>,
     result: Ty,
     return_shapes: Vec<Ty>,
     entry: bool,
@@ -566,11 +597,15 @@ fn finish(mut c: Compiler, entry: ir::Function) -> Result<(Vec<ir::Function>, ir
         c.materialize(&job)?;
         cursor += 1;
     }
-    for (slot, pos) in &c.global_moves {
+    for (slot, consumption) in &c.global_consumptions {
         if let Some(name) = c.global_access.get(slot) {
+            let (action, pos) = match *consumption {
+                Consumption::Moved(pos) => ("move", pos),
+                Consumption::Freed(pos) => ("free", pos),
+            };
             return Err(Error::new(
-                *pos,
-                format!("cannot move {name} because a function accesses it"),
+                pos,
+                format!("cannot {action} {name} because a function accesses it"),
             ));
         }
     }
@@ -616,17 +651,25 @@ fn type_name(name: &str) -> bool {
 }
 
 fn builtin(name: &str) -> bool {
-    matches!(name, "print" | "println" | "input" | "collect" | "size_of" | "align_of" | "offset_of")
+    matches!(
+        name,
+        "print" | "println" | "input" | "len" | "free" | "size_of" | "align_of" | "offset_of"
+    )
 }
 
 impl Compiler {
-    fn warning(&mut self, pos: Pos, message: impl Into<String>, used: bool) -> usize {
+    fn warning(&mut self, error: Error, used: bool) -> usize {
         let id = self.warnings.len();
-        self.warnings.push(Warning {
-            error: Error::new(pos, message),
-            used,
-        });
+        self.warnings.push(Warning { error, used });
         id
+    }
+
+    fn binding_warning(&mut self, pos: Pos, name: &str, kind: &str, exempt: bool) -> usize {
+        self.warning(
+            Error::new(pos, format!("unused {kind} {name}"))
+                .help(format!("if this is intentional, rename it to _{name}")),
+            exempt || name.starts_with('_'),
+        )
     }
 
     fn binding_name(&self, name: &str, env: &Scope, pos: Pos) -> Result<()> {
@@ -656,13 +699,11 @@ impl Compiler {
         if spec.name.is_empty() {
             return Ok(Ty::Multi(spec.args.iter().map(|ty| self.resolve_type(ty, scope, pos, infer)).collect::<Result<_>>()?));
         }
-        if let Some(size) = spec.array {
+        if !spec.dimensions.is_empty() {
             let mut elem = spec.clone();
-            elem.array = None;
-            return Ok(Ty::Array(
-                Box::new(self.resolve_type(&elem, scope, pos, infer)?),
-                size,
-            ));
+            elem.dimensions.clear();
+            let element = self.resolve_type(&elem, scope, pos, infer)?;
+            return Ok(element.with_dimensions(&spec.dimensions));
         }
         if spec.pointers > 0 {
             let mut base = spec.clone();
@@ -777,11 +818,8 @@ impl Compiler {
         spec.fields
             .iter()
             .map(|f| {
-                let mut ty = self.resolve_type(&f.ty, &field_scope, f.pos, false)?;
-                if let Some(n) = f.array {
-                    ty = Ty::Array(Box::new(ty), n);
-                }
-                Ok((f.name.clone(), ty, f.opt))
+                let ty = self.resolve_type(&f.ty, &field_scope, f.pos, false)?;
+                Ok((f.name.clone(), ty.with_dimensions(&f.dimensions), f.opt))
             })
             .collect()
     }
@@ -824,18 +862,24 @@ impl Compiler {
         bindings: &mut BTreeMap<String, Ty>,
         pos: Pos,
     ) -> Result<()> {
-        if let Some(size) = spec.array {
-            if let Ty::Array(elem, actual_size) = actual
-                && (size.is_none() || size == *actual_size)
-            {
-                let mut spec = spec.clone();
-                spec.array = None;
-                return self.bind_generic(&spec, elem, scope, bindings, pos);
+        if !spec.dimensions.is_empty() {
+            let mut element = actual;
+            for &size in &spec.dimensions {
+                match element {
+                    Ty::Array(inner, actual_size) if size.is_none() || size == *actual_size => {
+                        element = inner;
+                    }
+                    _ => {
+                        return Err(Error::new(
+                            pos,
+                            format!("{} does not match an array parameter", actual.describe()),
+                        ));
+                    }
+                }
             }
-            return Err(Error::new(
-                pos,
-                format!("{} does not match an array parameter", actual.describe()),
-            ));
+            let mut spec = spec.clone();
+            spec.dimensions.clear();
+            return self.bind_generic(&spec, element, scope, bindings, pos);
         }
         if spec.pointers > 0 && contains_parameter(spec, &scope.parameters) {
             let mut base = spec.clone();
@@ -1097,11 +1141,7 @@ impl Compiler {
             let slot = l.temp();
             l.function.args.push(slot);
             l.function.arg_types.push(type_id(&self.types, &ty));
-            let warning = self.warning(
-                p.pos,
-                format!("unused parameter {}", p.name),
-                p.name.starts_with('_') || p.name == "self",
-            );
+            let warning = self.binding_warning(p.pos, &p.name, "parameter", p.name == "self");
             env.names.insert(p.name.clone(), NameSource::Value);
             env.vars.insert(
                 p.name.clone(),
@@ -1110,7 +1150,8 @@ impl Compiler {
                     declared: Rc::new(OnceCell::from(ty.nominal())),
                     ty: ty.clone(),
                     binding: p.binding,
-                    moved: None,
+                    consumed: None,
+                    borrowed_array: !p.moved && matches!(ty, Ty::Array(..)),
                     maybe_uninit: false,
                     deferred_init: false,
                     warning,
@@ -1164,29 +1205,33 @@ fn merge_scope(original: &mut Scope, branches: &[Scope]) {
                 .filter(|v| v.slot == variable.slot)
                 .or_else(|| scope.hidden.get(&variable.slot))
             {
-                (&v.ty, v.moved, v.maybe_uninit)
+                (&v.ty, v.consumed, v.maybe_uninit)
             } else {
-                (&variable.ty, variable.moved, true)
+                (&variable.ty, variable.consumed, true)
             }
         });
-        if let Some((ty, moved, uninit)) = states.next() {
+        if let Some((ty, consumed, uninit)) = states.next() {
             let mut merged = ty.clone();
-            let mut any_move = moved;
+            let mut any_consumption = consumed;
             let mut maybe_uninit = uninit;
-            for (ty, moved, uninit) in states {
+            for (ty, consumed, uninit) in states {
                 merged = merge_type(&merged, ty);
-                any_move = any_move.or(moved);
+                any_consumption = any_consumption.or(consumed);
                 maybe_uninit |= uninit;
             }
             variable.ty = merged;
-            variable.moved = any_move;
+            variable.consumed = any_consumption;
             variable.maybe_uninit = maybe_uninit;
         }
     }
 }
 
-fn moved_error(name: &str, use_at: Pos, moved_at: Pos) -> Error {
-    Error::new(use_at, format!("{name} was moved"))
-        .related(moved_at, "ownership moved here")
+fn consumed_error(name: &str, use_at: Pos, consumption: Consumption) -> Error {
+    let (action, at, note) = match consumption {
+        Consumption::Moved(at) => ("moved", at, "ownership moved here"),
+        Consumption::Freed(at) => ("freed", at, "array freed here"),
+    };
+    Error::new(use_at, format!("{name} was {action}"))
+        .related(at, note)
         .help("copy the value if the original binding is needed later")
 }

@@ -5,7 +5,7 @@ pub struct TypeName {
     pub name: String,
     pub args: Vec<TypeName>,
     pub pointers: usize,
-    pub array: Option<Option<usize>>,
+    pub dimensions: Vec<Option<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,7 +60,7 @@ pub struct Decl {
     pub binding: Binding,
     pub moved: bool,
     pub ty: Option<TypeName>,
-    pub targets: Vec<(String, Option<Option<usize>>)>,
+    pub targets: Vec<(String, Vec<Option<usize>>)>,
     pub value: Option<Expr>,
 }
 
@@ -80,7 +80,7 @@ pub struct Field {
     pub opt: bool,
     pub ty: TypeName,
     pub name: String,
-    pub array: Option<Option<usize>>,
+    pub dimensions: Vec<Option<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -184,12 +184,19 @@ pub enum StmtKind {
     If(Vec<(Expr, Vec<Stmt>)>, Vec<Stmt>),
     While(Expr, Vec<Stmt>),
     For(String, Box<Iter>, Vec<Stmt>),
+    ThreePartFor {
+        init: Box<Stmt>,
+        cond: Expr,
+        next: Box<Stmt>,
+        body: Vec<Stmt>,
+    },
     Loop(Vec<Stmt>),
     Switch(Expr, Vec<(Vec<Expr>, Vec<Stmt>)>),
     Break(Option<String>),
     Skip(Option<String>),
     Goto(String),
     Label(String),
+    JumpBlock(String, Vec<Stmt>),
     Try(Vec<Stmt>, Vec<ExceptionHandler>),
     Unsafe(Vec<Stmt>),
     Return(Option<Expr>),

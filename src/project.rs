@@ -637,12 +637,20 @@ fn collect_imports(
                 inner.insert(counter.clone(), None);
                 walk(body, &mut inner);
             }
+            ThreePartFor { init, next, body, .. } => {
+                let mut inner = names.clone();
+                walk(std::slice::from_ref(init.as_ref()), &mut inner);
+                walk(std::slice::from_ref(next.as_ref()), &mut inner.clone());
+                walk(body, &mut inner);
+            }
             Macro(_, args, body) => {
                 let mut inner = names.clone();
                 inner.extend(args.iter().cloned().map(|name| (name, None)));
                 walk(body, &mut inner);
             }
-            While(_, body) | Loop(body) | Unsafe(body) => walk(body, &mut names.clone()),
+            While(_, body) | Loop(body) | Unsafe(body) | JumpBlock(_, body) => {
+                walk(body, &mut names.clone());
+            }
             If(arms, fallback) => {
                 let mut otherwise: &[Stmt] = fallback;
                 for (condition, body) in arms {
