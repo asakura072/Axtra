@@ -10,10 +10,13 @@ use zlib_rs::{
     DeflateConfig, InflateConfig, ReturnCode, compress_bound, compress_slice, decompress_slice,
 };
 
-const BYTECODE: &[u8] = b"AXBC\x01";
-const ARCHIVE: &[u8] = b"AXZP\x02";
+const BYTECODE: &[u8] = b"AXBC\x02";
+const ARCHIVE: &[u8] = b"AXZP\x03";
+const LEGACY_BYTECODE: &[u8] = b"AXBC\x01";
+const LEGACY_ARCHIVE: &[u8] = b"AXZP\x02";
 const MEMBER: &[u8] = b"AXBM\x01";
-const SCHEMA: &[u8] = env!("AXC_BYTECODE_SCHEMA").as_bytes();
+// Preserve the existing VM ABI for unchanged instruction encodings and semantics.
+const SCHEMA: &[u8] = b"76b5df9c7223e776";
 const MAX_SIZE: usize = 128 * 1024 * 1024;
 const MAX_ARCHIVE: usize = MAX_SIZE + 8 * 1024 * 1024;
 const MAX_SLOTS: usize = 1024 * 1024;
@@ -27,7 +30,6 @@ pub enum Format {
 
 pub fn write(
     path: &Path,
-    target: &str,
     functions: &[Function],
     types: &TypeTable,
     format: Format,
@@ -39,8 +41,8 @@ pub fn write(
         return Err("native library interfaces cannot be written to interpreted bytecode".into());
     }
     let output = match format {
-        Format::Bytecode => encode(target, functions, types)?,
-        Format::Archive => pack(target, functions, types)?,
+        Format::Bytecode => encode(functions, types)?,
+        Format::Archive => pack(functions, types)?,
     };
     crate::alib::store(path, &output).map_err(|error| format!("{}: {error}", path.display()))
 }
@@ -59,10 +61,9 @@ pub fn read(path: &Path, target: &str, format: Format) -> Result<Program, String
     }
 }
 
-fn encode(target: &str, functions: &[Function], types: &TypeTable) -> Result<Vec<u8>, String> {
+fn encode(functions: &[Function], types: &TypeTable) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::from(BYTECODE);
     bytes.extend_from_slice(SCHEMA);
-    target.to_owned().write(&mut bytes);
     write_list(types.entries(), &mut bytes);
     write_list(functions, &mut bytes);
     let crc = zlib_rs::crc32::crc32(0, &bytes);
@@ -78,30 +79,40 @@ fn decode(input: &[u8], target: &str) -> Result<Program, String> {
     let (payload, crc) = input
         .split_at_checked(input.len().checked_sub(4).ok_or_else(invalid)?)
         .ok_or_else(invalid)?;
-    let payload_data = payload
-        .strip_prefix(BYTECODE)
-        .ok_or_else(invalid)?
-        .strip_prefix(SCHEMA)
-        .ok_or("bytecode uses a different Axtra VM ABI")?;
     if input.len() > MAX_SIZE || crc != zlib_rs::crc32::crc32(0, payload).to_le_bytes() {
         return Err("bytecode checksum or size is invalid".into());
     }
-    let mut reader = Reader::new(payload_data, 0);
-    let built_for = String::read(&mut reader).ok_or_else(invalid)?;
-    if built_for != target {
-        return Err(format!(
-            "bytecode was generated for {built_for}, but this interpreter targets {target}"
-        ));
-    }
+    let mut reader = read_header(payload, BYTECODE, LEGACY_BYTECODE, "bytecode")?;
     let entries = Vec::<TypeEntry>::read(&mut reader).ok_or_else(invalid)?;
     let functions = Vec::<Function>::read(&mut reader).ok_or_else(invalid)?;
     if !reader.finished() {
         return Err(invalid());
     }
-    link(functions, entries)
+    link(functions, entries, target)
 }
 
-fn link(functions: Vec<Function>, entries: Vec<TypeEntry>) -> Result<Program, String> {
+fn read_header<'a>(
+    payload: &'a [u8],
+    current: &[u8],
+    legacy: &[u8],
+    kind: &str,
+) -> Result<Reader<'a>, String> {
+    let invalid = || format!("invalid Axtra {kind}");
+    let (body, has_legacy_target) = if let Some(body) = payload.strip_prefix(current) {
+        (body, false)
+    } else {
+        (payload.strip_prefix(legacy).ok_or_else(invalid)?, true)
+    };
+    let body = body.strip_prefix(SCHEMA)
+        .ok_or_else(|| format!("{kind} uses a different Axtra VM ABI"))?;
+    let mut reader = Reader::new(body, 0);
+    if has_legacy_target {
+        reader.blob().ok_or_else(invalid)?;
+    }
+    Ok(reader)
+}
+
+fn link(functions: Vec<Function>, entries: Vec<TypeEntry>, target: &str) -> Result<Program, String> {
     let invalid = || "invalid Axtra bytecode".to_string();
     if !validate(&functions, &entries) {
         return Err(invalid());
@@ -111,6 +122,9 @@ fn link(functions: Vec<Function>, entries: Vec<TypeEntry>) -> Result<Program, St
         if table.intern(entry) as usize != TYPE_AGGREGATE_BASE as usize + index {
             return Err(invalid());
         }
+    }
+    if let Some(name) = ir::unavailable_system_api(&functions, target) {
+        return Err(format!("system API {name} is unavailable on {target}"));
     }
     Ok((functions, table))
 }
@@ -129,7 +143,7 @@ fn member_name(key: &[String]) -> String {
     }
 }
 
-fn pack(target: &str, functions: &[Function], types: &TypeTable) -> Result<Vec<u8>, String> {
+fn pack(functions: &[Function], types: &TypeTable) -> Result<Vec<u8>, String> {
     let (entry, functions) = functions
         .split_first()
         .ok_or("archive has no entry point")?;
@@ -146,7 +160,6 @@ fn pack(target: &str, functions: &[Function], types: &TypeTable) -> Result<Vec<u
 
     let mut archive = Vec::from(ARCHIVE);
     archive.extend_from_slice(SCHEMA);
-    target.to_owned().write(&mut archive);
     write_list(types.entries(), &mut archive);
     entry.globals.write(&mut archive);
     entry.locals.write(&mut archive);
@@ -194,21 +207,10 @@ fn unpack(input: &[u8], target: &str) -> Result<Program, String> {
     let (payload, crc) = input
         .split_at_checked(input.len().checked_sub(4).ok_or_else(invalid)?)
         .ok_or_else(invalid)?;
-    let body = payload
-        .strip_prefix(ARCHIVE)
-        .ok_or_else(invalid)?
-        .strip_prefix(SCHEMA)
-        .ok_or("archive uses a different Axtra VM ABI")?;
     if crc != zlib_rs::crc32::crc32(0, payload).to_le_bytes() {
         return Err("archive checksum is invalid".into());
     }
-    let mut reader = Reader::new(body, 0);
-    let built_for = String::read(&mut reader).ok_or_else(invalid)?;
-    if built_for != target {
-        return Err(format!(
-            "archive was generated for {built_for}, but this interpreter targets {target}"
-        ));
-    }
+    let mut reader = read_header(payload, ARCHIVE, LEGACY_ARCHIVE, "archive")?;
     let entries = Vec::<TypeEntry>::read(&mut reader).ok_or_else(invalid)?;
     let mut entry = Function::new(0);
     entry.globals = usize::read(&mut reader).ok_or_else(invalid)?;
@@ -253,7 +255,7 @@ fn unpack(input: &[u8], target: &str) -> Result<Program, String> {
     }
     functions.push(entry);
     functions.sort_unstable_by_key(|function| function.id);
-    link(functions, entries)
+    link(functions, entries, target)
 }
 
 fn validate(functions: &[Function], types: &[TypeEntry]) -> bool {
@@ -431,7 +433,51 @@ variants!(TypeEntry { 0 Array { element, length }, 1 Record { name, fields } });
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{driver, parser, sema::modules};
+    use crate::{parser, sema};
+
+    const ANDROID: &str = "aarch64-linux-android";
+    const WINDOWS: &str = "x86_64-pc-windows-msvc";
+    const LINUX_32: &str = "i686-unknown-linux-gnu";
+
+    fn with_legacy_target(bytes: &[u8], magic: &[u8], target: &str) -> Vec<u8> {
+        let mut legacy = magic.to_vec();
+        legacy.extend_from_slice(SCHEMA);
+        target.to_owned().write(&mut legacy);
+        legacy.extend_from_slice(&bytes[magic.len() + SCHEMA.len()..bytes.len() - 4]);
+        let crc = zlib_rs::crc32::crc32(0, &legacy);
+        legacy.extend_from_slice(&crc.to_le_bytes());
+        legacy
+    }
+
+    #[test]
+    fn bytecode_is_portable_and_accepts_legacy_headers() {
+        let ast = parser::parse("val u64 value = 18446744073709551615\nprintln(\"{value}\")").unwrap();
+        let (functions, types, _) = sema::compile_for(&ast, 64, ANDROID).unwrap();
+        let bytes = encode(&functions, &types).unwrap();
+        let (windows_functions, windows_types, _) = sema::compile_for(&ast, 64, WINDOWS).unwrap();
+        assert_eq!(bytes, encode(&windows_functions, &windows_types).unwrap());
+        assert!(decode(&bytes, LINUX_32).is_ok());
+        let legacy = with_legacy_target(&bytes, LEGACY_BYTECODE, ANDROID);
+        assert!(decode(&legacy, WINDOWS).is_ok());
+    }
+
+    #[test]
+    fn system_api_uses_the_vm_platform() {
+        let ast = parser::parse("use posix.unistd.getpid\nprintln(\"{getpid()}\")").unwrap();
+        let (functions, types, _) = sema::compile_for(&ast, 32, LINUX_32).unwrap();
+        let bytes = encode(&functions, &types).unwrap();
+        assert!(decode(&bytes, "aarch64-apple-darwin").is_ok());
+        assert_eq!(
+            decode(&bytes, WINDOWS).err().unwrap(),
+            format!("system API getpid is unavailable on {WINDOWS}")
+        );
+
+        let ast = parser::parse(
+            "def i32 unused()\n    use posix.unistd.getpid\n    (getpid() as i32)\nend def\nprintln(\"Hi\")",
+        ).unwrap();
+        let (functions, types, _) = sema::compile_for(&ast, 32, LINUX_32).unwrap();
+        assert!(decode(&encode(&functions, &types).unwrap(), WINDOWS).is_ok());
+    }
 
     #[test]
     fn archive_has_separate_dependency_and_entry_bytecode() {
@@ -445,17 +491,19 @@ mod tests {
                 parser::parse("use sample.value\nprintln(\"{value()}\")").unwrap(),
             ),
         ];
-        let (functions, types, _) = modules::compile(
+        let (functions, types, _) = sema::modules::compile(
             &units, BTreeSet::from(["sample".into()]), BTreeSet::new(), BTreeMap::new(),
-            usize::BITS, driver::HOST, &[], true, true,
+            64, ANDROID, &[], true, true,
         ).unwrap();
-        let bytes = pack(driver::HOST, &functions, &types).unwrap();
+        let bytes = pack(&functions, &types).unwrap();
         for name in [b"dependencies/sample.axb".as_slice(), b"project.axb"] {
             assert!(bytes.windows(name.len()).any(|window| window == name));
         }
-        assert!(decode(&bytes, driver::HOST).is_err());
-        let (linked, _) = unpack(&bytes, driver::HOST).unwrap();
+        assert!(decode(&bytes, WINDOWS).is_err());
+        let (linked, _) = unpack(&bytes, WINDOWS).unwrap();
         assert_eq!(linked.len(), functions.len());
         assert_eq!(linked[0].blocks.len(), functions[0].blocks.len());
+        let legacy = with_legacy_target(&bytes, LEGACY_ARCHIVE, ANDROID);
+        assert!(unpack(&legacy, WINDOWS).is_ok());
     }
 }

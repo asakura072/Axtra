@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::abi::*;
+use crate::sema::Platform;
 use crate::system_apis::system_apis;
 
 macro_rules! declare_system_symbols {
@@ -19,6 +20,13 @@ macro_rules! declare_system_symbols {
         fn system_symbol(op: u32) -> Option<&'static str> {
             match op {
                 $($($id => Some(stringify!($adapter)),)*)*
+                _ => None,
+            }
+        }
+
+        fn system_requirement(op: u32) -> Option<(Platform, &'static str)> {
+            match op {
+                $($($id => Some((Platform::$platform, stringify!($name))),)*)*
                 _ => None,
             }
         }
@@ -954,6 +962,20 @@ fn reachable(functions: &[Function], literal_output: RuntimeKind) -> (Vec<Vec<bo
         }
     }
     (live, runtime)
+}
+
+pub(crate) fn unavailable_system_api(functions: &[Function], target: &str) -> Option<&'static str> {
+    let platform = Platform::target(target);
+    let (live, _) = reachable(functions, RuntimeKind::Full);
+    functions.iter().zip(live)
+        .flat_map(|(function, live)| function.blocks.iter().zip(live))
+        .filter(|(_, live)| *live)
+        .flat_map(|(block, _)| &block.instructions)
+        .find_map(|instruction| {
+            let Instr::Op { op, .. } = instruction else { return None };
+            let (required, name) = system_requirement(*op)?;
+            (!platform.supports(required)).then_some(name)
+        })
 }
 
 pub fn emit(

@@ -971,11 +971,11 @@ entry = "src/main.ax" # 可省略，也可以指定相对于 Axship.toml 的其�
 | `axship new hello` | 新建项目 |
 | `axship check` | 检查语法和类型 |
 | `axship build` | 用 `-O0` 构建到 `target/debug` |
-| `axship build --release` | 用 `-O3` 构建到 `target/release` |
+| `axship build --release` / `axship build -r` | 用 `-O3` 构建到 `target/release` |
 | `axship run -- <参数>` | 构建并运行本机程序，将 `--` 后的参数交给程序 |
 | `axship run --interpret -- <参数>` | 由独立的 `axtra` 解释执行项目 |
 
-`axship` 把 `Compiling`、`Checking`、`Finished` 和 `Running` 等进度写到标准错误。`Finished` 显示构建配置和耗时。`build` 默认显示构建进度。需要查看产物路径时，用 `--artifact-path`。它会在构建结束后将路径作为带 `Artifact` 标签的一行写到标准输出，也可以搭配 `--quiet`。`--quiet` 或 `-q` 隐藏进度，`--color auto|always|never` 控制颜色。
+`axship` 把 `Compiling`、`Checking`、`Finished` 和 `Running` 等进度写到标准错误。`Finished` 显示构建配置和耗时。`build` 默认显示构建进度。需要查看产物路径时，用 `--artifact-path` 或 `-a`。它会在构建结束后将路径作为带 `Artifact` 标签的一行写到标准输出，也可以搭配 `--quiet`。`--quiet` 或 `-q` 隐藏进度，`--color auto|always|never` 控制颜色。
 
 `axship` 使用外部 `axc` 检查或编译项目。查找顺序是 `AXC` 指定的路径或命令名、与 `axship` 同目录的 `axc`、`PATH` 中的 `axc`。`axship run --interpret` 按同样的顺序查找 `axtra`，可用 `AXTRA` 指定。三个工具请使用同一发行版本。编译用到的运行时归档默认从选中的 `axc` 所在目录加载。
 
@@ -1160,15 +1160,17 @@ println("{add(19, 23)}")
 ### 6.8 字节码与项目包
 
 ~~~powershell
-axtra --emit-bytecode script.ax
-axtra --bytecode script.axb
-axship pack --release
-axtra --archive target/release/my-project.axz
+axtra -e script.ax
+axtra -b script.axb
+axship pack -r
+axtra -a target/release/my-project.axz
 ~~~
 
-`--emit-bytecode` 默认在源文件旁生成 `.axb`，也可用 `-o` 选择输出。`axship pack` 将入口、本地模块和项目解析到的源码依赖分别编成 `.axb` 成员，每个成员独立压缩，存入一个 `.axz`。包内入口信息、类型表和链接编号用于恢复模块调用与初始化顺序。解释器直接执行包内字节码，运行时无需项目源码和依赖目录。
+`-e`（`--emit-bytecode`）默认在源文件旁生成 `.axb`，也可用 `-o` 选择输出。`axship pack` 将入口、本地模块和项目解析到的源码依赖分别编成 `.axb` 成员，每个成员独立压缩，存入一个 `.axz`。包内入口信息、类型表和链接编号用于恢复模块调用与初始化顺序。解释器直接执行包内字节码，运行时无需项目源码和依赖目录。
 
-运行方式由选项决定。无选项时，`axtra <文件>` 始终按源码读取。`--bytecode` 和 `--archive` 后的文件名也可使用其他后缀。文件名后可继续给程序传参。字节码与项目包记录构建目标和 VM ABI，运行时要求匹配。
+运行方式由选项决定。无选项时，`axtra <文件>` 始终按源码读取。`-b`（`--bytecode`）和 `-a`（`--archive`）后的文件名也可使用其他后缀。文件名后可继续给程序传参。
+
+`.axb` 和 `.axz` 在兼容的 Axtra VM 之间跨平台通用，文件结构无需指定构建目标。系统 API 需要运行平台提供对应接口。条件编译在生成字节码时完成，执行时沿用已经选定的分支。
 
 [返回目录](#目录)
 
@@ -1194,14 +1196,14 @@ axtra --archive target/release/my-project.axz
 ### 7.2 编译器命令
 
 ~~~text
-axc <源文件> [--output/-o <输出路径>] [--target/-t <目标>] [-O0|-O1|-O2|-O3] [--static-crt]
+axc <源文件> [--output/-o <输出路径>] [--target/-t <目标>] [-O0|-O1|-O2|-O3] [-c] [-s]
 ~~~
 
 默认用 `-O2`，无调试信息。省略 `-t` 时编译本机目标。显式指定时，使用 `rustc --print target-list` 中的 Rust 目标名，交叉链接所需的 Zig 目标名由 axc 转换。
 
 省略 `-o` 时，生成文件位于源文件同一目录。Windows 目标使用 `.exe` 后缀，WASI 使用 `.wasm`，其余目标移除原后缀。如果输出路径会覆盖源文件，axc 在源文件名后加 `.out` 和对应的目标后缀。
 
-本机 Windows MSVC 目标默认和 Rust 一样动态链接 Windows CRT。运行这类程序需要目标机器安装相应的 Visual C++ 运行库。需要把 CRT 打包进可执行文件时可用 `--static-crt`。
+本机 Windows MSVC 目标默认和 Rust 一样动态链接 Windows CRT。运行这类程序需要目标机器安装相应的 Visual C++ 运行库。用 `-s`（`--static-crt`）可把 CRT 打包进可执行文件。`-c`（`--check`）只检查语法和类型。
 
 可以用 -o 指定相对或绝对输出路径，输出目录缺失时会自动创建。Windows 目标的输出文件名如果没有 .exe 后缀（大小写均可），会追加 .exe。
 
@@ -1213,11 +1215,11 @@ axc <源文件> [--output/-o <输出路径>] [--target/-t <目标>] [-O0|-O1|-O2
 
 | axc 选项 | 接收工具 |
 | --- | --- |
-| `--driver-arg` | 本机编译用 Clang，交叉编译用 Zig 的 Clang 驱动 |
-| `--llvm-arg` | 通过驱动的 `-mllvm` 传给 LLVM |
-| `--linker-arg` | 通过驱动的 `-Xlinker` 传给目标链接器 |
-| `--opt-arg` | 在生成原生代码前运行 LLVM `opt` |
-| `--llc-arg` | 让 LLVM `llc` 生成目标文件，然后由原来的驱动链接 |
+| `-D` / `--driver-arg` | 本机编译用 Clang，交叉编译用 Zig 的 Clang 驱动 |
+| `-M` / `--llvm-arg` | 通过驱动的 `-mllvm` 传给 LLVM |
+| `-X` / `--linker-arg` | 通过驱动的 `-Xlinker` 传给目标链接器 |
+| `-P` / `--opt-arg` | 在生成原生代码前运行 LLVM `opt` |
+| `-G` / `--llc-arg` | 让 LLVM `llc` 生成目标文件，然后由原来的驱动链接 |
 
     axc hello.ax --driver-arg=-Oz --llvm-arg=-verify-machineinstrs
     axc hello.ax -O0 '--opt-arg=-passes=default<O2>' --llc-arg=-verify-machineinstrs

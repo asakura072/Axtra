@@ -30,22 +30,6 @@ fn main() {
             .hash(&mut schema);
     }
     println!("cargo:rustc-env=AXC_ALIB_SCHEMA={:016x}", schema.finish());
-    let mut bytecode = DefaultHasher::new();
-    for path in [
-        "src/bytecode.rs",
-        "src/alib_codec.rs",
-        "src/abi.rs",
-        "src/system_apis.rs",
-    ] {
-        println!("cargo:rerun-if-changed={path}");
-        std::fs::read(path)
-            .expect("could not read bytecode format source")
-            .hash(&mut bytecode);
-    }
-    println!(
-        "cargo:rustc-env=AXC_BYTECODE_SCHEMA={:016x}",
-        bytecode.finish()
-    );
 
     let targets = Command::new(&rustc)
         .args(["--print", "target-list"])

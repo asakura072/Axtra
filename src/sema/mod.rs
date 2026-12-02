@@ -17,6 +17,7 @@ use crate::abi::*;
 use crate::ast::{self, Binding, Expr, Stmt, TypeName};
 use crate::ir::{self, Arg, BlockId, End, Instr, Slot};
 use crate::syntax::{Error, Pos, Result};
+pub(crate) use system::Platform;
 
 fn bind_arguments<'a>(
     function: &str,

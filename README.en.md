@@ -971,11 +971,11 @@ The package name determines the executable name. The version is optional project
 | `axship new hello` | Create a project |
 | `axship check` | Check syntax and types |
 | `axship build` | Compile with `-O0` into `target/debug` |
-| `axship build --release` | Compile with `-O3` into `target/release` |
+| `axship build --release` / `axship build -r` | Compile with `-O3` into `target/release` |
 | `axship run -- <arguments>` | Build and run a native program, passing arguments after `--` to it |
 | `axship run --interpret -- <arguments>` | Interpret the project using the standalone `axtra` executable |
 
-`axship` writes progress such as `Compiling`, `Checking`, `Finished`, and `Running` to standard error. `Finished` reports the build profile and elapsed time. `build` shows progress by default. Use `--artifact-path` to print labeled `Artifact` lines to standard output after the build finishes. You can also pass `--quiet`. Use `--quiet` or `-q` to hide progress and `--color auto|always|never` to control colors.
+`axship` writes progress such as `Compiling`, `Checking`, `Finished`, and `Running` to standard error. `Finished` reports the build profile and elapsed time. `build` shows progress by default. Use `--artifact-path` or `-a` to print labeled `Artifact` lines to standard output after the build finishes. You can also pass `--quiet`. Use `--quiet` or `-q` to hide progress and `--color auto|always|never` to control colors.
 
 `axship` delegates checking and compilation to `axc`. It looks for an executable specified by `AXC`, then `axc` beside `axship`, then `axc` on `PATH`. `axship run --interpret` finds `axtra` the same way, with `AXTRA` as its override. Use tools from the same release. By default, `axc` looks for its runtime archives beside the selected compiler executable.
 
@@ -1160,15 +1160,17 @@ Use `[when.artifacts]` within a `[[when]]` rule to select subprojects by platfor
 ### 6.8 Bytecode and project archives
 
 ~~~powershell
-axtra --emit-bytecode script.ax
-axtra --bytecode script.axb
-axship pack --release
-axtra --archive target/release/my-project.axz
+axtra -e script.ax
+axtra -b script.axb
+axship pack -r
+axtra -a target/release/my-project.axz
 ~~~
 
-`--emit-bytecode` writes an `.axb` beside the source by default. Use `-o` to change the output path. `axship pack` compiles the entry, local modules, and resolved source dependencies to separate `.axb` members and compresses each member inside one `.axz`. The entry metadata, shared type table, and linker IDs preserve module calls and initialization order. The interpreter executes the archived bytecode without opening the source project or its dependency directories.
+`-e` (`--emit-bytecode`) writes an `.axb` beside the source by default. Use `-o` to change the output path. `axship pack` compiles the entry, local modules, and resolved source dependencies to separate `.axb` members and compresses each member inside one `.axz`. The entry metadata, shared type table, and linker IDs preserve module calls and initialization order. The interpreter executes the archived bytecode without opening the source project or its dependency directories.
 
-Execution mode comes from the option. `axtra <file>` reads source by default. `--bytecode` and `--archive` accept files with other extensions. Program arguments follow the filename. The bytecode and archive record the target and VM ABI required to run them.
+Execution mode comes from the option. `axtra <file>` reads source by default. `-b` (`--bytecode`) and `-a` (`--archive`) accept files with other extensions. Program arguments follow the filename.
+
+`.axb` and `.axz` are portable across platforms with compatible Axtra VMs and need no build target in their file structure. System API calls require support on the platform running the VM. Conditional compilation selects branches when the bytecode is generated.
 
 [Back to contents](#contents)
 
@@ -1194,14 +1196,14 @@ The interactive session retains variables and functions and displays the results
 ### 7.2 Compiler commands
 
 ~~~text
-axc <source file> [--output/-o <output path>] [--target/-t <target>] [-O0|-O1|-O2|-O3] [--static-crt]
+axc <source file> [--output/-o <output path>] [--target/-t <target>] [-O0|-O1|-O2|-O3] [-c] [-s]
 ~~~
 
 The default is `-O2` with no debug information. Without `-t`, axc builds for the host. To select a target, use its Rust name from `rustc --print target-list`. axc translates that name for Zig when cross-linking.
 
 Without `-o`, axc writes the output alongside the source. Windows targets use the `.exe` extension, WASI uses `.wasm`, and other targets remove the source extension. If the output would overwrite the source, axc appends `.out` and the target extension to the source filename.
 
-Native Windows MSVC builds dynamically link the Windows CRT by default, as Rust does. These programs require the appropriate Visual C++ runtime on the target machine. Use `--static-crt` to link the CRT into the executable.
+Native Windows MSVC builds dynamically link the Windows CRT by default, as Rust does. These programs require the appropriate Visual C++ runtime on the target machine. Use `-s` (`--static-crt`) to link the CRT into the executable. Use `-c` (`--check`) to check syntax and types.
 
 Use `-o` to specify a relative or absolute output path. axc creates missing output directories. On Windows targets, axc appends `.exe` unless the filename already has that extension, regardless of case.
 
@@ -1213,11 +1215,11 @@ Each option takes one argument and can be repeated. Both `--option=value` and `-
 
 | axc option | Destination |
 | --- | --- |
-| `--driver-arg` | Clang for native builds or Zig's Clang driver for cross-compilation |
-| `--llvm-arg` | LLVM through the driver's `-mllvm` |
-| `--linker-arg` | The target linker through the driver's `-Xlinker` |
-| `--opt-arg` | LLVM `opt`, before native code generation |
-| `--llc-arg` | LLVM `llc` to generate the object file, which the driver then links |
+| `-D` / `--driver-arg` | Clang for native builds or Zig's Clang driver for cross-compilation |
+| `-M` / `--llvm-arg` | LLVM through the driver's `-mllvm` |
+| `-X` / `--linker-arg` | The target linker through the driver's `-Xlinker` |
+| `-P` / `--opt-arg` | LLVM `opt`, before native code generation |
+| `-G` / `--llc-arg` | LLVM `llc` to generate the object file, which the driver then links |
 
     axc hello.ax --driver-arg=-Oz --llvm-arg=-verify-machineinstrs
     axc hello.ax -O0 '--opt-arg=-passes=default<O2>' --llc-arg=-verify-machineinstrs

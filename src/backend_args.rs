@@ -19,11 +19,11 @@ impl BackendArgs {
             .split_once('=')
             .map_or((arg, None), |(name, value)| (name, Some(value)));
         let (target, prefix) = match name {
-            "--driver-arg" => (&mut self.driver, None),
-            "--llvm-arg" => (&mut self.driver, Some("-mllvm")),
-            "--linker-arg" => (&mut self.driver, Some("-Xlinker")),
-            "--opt-arg" => (&mut self.optimizer, None),
-            "--llc-arg" => (&mut self.codegen, None),
+            "-D" | "--driver-arg" => (&mut self.driver, None),
+            "-M" | "--llvm-arg" => (&mut self.driver, Some("-mllvm")),
+            "-X" | "--linker-arg" => (&mut self.driver, Some("-Xlinker")),
+            "-P" | "--opt-arg" => (&mut self.optimizer, None),
+            "-G" | "--llc-arg" => (&mut self.codegen, None),
             _ => return Ok(false),
         };
         let value = attached
@@ -171,6 +171,16 @@ mod tests {
                 .unwrap()
         );
         assert!(args.parse("--llc-arg=-O3", &mut following).unwrap());
+
+        let mut short = BackendArgs::default();
+        let mut value = [OsString::from("-verify-machineinstrs")].into_iter();
+        for flag in ["-D=-Oz", "-M", "-X=/MAP:dir with spaces/file.map", "-P=-passes=verify,instcombine", "-G=-O3"] {
+            assert!(short.parse(flag, &mut value).unwrap());
+        }
+        assert_eq!(short.driver, args.driver);
+        assert_eq!(short.optimizer, args.optimizer);
+        assert_eq!(short.codegen, args.codegen);
+
         assert_eq!(
             args.driver,
             [

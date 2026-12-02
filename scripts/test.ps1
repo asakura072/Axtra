@@ -78,6 +78,10 @@ val _quiet_result = compute(1, 2)
         !$compilerWarnings.Contains('rename it to _unused_local')) {
         throw "Unexpected compiler warnings for unused bindings. Actual: $compilerWarnings"
     }
+    $shortCheck = & $Compiler $warningSource -c 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -or $shortCheck -cne $compilerWarnings) {
+        throw "Compiler -c differs from --check. Actual: $shortCheck"
+    }
     if ($Interpreter) {
         $interpreterWarnings = & $Interpreter $warningSource 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0 -or
@@ -491,6 +495,15 @@ println("{large}:{medium}:{quotient}:{half}:{huge}")
     )
     Assert-Program 'input' 'tests/input.ax' @('Age: Size for 31:  => 31, 1.25, 3.00') '31 1.25 3'
     Assert-Program 'println' 'tests/println.ax' @('first', '', 'last')
+    if ($Interpreter) {
+        $bytecode = Join-Path $directory 'println-short.axb'
+        & $Interpreter -e (Join-Path $directory 'println.ax') -o $bytecode
+        if ($LASTEXITCODE -ne 0) { throw 'Interpreter -e failed.' }
+        $bytecodeOutput = & $Interpreter -b $bytecode
+        if ($LASTEXITCODE -ne 0 -or ($bytecodeOutput -join [char]10) -cne "first$([char]10)$([char]10)last") {
+            throw "Interpreter -b produced unexpected output: $bytecodeOutput"
+        }
+    }
     Assert-Program 'format' 'tests/format.ax' @('raw {unknown_name} {{}}', '{value}=12')
     Assert-Program 'output' 'tests/output.ax' @('line 界🙂', 'AB', 'CB', 'tail')
     if ($IsWindows) {

@@ -2,7 +2,7 @@ use super::*;
 use crate::system_apis::system_apis;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Platform {
+pub(crate) enum Platform {
     Windows,
     Posix,
     Linux,
@@ -12,7 +12,7 @@ pub(super) enum Platform {
 }
 
 impl Platform {
-    pub(super) fn target(triple: &str) -> Self {
+    pub(crate) fn target(triple: &str) -> Self {
         if triple.split('-').any(|part| part.starts_with("android")) {
             return Self::Other;
         }
@@ -47,7 +47,7 @@ impl Platform {
         }
     }
 
-    fn supports(self, platform: Self) -> bool {
+    pub(crate) fn supports(self, platform: Self) -> bool {
         self == platform || platform == Self::Posix && matches!(self, Self::Linux | Self::Macos)
     }
 }

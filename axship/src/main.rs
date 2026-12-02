@@ -204,7 +204,6 @@ fn run_project(
             let output = directory.join(format!("{}.axz", entry.name));
             axc::bytecode::write(
                 &output,
-                settings.target,
                 &functions,
                 &types,
                 axc::bytecode::Format::Archive,
@@ -451,7 +450,25 @@ fn parse_options(
 ) -> Result<Option<Options>, String> {
     let mut options = Options::default();
     while let Some(arg) = args.next() {
-        let flag = arg.to_str().unwrap_or_default();
+        let flag = match arg.to_str().unwrap_or_default() {
+            "-m" => "--manifest-path",
+            "-w" => "--workspace",
+            "-P" => "--profile",
+            "-r" => "--release",
+            "-a" => "--artifact-path",
+            "-C" => "--color",
+            "-s" => "--static-crt",
+            "-S" => "--no-static-crt",
+            "-i" => "--interpret",
+            "-A" => "--all-features",
+            "-N" => "--no-default-features",
+            "-b" => "--bin",
+            "-e" => "--example",
+            "-T" => "--test",
+            "-B" => "--bench",
+            "-l" => "--lib",
+            flag => flag,
+        };
         match flag {
             "-h" | "--help" => {
                 help();
@@ -486,8 +503,8 @@ fn parse_options(
             }
             "--quiet" | "-q" => options.progress.quiet = true,
             "--color" => options.progress.color = Color::parse(&text_value(flag, &mut args)?)?,
-            flag if flag.starts_with("--color=") => {
-                options.progress.color = Color::parse(&flag[8..])?
+            flag if flag.starts_with("--color=") || flag.starts_with("-C=") => {
+                options.progress.color = Color::parse(flag.split_once('=').unwrap().1)?
             }
             "--static-crt" | "--no-static-crt"
                 if !matches!(action, Action::Check | Action::Pack) =>
@@ -576,35 +593,37 @@ fn help() {
     println!(
         "Usage: axship <new|check|build|pack|run|test|bench|metadata> [options]\n\
          \n\
-           new <path>                  Create Axship.toml and src/main.ax\n\
-           check                       Check syntax and types without linking\n\
-           build                       Compile project targets\n\
-           pack                        Package a project and its dependencies as VM bytecode (.axz)\n\
-           run [-- <arguments>...]     Build and execute a binary or example\n\
-           test                        Build and run test programs\n\
-           bench                       Build and run benchmark programs\n\
-           metadata                    Print the project manifest\n\
+           new <path>                      Create Axship.toml and src/main.ax\n\
+           check                           Check syntax and types without linking\n\
+           build                           Compile project targets\n\
+           pack                            Package a project and its dependencies as VM bytecode (.axz)\n\
+           run [-- <arguments>...]         Build and execute a binary or example\n\
+           test                            Build and run test programs\n\
+           bench                           Build and run benchmark programs\n\
+           metadata                        Print the project manifest\n\
          \n\
-           --manifest-path <path>      Select Axship.toml\n\
-           --target, -t <target>       Select a Rust target name\n\
-           --package, -p <name>        Select a workspace package\n\
-           --workspace                 Select all workspace packages\n\
-           --profile <name>            Select a build profile\n\
-           --release                   Use the release profile\n\
-           --bin, --example <name>     Select a binary or example\n\
-           --test, --bench <name>      Select a test or benchmark\n\
-           --lib                       Select the library target\n\
-           --features, -F <names>      Enable comma-separated features\n\
-           --all-features              Enable every declared feature\n\
-           --no-default-features       Skip the default feature group\n\
-           --static-crt                Bundle the CRT in native Windows MSVC builds\n\
-           --no-static-crt             Use dynamic CRT linkage\n\
-           --interpret                 Run the selected project target with axtra\n\
-           -q, --quiet                 Hide progress messages\n\
-           --color <mode>              Color mode (auto, always, never)\n\
-           --artifact-path             Show labeled artifact paths after a successful build\n\
-           -h, --help                  Show help\n\
-           -V, --version               Show the version\n\
+           -m, --manifest-path <path>    Select Axship.toml\n\
+           -t, --target <target>         Select a Rust target name\n\
+           -p, --package <name>          Select a workspace package\n\
+           -w, --workspace               Select all workspace packages\n\
+           -P, --profile <name>          Select a build profile\n\
+           -r, --release                 Use the release profile\n\
+           -b, --bin <name>              Select a binary\n\
+           -e, --example <name>          Select an example\n\
+           -T, --test <name>             Select a test\n\
+           -B, --bench <name>            Select a benchmark\n\
+           -l, --lib                     Select the library target\n\
+           -F, --features <names>        Enable comma-separated features\n\
+           -A, --all-features            Enable every declared feature\n\
+           -N, --no-default-features     Skip the default feature group\n\
+           -s, --static-crt              Bundle the CRT in native Windows MSVC builds\n\
+           -S, --no-static-crt           Use dynamic CRT linkage\n\
+           -i, --interpret               Run the selected project target with axtra\n\
+           -q, --quiet                   Hide progress messages\n\
+           -C, --color <mode>            Color mode (auto, always, never)\n\
+           -a, --artifact-path           Show labeled artifact paths after a successful build\n\
+           -h, --help                    Show help\n\
+           -V, --version                 Show the version\n\
          \n\
          AXC and AXTRA override the tool executables. Otherwise axship searches its own directory and PATH."
     );

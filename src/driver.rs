@@ -45,17 +45,22 @@ fn run_cli() -> Result<(), String> {
         match flag {
             "--help" | "-h" => {
                 println!(
-                    "Usage: axc <source> [--check] [--output/-o <path>] [--target/-t <target>] [-O0|-O1|-O2|-O3|-Os|-Oz] [backend options]\n\
+                    "Usage: axc <source> [-c|--check] [--output/-o <path>] [--target/-t <target>] [-O0|-O1|-O2|-O3|-Os|-Oz] [backend options]\n\
                      Default optimization: -O2\n\
-                     --check             Check syntax and types without linking\n\
-                     --target/-t <name>  Select a target by its Rust target name (default: host)\n\
-                     --library-dir <path>  Search a directory for native shared libraries\n\
-                     --static-crt        Bundle the CRT for native Windows MSVC builds\n\
-                     --driver-arg <arg>  Pass an argument to clang or zig cc\n\
-                     --llvm-arg <arg>    Pass an argument through the driver's -mllvm option\n\
-                     --linker-arg <arg>  Pass an argument to the linker\n\
-                     --opt-arg <arg>     Run LLVM opt with the supplied arguments\n\
-                     --llc-arg <arg>     Run LLVM llc with the supplied arguments\n\
+                     -o, --output <path>          Set the output path\n\
+                     -c, --check                  Check syntax and types without linking\n\
+                     -t, --target <name>          Select a target by its Rust target name (default: host)\n\
+                     -L, --library-dir <path> Search a directory for native shared libraries\n\
+                     -s, --static-crt             Bundle the CRT for native Windows MSVC builds\n\
+                     -l, --library <kind>         Build a static or dynamic Axship library\n\
+                     -e, --export <name>          Export a function from a native library\n\
+                     -D, --driver-arg <arg>       Pass an argument to clang or zig cc\n\
+                     -M, --llvm-arg <arg>         Pass an argument through the driver's -mllvm option\n\
+                     -X, --linker-arg <arg>       Pass an argument to the linker\n\
+                     -P, --opt-arg <arg>          Run LLVM opt with the supplied arguments\n\
+                     -G, --llc-arg <arg>          Run LLVM llc with the supplied arguments\n\
+                     -h, --help                   Show this help\n\
+                     -V, --version                Show the compiler version\n\
                      Backend options may be repeated and accept --option=value."
                 );
                 return Ok(());
@@ -85,22 +90,22 @@ fn run_cli() -> Result<(), String> {
                     .ok_or("expected a path after --output or -o")?;
                 requested_output = Some(PathBuf::from(path));
             }
-            "--check" => check = true,
-            "--library-dir" => {
+            "-c" | "--check" => check = true,
+            "-L" | "--library-dir" => {
                 let directory = args
                     .next()
                     .filter(|value| !value.is_empty())
                     .ok_or("expected a directory after --library-dir")?;
                 library_dirs.push(PathBuf::from(directory));
             }
-            "--library" if library.is_none() => {
+            "-l" | "--library" if library.is_none() => {
                 library = Some(match args.next().as_deref().and_then(OsStr::to_str) {
                     Some("static") => LibraryKind::Static,
                     Some("dynamic") => LibraryKind::Dynamic,
                     _ => return Err("expected static or dynamic after --library".into()),
                 });
             }
-            "--export" => {
+            "-e" | "--export" => {
                 let name = args
                     .next()
                     .and_then(|name| name.into_string().ok())
@@ -130,7 +135,7 @@ fn run_cli() -> Result<(), String> {
             "-O3" => optimization = Optimization::O3,
             "-Os" => optimization = Optimization::Size,
             "-Oz" => optimization = Optimization::MinSize,
-            "--static-crt" => static_crt = true,
+            "-s" | "--static-crt" => static_crt = true,
             flag if flag.starts_with('-') => return Err(format!("unknown option {flag}")),
             _ if file.is_none() => file = Some(PathBuf::from(arg)),
             _ => return Err("expected exactly one source file".into()),

@@ -34,7 +34,7 @@ fn run() -> Result<i32, String> {
                 return Ok(0);
             }
             Some(arg) if arg == "-i" => interactive = true,
-            Some(arg) if arg == "--emit-bytecode" && !interactive => {
+            Some(arg) if (arg == "-e" || arg == "--emit-bytecode") && !interactive => {
                 let source = args
                     .next()
                     .ok_or("--emit-bytecode requires a source filename")?;
@@ -63,15 +63,16 @@ fn run() -> Result<i32, String> {
                 let (functions, types) = compile_source(&path, &text)?;
                 bytecode::write(
                     &output,
-                    axc::driver::HOST,
                     &functions,
                     &types,
                     bytecode::Format::Bytecode,
                 )?;
                 return Ok(0);
             }
-            Some(arg) if (arg == "--bytecode" || arg == "--archive") && !interactive => {
-                let format = if arg == "--bytecode" {
+            Some(arg)
+                if !interactive && (arg == "-b" || arg == "--bytecode" || arg == "-a" || arg == "--archive") =>
+            {
+                let format = if arg == "-b" || arg == "--bytecode" {
                     bytecode::Format::Bytecode
                 } else {
                     bytecode::Format::Archive
@@ -167,16 +168,29 @@ fn print_help() {
     println!(
         "Usage: {COMMAND_NAME} [-i] [file | -c code | -] [program arguments...]\n\
          \n\
-         With no source, open the interactive prompt in a terminal or read piped source.\n\
-           -c code       Execute Axtra code supplied as one argument.\n\
-           --emit-bytecode <source> [-o <output>]  Write VM bytecode (.axb).\n\
-           --bytecode <file> [arguments...]       Run a bytecode file.\n\
-           --archive <file> [arguments...]        Run an Axship archive (.axz).\n\
-           -             Read Axtra source from standard input.\n\
-           -i            Open the interactive prompt, after running any supplied source.\n\
-           -h, --help    Show this help.\n\
-           -V, --version Show the interpreter version.\n\
-           --            Treat the next argument as a filename.\n\
-         Arguments after the source are passed to the Axtra program."
+         With no source, open the interactive prompt in a terminal or read piped source."
     );
+    for (option, description) in [
+        ("-c code", "Execute Axtra code supplied as one argument."),
+        (
+            "-e, --emit-bytecode <source> [-o <output>]",
+            "Write VM bytecode (.axb).",
+        ),
+        ("-b, --bytecode <file> [arguments...]", "Run a bytecode file."),
+        (
+            "-a, --archive <file> [arguments...]",
+            "Run an Axship archive (.axz).",
+        ),
+        ("-", "Read Axtra source from standard input."),
+        (
+            "-i",
+            "Open the interactive prompt, after running any supplied source.",
+        ),
+        ("-h, --help", "Show this help."),
+        ("-V, --version", "Show the interpreter version."),
+        ("--", "Treat the next argument as a filename."),
+    ] {
+        println!("{option:44} {description}");
+    }
+    println!("Arguments after the source are passed to the Axtra program.");
 }
