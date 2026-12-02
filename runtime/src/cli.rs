@@ -127,33 +127,6 @@ impl ArgText<'_> {
     }
 }
 
-enum Tokens {
-    Process(Rc<[Rc<str>]>),
-    Explicit(Rc<Vec<Handle>>),
-}
-
-impl Tokens {
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Process(args) => args.is_empty(),
-            Self::Explicit(args) => args.is_empty(),
-        }
-    }
-
-    fn at(&self, state: &State, index: usize) -> FaultResult<Option<Rc<str>>> {
-        match self {
-            Self::Process(args) => Ok(args.get(index).cloned()),
-            Self::Explicit(args) => match args.get(index) {
-                Some(handle) => match state.value(*handle) {
-                    Some(Value::Text(text)) => Ok(Some(text.clone())),
-                    _ => Err(argument_error("expected a string in the argument array")),
-                },
-                None => Ok(None),
-            },
-        }
-    }
-}
-
 fn argument_error(message: impl Into<String>) -> Fault {
     Fault::new("ArgumentError", message)
 }
@@ -300,17 +273,8 @@ impl State {
         Ok(self.allocate(value))
     }
 
-    pub(super) fn parse_cli<const PROCESS: bool>(
-        &mut self,
-        argv: Handle,
-        defaults: Handle,
-        text: &str,
-    ) -> FaultResult<Handle> {
-        let tokens = if PROCESS {
-            Tokens::Process(self.process_arguments()?)
-        } else {
-            Tokens::Explicit(self.array(argv)?.0.clone())
-        };
+    pub(super) fn parse_cli(&mut self, defaults: Handle, text: &str) -> FaultResult<Handle> {
+        let tokens = self.process_arguments()?;
         let empty = tokens.is_empty();
         // The input address is an immutable LLVM global, stable across calls.
         let key = (text.as_ptr() as usize, text.len());
@@ -345,56 +309,55 @@ impl State {
         let mut cursor = 0;
         let mut positional = 0;
         let mut options = true;
-        while let Some(token) = tokens.at(self, cursor)? {
+        while let Some(token) = tokens.get(cursor).cloned() {
             cursor += 1;
             if options && token.as_ref() == "--" {
                 options = false;
                 continue;
             }
-            let (index, raw) = if options && option_like(&token) {
-                let (name, attached) = token
-                    .split_once('=')
-                    .map_or((token.as_ref(), None), |(name, value)| (name, Some(value)));
-                let index = if let Some(long) = name.strip_prefix("--") {
-                    schema.long.get(long).copied()
-                } else {
-                    match name.as_bytes() {
-                        [b'-', short] => schema.short[usize::from(*short)],
-                        _ => None,
-                    }
-                }
-                .ok_or_else(|| argument_error(format!("unknown option {name}")))?;
-                if result[index].provided != 0 {
-                    return Err(argument_error(format!(
-                        "option {name} was supplied more than once"
-                    )));
-                }
-                if schema.fields[index].kind == b'f' {
-                    if attached.is_some() {
-                        return Err(argument_error(format!("flag {name} does not take a value")));
-                    }
-                    result[index].provided = TRUE_HANDLE;
-                    continue;
-                }
-                let raw = if let Some(value) = attached {
-                    ArgText::Inline(value)
-                } else {
-                    let value = tokens
-                        .at(self, cursor)?
-                        .filter(|arg| !option_like(arg))
-                        .ok_or_else(|| argument_error(format!("option {name} needs a value")))?;
+            if options && option_like(&token) {
+                let mut next_value = || {
+                    let value = tokens.get(cursor).filter(|arg| !option_like(arg))?;
                     cursor += 1;
-                    ArgText::Shared(value)
+                    Some(value.clone())
                 };
-                (index, raw)
-            } else {
-                let index = *schema.positions.get(positional).ok_or_else(|| {
-                    argument_error(format!("unexpected positional argument {token:?}"))
-                })?;
-                positional += 1;
-                (index, ArgText::Shared(token))
-            };
-            result[index].provided = self.parse_arg(raw, &schema.fields[index])?;
+                if let Some(long) = token.strip_prefix("--") {
+                    let (name, attached) = long
+                        .split_once('=')
+                        .map_or((long, None), |(name, value)| (name, Some(value)));
+                    let &index = schema.long.get(name)
+                        .ok_or_else(|| argument_error(format!("unknown option --{name}")))?;
+                    self.set_cli_option(
+                        &schema.fields[index], &mut result[index], format_args!("--{name}"),
+                        attached, &mut next_value,
+                    )?;
+                } else {
+                    let group = &token[1..];
+                    for (offset, short) in group.char_indices() {
+                        let index = schema.short.get(short as usize).copied().flatten()
+                            .ok_or_else(|| argument_error(format!("unknown option -{short}")))?;
+                        let field = &schema.fields[index];
+                        let tail = &group[offset + short.len_utf8()..];
+                        let mut attached = tail.strip_prefix('=');
+                        if field.kind != b'f' && attached.is_none() && !tail.is_empty() {
+                            attached = Some(tail);
+                        }
+                        self.set_cli_option(
+                            field, &mut result[index], format_args!("-{short}"),
+                            attached, &mut next_value,
+                        )?;
+                        if field.kind != b'f' {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            let index = *schema.positions.get(positional).ok_or_else(|| {
+                argument_error(format!("unexpected positional argument {token:?}"))
+            })?;
+            positional += 1;
+            result[index].provided = self.parse_arg(ArgText::Shared(token), &schema.fields[index])?;
         }
         if !empty {
             for &index in &schema.required {
@@ -410,6 +373,35 @@ impl State {
             fields: result,
             empty,
         }))))
+    }
+
+    #[inline]
+    fn set_cli_option(
+        &mut self,
+        field: &Field,
+        result: &mut FieldValue,
+        name: impl std::fmt::Display,
+        attached: Option<&str>,
+        next_value: impl FnOnce() -> Option<Rc<str>>,
+    ) -> FaultResult<()> {
+        if result.provided != 0 {
+            return Err(argument_error(format!("option {name} was supplied more than once")));
+        }
+        result.provided = if field.kind == b'f' {
+            if attached.is_some() {
+                return Err(argument_error(format!("flag {name} does not take a value")));
+            }
+            TRUE_HANDLE
+        } else {
+            let raw = if let Some(value) = attached {
+                ArgText::Inline(value)
+            } else {
+                ArgText::Shared(next_value()
+                    .ok_or_else(|| argument_error(format!("option {name} needs a value")))?)
+            };
+            self.parse_arg(raw, field)?
+        };
+        Ok(())
     }
 
     fn parsed_args(&self, value: Handle) -> FaultResult<&Rc<ParsedArgs>> {

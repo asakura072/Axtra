@@ -169,7 +169,7 @@ catalog! {
     SET_CURRENT_DIR => ("env", "set_current_dir", "", [Text path], Void),
     TEMP_DIR => ("env", "temp_dir", "", [], Text),
     HOME_DIR => ("env", "home_dir", "", [], Text),
-    CLI_PARSE => ("cli", "parse_args", "", [], Void),
+    CLI_PARSE_PROCESS => ("cli", "parse_args", "", [], Void),
     IO_READ_LINE => ("io", "read_line", "", [Text stream], Text),
     IO_READ => ("io", "ioread", "read", [Text stream, Uint size], Bytes),
     IO_WRITE => ("io", "iowrite", "write", [Text stream, Bytes bytes], Uint),

@@ -1486,10 +1486,6 @@ assert(contains("123", digit * any))
         assert!(!unused.contains("@ax_cli_parse"));
         assert!(!unused.contains("@ax_init_args"));
 
-        let explicit = generated(&format!("{schema}\nval _parsed = parse_args(Settings, [])"));
-        assert!(explicit.contains("@ax_cli_parse("));
-        assert!(!explicit.contains("@ax_init_args"));
-
         let process = generated(&format!("{schema}\nval _parsed = parse_args(Settings)"));
         assert!(process.contains("@ax_cli_parse_process("));
         assert!(process.contains("call void @ax_init_args(i32 %argc, ptr %argv)"));

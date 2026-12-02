@@ -369,19 +369,38 @@ val r32 left = 3.0
 val r32 right = 4.0
 val narrow = left / right
 val integer = 3 / 4
-val real fractional = 3 / 4
+val real converted = 3 / 4
 val after_division = (3 / 4) as r64
 val before_division = (3 as r64) / 4
+val real nested = (1 + 2) / (2 + 2)
+val u8 numerator = 3
+val i64 denominator = 4
+val real mixed = numerator / denominator
+val real mixed_literal = 3 / 4.0
+val d64 fixed_decimal = 3 / 4
+prec 12
+val Decimal decimal = 3 / 4
+val Fraction fraction = 3 / 4
+def real return_quotient()
+    (3 / 4)
+end def
+def real keep(real value)
+    (value)
+end def
+assert(nested == 0 and mixed == 0 and fixed_decimal == 0 and decimal == 0 and fraction == 0)
+assert(return_quotient() == 0 and keep(3 / 4) == 0 and mixed_literal == 0.75)
 val narrowed_literal = 256 as u8
 val widened_result = (1.000000000000000000000000000000001 + 0.0) as r128
 val widened_literal = 1.000000000000000000000000000000001 as r128
 val r128 precise_literal = 1.000000000000000000000000000000001
+val r128 precise_division = 1.000000000000000000000000000000001 / 1.0
 assert(widened_result == 1 and widened_literal == widened_result and precise_literal > widened_literal)
+assert(precise_division == precise_literal)
 println("{after_division}:{before_division}:{narrowed_literal}")
 println("{quotient:.6r}")
-println("{narrow}:{integer}:{fractional}")
+println("{narrow}:{integer}:{converted}")
 '@ | Set-Content -LiteralPath $divisionFixture -Encoding utf8
-    Assert-Program 'inferred-real-division' $divisionFixture @('0:0.75:0', '6.399801', '0.75:0:0.75')
+    Assert-Program 'inferred-real-division' $divisionFixture @('0:0.75:0', '6.399801', '0.75:0:0')
     $floatFixture = Join-Path $directory 'float-display-fixture.ax'
     @'
 val r32 low = 0.1 + 0.2
@@ -465,7 +484,7 @@ println("{large}:{medium}:{quotient}:{half}:{huge}")
     Assert-Program 'checked-and-decimal' $fixedFixture @('0.3:0.0408:8.181:0.125:0.30000000000000000000000000000000004')
     Assert-Diagnostic 'checked_literal' 'val u8 _value = 256' 'integer literal 256 overflows u8'
     Assert-Program 'numeric' 'tests/numeric.ax' @(
-        'native=-128:0:-1:0:0.75:0.75:7:546142:1.5:1.625:-170141183460469231731687303715884105728'
+        'native=-128:0:-1:0:0:0.75:7:546142:1.5:1.625:-170141183460469231731687303715884105728'
         'exact=2/3:1:100000000000000000000000000000000000000000000:1/8:512'
         'first=0.333333'
         'binary=0.3333333333333333333333333'
@@ -517,6 +536,9 @@ println("{large}:{medium}:{quotient}:{half}:{huge}")
         Assert-Program 'system-target' 'tests/system-target.ax' @('system target')
     }
     Assert-Program 'boolean' 'tests/boolean.ax' @('true:false:false:true') 'True FALSE'
+    Assert-Program 'boolean-cli-true' 'tests/boolean.ax' @('true:false:false:true', 'enabled=true') 'True FALSE' -ProgramArgs @('--enabled=TRUE')
+    Assert-Program 'boolean-cli-false' 'tests/boolean.ax' @('true:false:false:true', 'enabled=false') 'True FALSE' -ProgramArgs @('--enabled', 'False')
+    Assert-Program 'boolean-cli-default' 'tests/boolean.ax' @('true:false:false:true', 'enabled=false') 'True FALSE' -ProgramArgs @('--')
     Assert-Program 'aggregate' 'tests/aggregate.ax' @(
         'Counter(13): true, fill={ mark: "", n: 0 }'
         'fixed=2, sine=0'
@@ -559,9 +581,6 @@ println("{large}:{medium}:{quotient}:{half}:{huge}")
         'copy=null, item=31'
         'names=2:0:0:1:2:404:Ada:Red'
         'shadow=6:0'
-        'explicit=-data.txt:-data.out:3:1:false:false'
-        'invalid=invalid value for max_count: "256"'
-        'duplicate=option --verbose was supplied more than once'
         'assertion caught'
     ) -ProgramArgs @('a b.txt','-o','explicit output.txt','--max-count=255','-d','-42','-v')
 
@@ -591,6 +610,53 @@ println("{large}:{medium}:{quotient}:{half}:{huge}")
     if ($LASTEXITCODE -eq 0 -or $missing -notmatch 'ArgumentError: missing required argument input') {
         throw "Missing CLI argument diagnostic failed: $missing"
     }
+    $outOfRange = & $cli 'file.txt' '--max-count=256' 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0 -or $outOfRange -notmatch 'ArgumentError: invalid value for max_count: "256"') {
+        throw "CLI option range diagnostic failed: $outOfRange"
+    }
+
+    $groupedCliFixture = Join-Path $directory 'grouped-cli-fixture.ax'
+    @'
+args Options
+    argument input
+        type str
+    end argument
+    flag verbose
+        short "v"
+    end flag
+    flag help
+        short "h"
+    end flag
+    option output
+        type str
+        short "o"
+    end option
+    option count
+        type int
+        short "n"
+    end option
+end args
+
+try
+    val parsed = parse_args(config = Options)
+    if parsed.help
+        println("manual help, verbose={parsed.verbose}")
+    else
+        println("{parsed.verbose}:{parsed.output}:{parsed.count}:{parsed.input}")
+    end if
+except ArgumentError as error
+    println("{error}")
+end try
+'@ | Set-Content -LiteralPath $groupedCliFixture -Encoding utf8
+    Assert-Program 'grouped-cli-help' $groupedCliFixture @('manual help, verbose=true') -ProgramArgs @('-vh')
+    Assert-Program 'grouped-cli-value' $groupedCliFixture @('true:résumé.bin:-5:-vh') -ProgramArgs @('-vorésumé.bin', '-n', '-5', '--', '-vh')
+    Assert-Program 'grouped-cli-equals' $groupedCliFixture @('true:result.bin:-5:file') -ProgramArgs @('-vo=result.bin', '-n-5', 'file')
+    Assert-Program 'grouped-cli-next-value' $groupedCliFixture @('true:result.bin:-5:file') -ProgramArgs @('-vo', 'result.bin', '-n=-5', 'file')
+    Assert-Program 'grouped-cli-duplicate' $groupedCliFixture @('option -v was supplied more than once') -ProgramArgs @('-vv')
+    Assert-Program 'grouped-cli-duplicate-long' $groupedCliFixture @('option --verbose was supplied more than once') -ProgramArgs @('-v', '--verbose')
+    Assert-Program 'grouped-cli-unknown' $groupedCliFixture @('unknown option -z') -ProgramArgs @('-vz')
+    Assert-Program 'grouped-cli-missing' $groupedCliFixture @('option -o needs a value') -ProgramArgs @('-vo', '-h')
+    Assert-Program 'grouped-cli-flag-value' $groupedCliFixture @('flag -h does not take a value') -ProgramArgs @('-vh=1')
 
     Assert-Program 'stdlib' 'tests/stdlib.ax' @(
         'duration seconds'
@@ -787,6 +853,9 @@ end unsafe
     Assert-Diagnostic 'bad_cli_schema' ('args ProgramArgs', '    flag alpha', '        short "x"', '    end flag', '    flag beta', '        short "x"', '    end flag', 'end args' -join [char]10) 'duplicate short option -x'
     Assert-Diagnostic 'cli_needs_end_args' ('args ProgramArgs', 'end' -join [char]10) 'expected end args'
     Assert-Diagnostic 'cli_needs_schema' 'val _a = parse_args()' 'parse_args expects a named CLI configuration'
+    $cliConfig = "args Options`n    flag verbose`n    end flag`nend args"
+    Assert-Diagnostic 'cli_rejects_explicit_array' ($cliConfig, 'val str[] argv = ["-v"]', 'val _parsed = parse_args(Options, argv)' -join [char]10) 'parse_args accepts only a CLI configuration name'
+    Assert-Diagnostic 'cli_rejects_named_tokens' "$cliConfig`nval _parsed = std.cli.parse_args(config = Options, tokens = [])" 'parse_args accepts only a CLI configuration name'
     Assert-Diagnostic 'thread_global_access' 'val u64 global = 1
 def u64 worker()
     (global)

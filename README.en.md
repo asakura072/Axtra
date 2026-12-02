@@ -17,7 +17,7 @@ Axtra is a statically typed programming language. Use `axtra` to run source dire
 - [4 Standard library](#4-standard-library)
   - [4.1 Name lookup and common modules](#41-name-lookup-and-common-modules) · [4.2 String formatting and output buffering](#42-string-formatting-and-output-buffering) · [4.3 Text patterns](#43-text-patterns) · [4.4 Random numbers](#44-random-numbers) · [4.5 Command-line arguments](#45-command-line-arguments)
 - [5 System and native interoperability](#5-system-and-native-interoperability)
-  - [5.1 Target information and conditional compilation](#51-target-information-and-conditional-compilation) · [5.2 Raw pointers](#52-raw-pointers) · [5.3 Native layout queries](#53-native-layout-queries) · [5.4 System APIs](#54-system-apis) · [5.5 C scalar types](#55-c-scalar-types) · [5.6 Compiling and calling C source](#56-compiling-and-calling-c-source)
+  - [5.1 Target information and conditional compilation](#51-target-information-and-conditional-compilation) · [5.2 Raw pointers](#52-raw-pointers) · [5.3 System APIs](#53-system-apis) · [5.4 C scalar types](#54-c-scalar-types) · [5.5 Compiling and calling C source](#55-compiling-and-calling-c-source)
 - [6 Axship projects](#6-axship-projects)
   - [6.1 Creating and running a project](#61-creating-and-running-a-project) · [6.2 Modules and source dependencies](#62-modules-and-source-dependencies) · [6.3 Manifest and build settings](#63-manifest-and-build-settings) · [6.4 Workspaces and conditional settings](#64-workspaces-and-conditional-settings)
   - [6.5 Native library projects](#65-native-library-projects) · [6.6 Calling native shared libraries](#66-calling-native-shared-libraries) · [6.7 Deploying subproject artifacts](#67-deploying-subproject-artifacts) · [6.8 Bytecode and project archives](#68-bytecode-and-project-archives)
@@ -122,7 +122,7 @@ You can write these type names directly before a binding's name. The example set
 ~~~ax
 val u16 port = 8080u16
 val r32 temperature = 36.5r32
-val Fraction third = 1 / 3
+val Fraction third = (1 as Fraction) / 3
 prec 6
 val Decimal price = 19.95
 println("{port} {temperature} {third} {price}")
@@ -132,12 +132,12 @@ println("{port} {temperature} {third} {price}")
 
 Use `=` for assignment, `==` to test equality, and `!=` to test inequality. Use `<`, `<=`, `>`, and `>=` for ordering. Comparisons produce a `bool`. Combine conditions with `and`, `or`, and `not`.
 
-Arithmetic operators include `+`, `-`, `*`, `/`, `%`, and `**` for exponentiation. Parentheses can change the order of evaluation. Division of fixed-width integers with `/` truncates toward zero. An expected real type, such as a `real` binding, can make the division produce a real result.
+Arithmetic operators include `+`, `-`, `*`, `/`, `%`, and `**` for exponentiation. Parentheses can change the order of evaluation. Division of fixed-width integers with `/` truncates toward zero. In `val real ratio = 3 / 4`, division produces the integer `0`, which is then converted to `real`.
 
 ~~~ax
 val quotient = 7 / 2
 val remainder = 7 % 2
-val real ratio = 3 / 4
+val real ratio = 3.0 / 4
 val square = (2 + 3) ** 2
 val in_range = square >= 10 and square <= 30
 println("{quotient} {remainder} {ratio:.2r} {square} {in_range}")
@@ -399,7 +399,7 @@ end struct
 
 impl Point
     def real length(self)
-        ((self.x ** 2 + self.y ** 2) ** (1 / 2))
+        ((self.x ** 2 + self.y ** 2) ** (1.0 / 2))
     end def
 end impl
 
@@ -541,7 +541,7 @@ end for
 
 Different numeric types can be compared and used in arithmetic directly. Comparisons preserve operand values, so a negative `i64` is smaller than any `u64`. Arithmetic on different fixed-width integers uses the smallest fixed-width type that can represent both operand types, falling back to `Integer` when necessary. Shifts retain the type of the left operand. Mixed arithmetic with reals uses the widest real type involved. `Decimal` takes precedence and uses the current `prec` setting.
 
-Division of fixed-width integers with `/` truncates toward zero. Without an expected type, dividing two reals of the same type uses that type. For example, `3.0 / 4.0` is inferred as `r64`. Assignments, function arguments, and return values can supply an expected type for division. For example, `val real ratio = 3 / 4` gives `0.75`. Dividing two `Integer` values preserves the exact result. A `Fraction` with a reduced denominator of 1 displays as an integer.
+The operand types determine the division. Dividing two fixed-width integers with `/` gives a quotient truncated toward zero. For a real quotient, write `3.0 / 4` or `(3 as r64) / 4`. Dividing two `Integer` values preserves the exact result. A `Fraction` with a reduced denominator of 1 displays as an integer.
 
 `d8` through `d128` use the signed integer range of the indicated width for the coefficient, with a scale that varies by value. A type annotation or literal suffix can read a decimal exactly. For example, `0.1d64 + 0.2d64` gives `0.3`. Addition, subtraction, and remainder align the scales. Multiplication adds them. A coefficient that exceeds the integer range during alignment or arithmetic raises `OverflowError`.
 
@@ -553,11 +553,11 @@ For `Decimal`, `/` returns the fractional quotient rounded to the current precis
 
 ~~~ax
 val int quotient = -7 / 2
-val real ratio = 3 / 4
+val real ratio = 3.0 / 4
 val Integer numerator = 2
 val Integer denominator = 3
 prec 6
-val Decimal rounded = 1 / 3
+val Decimal rounded = (1 as Decimal) / 3
 println("{quotient}, {ratio:.2r}, {numerator / denominator}, {rounded}")
 ~~~
 
@@ -650,8 +650,8 @@ Call `sin(0)` directly when its name is free. If a local declaration shadows `si
 | `thread` | `tspawn(worker[, value])`, `tcurrent_id()`, `tyield()`, `tjoin(handle)`, `detach(handle)`, `is_finished(handle)`. `thread.join` is a qualified alias |
 | `sync` | `mutex()`, `lock(handle)`, `try_lock(handle)`, `unlock(handle)`, `rwlock()`, `read_lock(handle)`, `write_lock(handle)`, `semaphore(count)`, `acquire(handle)`, `release(handle)`, `channel()`, `send(handle, text)`, `receive(handle)`, `try_receive(handle)`, `close_channel(handle)`, `close_sync(handle)` |
 | `clipboard` | `read_clipboard_text()`, `write_clipboard_text(text)`, `clear_clipboard()`, `has_clipboard_text()` |
-| `env` | `args()`, `get_env(key)`, `set_env(key, value)`, `remove_env(key)`, `current_dir()`, `set_current_dir(path)`, `temp_dir()`, `home_dir()` |
-| `cli` | `parse_args(Config[, tokens])`, described under command-line arguments below |
+| `env` | `args()` returns the arguments after the program name as a `str[]`, with one item per argument. Other functions include `get_env(key)`, `set_env(key, value)`, `remove_env(key)`, `current_dir()`, `set_current_dir(path)`, `temp_dir()`, and `home_dir()` |
+| `cli` | `parse_args(Config)`, described under command-line arguments below |
 
 - **Time.** Durations, Unix timestamps, and elapsed times use `r64` seconds. For example, `sleep(0.25)` waits a quarter of a second. `now()` reads the Unix clock and `monotonic()` is for measuring intervals. `elapsed(start)` uses the current monotonic clock for its endpoint, and `elapsed(start, end)` subtracts readings from the same clock. `sleep_until` accepts a Unix timestamp. `set_timeout(handle, 0.0)` disables socket timeouts. `local_time` and `utc_time` return date-time strings and default to the current time.
 - **Files and networking.** Binary data uses `u8[]`. Byte counts and file positions use `u64`. A read can return fewer bytes than requested. `fread_all` reads from the current position to EOF. `metadata` returns `size`, `is_file`, `is_dir`, and `readonly`. `recv_from` returns `data` and the sender's `address`. `normalize` handles `.` and `..` lexically. `remove_dir` removes an empty directory.
@@ -801,11 +801,11 @@ println("{parsed.input} -> {parsed.output}, workers={parsed.workers}, verbose={p
 
 Running `axtra cli.ax data.txt -v` gives `data.out` as the output path. With `--output=result.bin`, the effective path is `result.bin`, and `parsed.output.default` still exposes the derived default. `parsed.output.provided` reports whether the user supplied the option. An optional field without a supplied value or default reads as `null`. After parsing, a `var` or `val` result can set `.default` on an optional value field. The update applies to that binding, and earlier copies are independent.
 
-Value options accept `--name value`, `--name=value`, `-n value`, and `-n=value`. A standalone `--` ends option recognition. Fixed-width integer values use range-checked decimal input. The `r32` and `r64` types accept finite decimal floating-point values. Repeated or unknown options, missing required fields or values, and invalid typed values raise a catchable `ArgumentError`.
+Short options can be grouped. `-vh` is equivalent to `-v -h`. An option that takes a value goes last in the group, as in `-vo result.bin`, `-vo=result.bin`, or `-voresult.bin`. Long options that take values accept `--name value` and `--name=value`. A standalone `--` ends option recognition. Fixed-width integer values use range-checked decimal input. The `r32` and `r64` types accept finite decimal floating-point values. Repeated or unknown options, missing required fields or values, and invalid typed values raise a catchable `ArgumentError`.
 
-`std.cli.parse_args(ProgramArgs)` parses the current process arguments, excluding the program name. It can also accept an explicit `str[]`, as in `parse_args(ProgramArgs, ["data.txt", "-v"])`. `std.env.args()` gives the unparsed tokens. Short-option grouping, variadic positionals, automatic help, and subcommands are future work.
+`parse_args(ProgramArgs)` takes only a configuration name and uses it to parse the arguments passed to the current program. The syntax for subcommands and variadic positional arguments is still open.
 
-When the process receives zero arguments or the caller passes `[]`, the parsed result compares equal to `null`. Fields still follow their usual lookup rules. Their `.provided` is `false`, and a flag without a declared default is `false`. With a `help` flag declared, `if options.help or (options == null)` handles both cases. An empty argument list skips required-field checks. A standalone `--` and an empty string each count as one token and go through normal parsing and validation.
+When the program receives zero arguments, the parsed result compares equal to `null`. Fields still follow their usual lookup rules. Their `.provided` is `false`, and a flag without a declared default is `false`. With a `help` flag declared, `if options.help or (options == null)` handles both cases. An empty argument list skips required-field checks. A standalone `--` and an empty string each count as one token and go through normal parsing and validation.
 
 Save this example as `cli.ax`. Run `axtra cli.ax --help`, `axtra cli.ax -h`, or `axtra cli.ax` to see its usage. The example handles help before checking for an input path.
 
@@ -856,13 +856,7 @@ end unsafe
 
 Inside `unsafe`, use `p as u8*` to reinterpret an address as a byte pointer, or `p as usize` and `address as i32*` to convert between pointers and integers. `usize` and `isize` alias unsigned and signed integers of the target's pointer width. Raw access must respect bounds, alignment, data representation, and lifetime. The runtime checks null, alignment, and arithmetic overflow. Programs must ensure that addresses stay within the same allocation and refer to live storage.
 
-Pointers can access the native bytes of supported scalars and pointers. Native struct layout, pointers to whole arrays, allocation and deallocation, function pointers, `void*`, general C ABI mapping for pointers, and `unsafe` function declarations remain open design areas.
-
-### 5.3 Native layout queries
-
-`size_of(type_or_value)`, `align_of(type_or_value)`, and `offset_of(struct_type_or_value, field)` are protected compile-time built-ins. They return a `u64` byte count based on the target's native layout. They accept fixed-width scalars, pointers, and arrays or structs with a fixed native layout. Value expressions are type-checked without being evaluated.
-
-### 5.4 System APIs
+### 5.3 System APIs
 
 See [Target information and conditional compilation](#51-target-information-and-conditional-compilation) to select a platform module. See [Axship projects](#6-axship-projects) for shared-library imports and libraries built from Axtra projects.
 
@@ -896,7 +890,7 @@ Bindings preserve native argument order, calling conventions, and return values.
 
 </details>
 
-### 5.5 C scalar types
+### 5.4 C scalar types
 
 Names prefixed with `c_` resolve to Axtra types according to the target's default C ABI. They can appear in `extern c` declarations, signatures exported to C callers, variable declarations, and `as` conversions.
 
@@ -915,7 +909,7 @@ Names prefixed with `c_` resolve to Axtra types according to the target's defaul
 
 `c_long` resolves to `i32` on Windows x64 and `i64` on Linux x64 and macOS ARM64. `c_char` uses the target's signedness, for example `i8` on Windows x64 and `u8` on Linux ARM64. `c_long_double` is available where `long double` has the C `double` representation, such as MSVC and macOS ARM64. Targets requiring a different floating-point representation report a type error.
 
-### 5.6 Compiling and calling C source
+### 5.5 Compiling and calling C source
 
 Use `extern c` to specify the implementation file and signature of a linkable C function. Append `as "original_symbol"` to call it under a different Axtra name.
 

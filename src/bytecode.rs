@@ -17,6 +17,8 @@ const LEGACY_ARCHIVE: &[u8] = b"AXZP\x02";
 const MEMBER: &[u8] = b"AXBM\x01";
 // Preserve the existing VM ABI for unchanged instruction encodings and semantics.
 const SCHEMA: &[u8] = b"76b5df9c7223e776";
+const LEGACY_CLI_PARSE_TOKENS: u32 = 113;
+const INVALID_BYTECODE: &str = "invalid Axtra bytecode";
 const MAX_SIZE: usize = 128 * 1024 * 1024;
 const MAX_ARCHIVE: usize = MAX_SIZE + 8 * 1024 * 1024;
 const MAX_SLOTS: usize = 1024 * 1024;
@@ -113,14 +115,11 @@ fn read_header<'a>(
 }
 
 fn link(functions: Vec<Function>, entries: Vec<TypeEntry>, target: &str) -> Result<Program, String> {
-    let invalid = || "invalid Axtra bytecode".to_string();
-    if !validate(&functions, &entries) {
-        return Err(invalid());
-    }
+    validate(&functions, &entries)?;
     let mut table = TypeTable::default();
     for (index, entry) in entries.into_iter().enumerate() {
         if table.intern(entry) as usize != TYPE_AGGREGATE_BASE as usize + index {
-            return Err(invalid());
+            return Err(INVALID_BYTECODE.into());
         }
     }
     if let Some(name) = ir::unavailable_system_api(&functions, target) {
@@ -258,12 +257,12 @@ fn unpack(input: &[u8], target: &str) -> Result<Program, String> {
     link(functions, entries, target)
 }
 
-fn validate(functions: &[Function], types: &[TypeEntry]) -> bool {
+fn validate(functions: &[Function], types: &[TypeEntry]) -> Result<(), &'static str> {
     let Some(entry) = functions.first() else {
-        return false;
+        return Err(INVALID_BYTECODE);
     };
     if !entry.args.is_empty() || entry.globals > LOCAL_BASE {
-        return false;
+        return Err(INVALID_BYTECODE);
     }
     let mut depths = Vec::with_capacity(types.len());
     for kind in types {
@@ -282,7 +281,7 @@ fn validate(functions: &[Function], types: &[TypeEntry]) -> bool {
             TypeEntry::Record { fields, .. } => fields.iter().all(|(_, id)| add(*id)),
         };
         if !valid || depth >= 256 {
-            return false;
+            return Err(INVALID_BYTECODE);
         }
         depths.push(depth + 1);
     }
@@ -310,7 +309,7 @@ fn validate(functions: &[Function], types: &[TypeEntry]) -> bool {
                 .iter()
                 .all(|&parameter| !parameter.global && slot(parameter))
         {
-            return false;
+            return Err(INVALID_BYTECODE);
         }
         for block in &function.blocks {
             if !match block.end {
@@ -320,7 +319,7 @@ fn validate(functions: &[Function], types: &[TypeEntry]) -> bool {
                 End::Matches(_, yes, no) => jump(yes) && jump(no),
                 End::Return(value) => arg(value),
             } {
-                return false;
+                return Err(INVALID_BYTECODE);
             }
             for instruction in &block.instructions {
                 let valid = match instruction {
@@ -345,6 +344,9 @@ fn validate(functions: &[Function], types: &[TypeEntry]) -> bool {
                         catch,
                         ..
                     } => {
+                        if *op == LEGACY_CLI_PARSE_TOKENS {
+                            return Err("bytecode passes an explicit argument array to parse_args, which now accepts only a CLI configuration name");
+                        }
                         slot(*target)
                             && catch.is_none_or(jump)
                             && args.iter().copied().all(arg)
@@ -356,7 +358,7 @@ fn validate(functions: &[Function], types: &[TypeEntry]) -> bool {
                     }
                 };
                 if !valid {
-                    return false;
+                    return Err(INVALID_BYTECODE);
                 }
             }
         }
@@ -370,11 +372,11 @@ fn validate(functions: &[Function], types: &[TypeEntry]) -> bool {
             } = instr
                 && ir::thread_uses_globals(functions, *id as usize)
             {
-                return false;
+                return Err(INVALID_BYTECODE);
             }
         }
     }
-    true
+    Ok(())
 }
 
 impl Binary for [Arg; 3] {
@@ -438,6 +440,25 @@ mod tests {
     const ANDROID: &str = "aarch64-linux-android";
     const WINDOWS: &str = "x86_64-pc-windows-msvc";
     const LINUX_32: &str = "i686-unknown-linux-gnu";
+
+    #[test]
+    fn bytecode_rejects_only_the_removed_cli_opcode() {
+        let ast = parser::parse(
+            "args Options\n    flag verbose\n    end flag\nend args\nval _parsed = parse_args(Options)",
+        ).unwrap();
+        let (mut functions, types, _) = sema::compile_for(&ast, 64, WINDOWS).unwrap();
+        assert!(decode(&encode(&functions, &types).unwrap(), WINDOWS).is_ok());
+        let op = functions.iter_mut()
+            .flat_map(|function| &mut function.blocks)
+            .flat_map(|block| &mut block.instructions)
+            .find_map(|instruction| match instruction {
+                Instr::Op { op, .. } if *op == crate::abi::CLI_PARSE_PROCESS => Some(op),
+                _ => None,
+            }).unwrap();
+        *op = LEGACY_CLI_PARSE_TOKENS;
+        let error = decode(&encode(&functions, &types).unwrap(), WINDOWS).err().unwrap();
+        assert!(error.contains("explicit argument array"));
+    }
 
     fn with_legacy_target(bytes: &[u8], magic: &[u8], target: &str) -> Vec<u8> {
         let mut legacy = magic.to_vec();

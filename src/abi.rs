@@ -138,7 +138,6 @@ pub const PLACE_INDEX: u32 = 109;
 pub const PLACE_FIELD: u32 = 110;
 pub const PLACE_LOAD: u32 = 111;
 pub const PLACE_STORE: u32 = 112;
-pub const CLI_PARSE: u32 = 113;
 pub const CLI_GET: u32 = 114;
 pub const CLI_DEFAULT: u32 = 115;
 pub const ENV_ARGS: u32 = 116;
@@ -381,7 +380,6 @@ macro_rules! runtime_entries {
             PTR_DISTANCE => ax_ptr_distance,
             PTR_COMPARE => ax_ptr_compare,
             PTR_CAST => ax_ptr_cast,
-            CLI_PARSE => ax_cli_parse,
             CLI_PARSE_PROCESS => ax_cli_parse_process,
             CLI_GET => ax_cli_get,
             CLI_DEFAULT => ax_cli_default,

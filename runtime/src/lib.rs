@@ -793,8 +793,7 @@ impl State {
                 self.text_operation::<TEXT_REMOVE_SUFFIX, true, false>(a, b, c)
             }
             ADDRESS..=PTR_CAST => self.pointer_operation::<OP>(a, b, c, text),
-            CLI_PARSE => self.parse_cli::<false>(a, b, text),
-            CLI_PARSE_PROCESS => self.parse_cli::<true>(a, b, text),
+            CLI_PARSE_PROCESS => self.parse_cli(b, text),
             CLI_GET => self.cli_get(a, b as usize, c),
             CLI_DEFAULT => self.cli_default(a, b as usize, c),
             ENV_ARGS => self.raw_args(),

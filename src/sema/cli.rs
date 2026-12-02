@@ -165,43 +165,45 @@ impl Compiler {
         args: &[Expr],
         pos: Pos,
     ) -> Result<Value> {
-        let [
-            Expr {
-                kind: E::Name(name),
-                ..
-            },
-            rest @ ..,
-        ] = args
-        else {
+        if let [_, extra, ..] = args {
+            return Err(Error::new(
+                extra.pos,
+                "parse_args accepts only a CLI configuration name",
+            ));
+        }
+        let [config] = args else {
             return Err(Error::new(
                 pos,
                 "parse_args expects a named CLI configuration",
             ));
         };
-        if rest.len() > 1 {
+        let config = match &config.kind {
+            E::NamedArgument(name, value) if name == "config" => value.as_ref(),
+            E::NamedArgument(name, _) => {
+                return Err(Error::new(
+                    config.pos,
+                    format!("parse_args has no parameter named {name}"),
+                ));
+            }
+            _ => config,
+        };
+        let E::Name(name) = &config.kind else {
             return Err(Error::new(
-                pos,
-                "parse_args expects a configuration and at most one str[]",
+                config.pos,
+                "parse_args expects a named CLI configuration",
             ));
-        }
+        };
         if env.names.contains_key(name) {
             return Err(Error::new(
-                args[0].pos,
+                config.pos,
                 format!("CLI configuration {name} is shadowed"),
             ));
         }
         let key = env.own_type(name);
         let config =
             self.cli_configs.get(&key).cloned().ok_or_else(|| {
-                Error::new(args[0].pos, format!("unknown CLI configuration {name}"))
+                Error::new(config.pos, format!("unknown CLI configuration {name}"))
             })?;
-        let argv = if let Some(expr) = rest.first() {
-            let ty = Ty::Array(Box::new(STR_T), None);
-            let value = self.expression(l, env, expr, Some(&ty))?;
-            self.convert(l, env, value, &ty, expr.pos, false)?.arg
-        } else {
-            0.into()
-        };
         let mut defaults = Arg::Const(0);
         let mut defaults_scope = Scope {
             precision: config.precision,
@@ -219,14 +221,9 @@ impl Compiler {
                 l.value(ARRAY_APPEND, [defaults, value.arg, 0.into()], "", Ty::Void);
             }
         }
-        let op = if rest.is_empty() {
-            CLI_PARSE_PROCESS
-        } else {
-            CLI_PARSE
-        };
         Ok(l.value(
-            op,
-            [argv, defaults, 0.into()],
+            CLI_PARSE_PROCESS,
+            [0.into(), defaults, 0.into()],
             config.schema,
             Ty::CliArgs(key),
         ))

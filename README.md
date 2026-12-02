@@ -17,7 +17,7 @@ Axtra 是一门静态类型编程语言。可以用 `axtra` 直接运行源码�
 - [4 标准库](#4-标准库)
   - [4.1 名称查找与常用模块](#41-名称查找与常用模块) · [4.2 字符串格式化与输出缓冲](#42-字符串格式化与输出缓冲) · [4.3 文本模式](#43-文本模式) · [4.4 随机数](#44-随机数) · [4.5 命令行参数](#45-命令行参数)
 - [5 系统与原生互操作](#5-系统与原生互操作)
-  - [5.1 目标信息和条件编译](#51-目标信息和条件编译) · [5.2 原始指针](#52-原始指针) · [5.3 原生布局查询](#53-原生布局查询) · [5.4 系统 API](#54-系统-api) · [5.5 C 标量类型](#55-c-标量类型) · [5.6 编译并调用 C 源码](#56-编译并调用-c-源码)
+  - [5.1 目标信息和条件编译](#51-目标信息和条件编译) · [5.2 原始指针](#52-原始指针) · [5.3 系统 API](#53-系统-api) · [5.4 C 标量类型](#54-c-标量类型) · [5.5 编译并调用 C 源码](#55-编译并调用-c-源码)
 - [6 Axship 项目](#6-axship-项目)
   - [6.1 创建与运行项目](#61-创建与运行项目) · [6.2 模块与源码依赖](#62-模块与源码依赖) · [6.3 清单与构建配置](#63-清单与构建配置) · [6.4 工作区与条件配置](#64-工作区与条件配置)
   - [6.5 本机库项目](#65-本机库项目) · [6.6 调用本机动态库](#66-调用本机动态库) · [6.7 部署子项目产物](#67-部署子项目产物) · [6.8 字节码与项目包](#68-字节码与项目包)
@@ -122,7 +122,7 @@ println("{count}") // 2
 ~~~ax
 val u16 port = 8080u16
 val r32 temperature = 36.5r32
-val Fraction third = 1 / 3
+val Fraction third = (1 as Fraction) / 3
 prec 6
 val Decimal price = 19.95
 println("{port} {temperature} {third} {price}")
@@ -132,12 +132,12 @@ println("{port} {temperature} {third} {price}")
 
 `=` 给绑定赋值。`==` 检查两个值是否相等，`!=` 检查是否不等。大小比较用 `<`、`<=`、`>`、`>=`。比较的结果是 `bool`。用 `and`、`or`、`not` 把条件组合起来。
 
-基本运算有 `+`、`-`、`*`、`/`、`%` 和乘方 `**`。圆括号可以改变运算顺序。定宽整数用 `/` 相除时，商向零取整。结果处有实数类型要求时，例如给 `real` 绑定赋值，除法可以按实数计算。
+基本运算有 `+`、`-`、`*`、`/`、`%` 和乘方 `**`。圆括号可以改变运算顺序。两个定宽整数用 `/` 相除时，商向零取整。`val real ratio = 3 / 4` 先得到整数 `0`，再转成实数。
 
 ~~~ax
 val quotient = 7 / 2
 val remainder = 7 % 2
-val real ratio = 3 / 4
+val real ratio = 3.0 / 4
 val square = (2 + 3) ** 2
 val in_range = square >= 10 and square <= 30
 println("{quotient} {remainder} {ratio:.2r} {square} {in_range}")
@@ -399,7 +399,7 @@ end struct
 
 impl Point
     def real length(self)
-        ((self.x ** 2 + self.y ** 2) ** (1 / 2))
+        ((self.x ** 2 + self.y ** 2) ** (1.0 / 2))
     end def
 end impl
 
@@ -541,7 +541,7 @@ end for
 
 不同数值类型可以直接比较和运算。比较保留操作数的实际数值，例如负的 `i64` 小于任意 `u64`。定宽整数混用时，运算使用能容纳双方类型取值范围的最小定宽整数类型，必要时使用 `Integer`。移位的结果保留左操作数的类型。混入实数时使用参与运算的最宽实数类型，`Decimal` 参与时使用当前的 `prec`。
 
-定宽整数用 `/` 相除，结果向零取整。没有期望类型时，两个同类型的实数相除沿用操作数的类型。例如 `3.0 / 4.0` 推断为 `r64`。赋值、函数实参和返回值可以为除法提供期望类型，例如 `val real ratio = 3 / 4` 得到 `0.75`。两个 `Integer` 相除保留精确值。`Fraction` 约分后分母为 1 时显示为整数。
+除法由操作数类型决定。两个定宽整数用 `/` 相除，商向零取整。需要实数商时，可写 `3.0 / 4` 或 `(3 as r64) / 4`。两个 `Integer` 相除保留精确值。`Fraction` 约分后分母为 1 时显示为整数。
 
 `d8` 到 `d128` 的系数范围分别与对应的有符号整数相同，小数位数随值变化。类型标注或后缀可以直接读取精确的十进制字面量，例如 `0.1d64 + 0.2d64` 得到 `0.3`。加减和取余自动对齐小数位，乘法累加小数位。任何对齐或算术步骤超出系数范围时抛出 `OverflowError`。
 
@@ -553,11 +553,11 @@ end for
 
 ~~~ax
 val int quotient = -7 / 2
-val real ratio = 3 / 4
+val real ratio = 3.0 / 4
 val Integer numerator = 2
 val Integer denominator = 3
 prec 6
-val Decimal rounded = 1 / 3
+val Decimal rounded = (1 as Decimal) / 3
 println("{quotient}, {ratio:.2r}, {numerator / denominator}, {rounded}")
 ~~~
 
@@ -650,8 +650,8 @@ show_value(first([10, 20, 30]))
 | `thread` | `tspawn(worker[, value])`、`tcurrent_id()`、`tyield()`、`tjoin(handle)`、`detach(handle)`、`is_finished(handle)`。限定名也可写 `thread.join` |
 | `sync` | `mutex()`、`lock(handle)`、`try_lock(handle)`、`unlock(handle)`、`rwlock()`、`read_lock(handle)`、`write_lock(handle)`、`semaphore(count)`、`acquire(handle)`、`release(handle)`、`channel()`、`send(handle, text)`、`receive(handle)`、`try_receive(handle)`、`close_channel(handle)`、`close_sync(handle)` |
 | `clipboard` | `read_clipboard_text()`、`write_clipboard_text(text)`、`clear_clipboard()`、`has_clipboard_text()` |
-| `env` | `args()`、`get_env(key)`、`set_env(key, value)`、`remove_env(key)`、`current_dir()`、`set_current_dir(path)`、`temp_dir()`、`home_dir()` |
-| `cli` | `parse_args(Config[, tokens])`，见下方命令行参数声明 |
+| `env` | `args()` 返回程序名之后的参数，每个参数是 `str[]` 中的一项。还有 `get_env(key)`、`set_env(key, value)`、`remove_env(key)`、`current_dir()`、`set_current_dir(path)`、`temp_dir()`、`home_dir()` |
+| `cli` | `parse_args(Config)`，见下方命令行参数声明 |
 
 - **时间**。秒数、时间戳和计时结果使用 `r64`。例如 `sleep(0.25)` 暂停四分之一秒。`now()` 返回 Unix 时间戳，`monotonic()` 用于计时。`elapsed(start)` 以当前单调时钟为终点，`elapsed(start, end)` 在同一时钟下相减。`sleep_until` 接收 Unix 时间戳。`set_timeout(handle, 0.0)` 关闭网络超时。`local_time` 和 `utc_time` 返回日期时间字符串，省略参数时使用当前时间。
 - **文件和网络**。数据使用 `u8[]`，读写计数和文件位置使用 `u64`。单次读取最多返回请求的字节数。`fread_all` 从当前位置读到末尾。`metadata` 返回 `size`、`is_file`、`is_dir`、`readonly`。`recv_from` 返回 `data` 和来源 `address`。`normalize` 按路径文本处理 `.` 和 `..`。`remove_dir` 删除空目录。
@@ -801,11 +801,11 @@ println("{parsed.input} -> {parsed.output}, workers={parsed.workers}, verbose={p
 
 运行 `axtra cli.ax data.txt -v` 时，输出路径为 `data.out`。使用 `--output=result.bin` 时，输出路径为 `result.bin`，仍可用 `parsed.output.default` 查看派生默认值。`parsed.output.provided` 表示用户是否传了该选项。未提供且没有默认值的可选字段读作 `null`。解析后可给 `var` 或 `val` 结果中的可选值字段设置 `.default`，它只改变该绑定的默认值，之前复制的解析结果仍独立。
 
-值选项接受 `--name value`、`--name=value`、`-n value` 与 `-n=value`。`--` 后只识别位置参数。值选项的整数输入按十进制检查范围，`r32` 和 `r64` 接受有限的十进制浮点值。重复选项、未知选项、缺少必填项、缺失选项值及类型校验失败均抛出可捕获的 `ArgumentError`。
+短选项可以组合。`-vh` 等同于 `-v -h`。需要值的选项放在组合末尾，例如 `-vo result.bin`、`-vo=result.bin` 或 `-voresult.bin`。长值选项可写成 `--name value` 或 `--name=value`。`--` 后只识别位置参数。值选项的整数输入按十进制检查范围，`r32` 和 `r64` 接受有限的十进制浮点值。重复选项、未知选项、缺少必填项、缺失选项值及类型校验失败均抛出可捕获的 `ArgumentError`。
 
-`std.cli.parse_args(ProgramArgs)` 读取当前进程的参数，省略程序名。也可传入显式的 `str[]`，例如 `parse_args(ProgramArgs, ["data.txt", "-v"])`。`std.env.args()` 返回未按配置解释的参数数组。没有组合短选项、可变位置参数、自动帮助或子命令的语法。
+`parse_args(ProgramArgs)` 只接收配置名，按该配置解析传给当前程序的参数。子命令和可变数量位置参数的语法待定。
 
-进程未收到任何参数，或显式传入 `[]` 时，解析结果与 `null` 比较相等。字段仍按常规读取，`.provided` 为 `false`，未设置默认值的 flag 为 `false`。假如配置声明了 `help` flag，就可以用 `if options.help or (options == null)` 合并两个判断。空参数列表跳过必填项检查。单独的 `--` 和空字符串各算一个参数，会进入正常解析和校验。
+程序未收到任何参数时，解析结果与 `null` 比较相等。字段仍按常规读取，`.provided` 为 `false`，未设置默认值的 flag 为 `false`。假如配置声明了 `help` flag，就可以用 `if options.help or (options == null)` 合并两个判断。空参数列表跳过必填项检查。单独的 `--` 和空字符串各算一个参数，会进入正常解析和校验。
 
 把此例保存为 `cli.ax`。运行 `axtra cli.ax --help`、`axtra cli.ax -h` 或 `axtra cli.ax` 都会显示用法。示例先处理帮助，再检查是否提供了输入路径。
 
@@ -856,13 +856,7 @@ end unsafe
 
 在 `unsafe` 内可用 `p as u8*` 重解释字节视图，或用 `p as usize` 与 `address as i32*` 在地址与整数之间转换。`usize` 和 `isize` 分别是目标平台指针宽度的无符号和有符号整数别名。原始访问必须满足范围、对齐、数据表示和生命周期要求。运行时检查空指针、对齐及算术溢出，程序员负责保证同一分配范围和目标存活。
 
-当前指针可读取原生标量和指针的实际字节。Axtra 结构体整体的原生布局、指向整个数组的指针、分配释放、函数指针、`void*`、指针的通用 C ABI 映射和 `unsafe` 函数声明仍待设计。
-
-### 5.3 原生布局查询
-
-`size_of(type_or_value)`、`align_of(type_or_value)`、`offset_of(struct_type_or_value, field)` 是受保护的编译期内建函数，结果为 `u64` 字节数，按目标原生布局计算。布局查询接受定宽标量、指针以及具有固定原生布局的数组和结构体。作为实参的表达式只参与类型检查；布局查询不会执行它。
-
-### 5.4 系统 API
+### 5.3 系统 API
 
 涉及平台函数时，先了解[目标信息和条件编译](#51-目标信息和条件编译)，再选择对应的模块。项目生成的动态库和本机库导入见[Axship 项目](#6-axship-项目)。
 
@@ -896,7 +890,7 @@ println("{pid}")
 
 </details>
 
-### 5.5 C 标量类型
+### 5.4 C 标量类型
 
 `c_` 类型名按目标平台的默认 C ABI 解析成 Axtra 类型，可用于 `extern c`、供 C 调用的导出签名、变量声明和 `as` 转换。
 
@@ -915,7 +909,7 @@ println("{pid}")
 
 `c_long` 在 Windows x64 为 `i32`，在 Linux x64 和 macOS ARM64 为 `i64`。`c_char` 跟随目标的有符号性，例如 Windows x64 为 `i8`，Linux ARM64 为 `u8`。`c_long_double` 支持 `long double` 和 `double` 表示相同的目标，例如 Windows MSVC 和 macOS ARM64。需要其他浮点表示的目标会在类型检查时报错。
 
-### 5.6 编译并调用 C 源码
+### 5.5 编译并调用 C 源码
 
 `extern c` 指定 C 实现文件及函数签名。签名对应 C 文件中可链接的函数定义。需要换一个 Axtra 调用名时，可用 `as "原符号名"`。
 

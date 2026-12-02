@@ -536,8 +536,13 @@ impl Compiler {
                     "+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>"
                 )
         });
+        let left_hint = if op == "/" {
+            hint.filter(|ty| fixed_integer(ty.code()) || real_literal_syntax(a))
+        } else {
+            hint
+        };
         let real_power = op == "**" && hint.is_some_and(|ty| matches!(ty.code(), R32..=R128));
-        let left = if hint.is_none() && literal_syntax(a) {
+        let left = if left_hint.is_none() && literal_syntax(a) {
             let probed = self.obvious_type(env, b);
             let hint = binary_operand_hint(a, probed.as_ref().filter(|t| t.numeric()), comparing);
             self.expression(l, env, a, hint.as_ref())?
@@ -547,7 +552,7 @@ impl Compiler {
                 if real_power && !literal_syntax(a) {
                     None
                 } else {
-                    hint
+                    left_hint
                 },
                 comparing,
             );
@@ -585,7 +590,7 @@ impl Compiler {
         }
         let right_hint = if bounded_decimal(left.ty.code()) && op == "**" {
             None
-        } else if real_power {
+        } else if real_power || op == "/" && hint.is_some_and(|ty| !ty.integer()) && real_literal_syntax(b) {
             hint
         } else if left.ty.high() && op == "**" {
             Some(&Ty::Scalar(INTEGER))
@@ -690,18 +695,11 @@ impl Compiler {
         if bounded_decimal(a.ty.code()) || bounded_decimal(b.ty.code()) {
             return self.bounded_decimal_binary(l, env, op, a, b, pos);
         }
-        if op == "/" && fixed_integer(a.ty.code()) && fixed_integer(b.ty.code())
-            && let Some(want) = expected.filter(|ty| bounded_decimal(ty.code()))
-        {
-            let a = self.convert(l, env, a, want, pos, false)?;
-            let b = self.convert(l, env, b, want, pos, false)?;
-            return self.bounded_decimal_binary(l, env, op, a, b, pos);
-        }
         let common = a.ty.nominal() == b.ty.nominal() || a.ty == NULL_T || b.ty == NULL_T;
         let high = a.ty.high() && b.ty.high();
         if !common && !high {
             if a.ty.numeric() && b.ty.numeric() {
-                return self.mixed_numeric(l, env, op, a, b, expected, pos);
+                return self.mixed_numeric(l, env, op, a, b, pos);
             }
             return Err(Error::new(
                 pos,
@@ -762,21 +760,6 @@ impl Compiler {
             } else {
                 rank
             });
-        } else if op == "/"
-            && let Some(want) = expected.filter(|t| t.numeric())
-            && want != &ty
-        {
-            if a.ty != NULL_T {
-                a = self.convert(l, env, a, want, pos, false)?;
-            }
-            if b.ty != NULL_T {
-                b = self.convert(l, env, b, want, pos, false)?;
-            }
-            ty = if want.code() == INTEGER {
-                Ty::Scalar(FRACTION)
-            } else {
-                want.clone()
-            };
         }
         let mut ctx = self.context(&ty, env, pos)?;
         if l.wrapping && fixed_integer(ty.code()) {
@@ -803,7 +786,6 @@ impl Compiler {
         op: &str,
         mut a: Value,
         mut b: Value,
-        expected: Option<&Ty>,
         pos: Pos,
     ) -> Result<Value> {
         let left = a.ty.code();
@@ -842,14 +824,7 @@ impl Compiler {
         } else {
             INTEGER
         };
-        let ty = if op == "/" && both_fixed {
-            expected
-                .filter(|ty| ty.numeric() && !ty.integer())
-                .cloned()
-                .unwrap_or(Ty::Scalar(common))
-        } else {
-            Ty::Scalar(common)
-        };
+        let ty = Ty::Scalar(common);
         let opcode = if fixed_integer(ty.code()) && (!shift || both_fixed) {
             if !shift {
                 a = self.convert(l, env, a, &ty, pos, false)?;
@@ -1715,10 +1690,13 @@ impl Compiler {
                 format!("unknown function {}", path.join(".")),
             ));
         };
-        if matches!(op, CLI_PARSE | TSPAWN) {
+        if op == CLI_PARSE_PROCESS {
+            return self.parse_cli(l, env, args, pos);
+        }
+        if op == TSPAWN {
             let ordered;
             let args = if args.iter().any(|arg| matches!(arg.kind, E::NamedArgument(..))) {
-                let names = if op == CLI_PARSE { ["config", "tokens"] } else { ["worker", "value"] };
+                let names = ["worker", "value"];
                 let mut slots = [None, None];
                 for (index, expr) in bind_arguments(name, &names, args)? {
                     slots[index] = Some(expr);
@@ -1731,11 +1709,7 @@ impl Compiler {
             } else {
                 args
             };
-            return if op == CLI_PARSE {
-                self.parse_cli(l, env, args, pos)
-            } else {
-                self.spawn_thread(l, env, args, pos)
-            };
+            return self.spawn_thread(l, env, args, pos);
         }
         if op == DIVMOD {
             let mut values = [None, None];
@@ -2237,6 +2211,19 @@ fn literal_syntax(e: &Expr) -> bool {
     match &e.kind {
         E::Group(inner) | E::Unary(_, inner) => literal_syntax(inner),
         E::Number(_) => true,
+        E::Field(..) => dotted_radix(e).is_some(),
+        _ => false,
+    }
+}
+
+fn real_literal_syntax(e: &Expr) -> bool {
+    match &e.kind {
+        E::Group(inner) => real_literal_syntax(inner),
+        E::Unary(op, inner) if matches!(op.as_str(), "+" | "-") => real_literal_syntax(inner),
+        E::Number(raw) => {
+            let body = number_suffix(raw).map_or(raw.as_str(), |(body, _)| body);
+            matches!(validate_number(body, e.pos), Ok(true))
+        }
         E::Field(..) => dotted_radix(e).is_some(),
         _ => false,
     }
