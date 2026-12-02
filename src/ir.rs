@@ -282,13 +282,15 @@ pub fn pure_operation(op: u32, args: &[Arg; 3], text: &str) -> bool {
     match op {
         // The semantic pass has validated literal spelling, type and precision.
         LITERAL | TEXT_LITERAL | BOOL_LITERAL | CHAR_LITERAL | OBJECT | ENUM | FIXED_LITERAL
-        | FIXED_ADD | FIXED_SUB | FIXED_MUL | FIXED_AND | FIXED_OR | FIXED_XOR | FIXED_NEG
+        | FIXED_AND | FIXED_OR | FIXED_XOR
         | FIXED_NOT | CAST_FIXED | CAST_FIXED_REAL | CAST_REAL | LOGIC | CHECK_NULL
         | COMPARE_SCALAR | COMPARE_FIXED | REAL_LITERAL | REAL_ADD | REAL_SUB | REAL_MUL
         | REAL_DIV | REAL_REM | REAL_POW | REAL_NEG | COMPARE_REAL | INTEGER_LITERAL
         | INTEGER_ADD | INTEGER_SUB | INTEGER_MUL | INTEGER_AND | INTEGER_OR | INTEGER_XOR
         | INTEGER_NEG | INTEGER_NOT | COMPARE_INTEGER | CLI_GET | CLI_DEFAULT
         | LAYOUT_SIZE | LAYOUT_ALIGN | LAYOUT_OFFSET => true,
+        FIXED_ADD | FIXED_SUB | FIXED_MUL | FIXED_NEG =>
+            matches!(args[2], Arg::Const(mode) if mode & WRAP != 0),
         BINARY => {
             matches!(
                 text,
@@ -442,6 +444,7 @@ struct Writer {
     strings: BTreeMap<String, usize>,
     math_symbols: BTreeMap<&'static str, usize>,
     integer_power_widths: BTreeSet<u32>,
+    checked_intrinsics: BTreeSet<(&'static str, u32)>,
     runtime_call_symbols: BTreeSet<&'static str>,
     uses_regex: bool,
     uses_default_random: bool,
@@ -966,6 +969,7 @@ pub fn emit(
 pub(crate) fn required_native_libraries(functions: &mut [Function], optimize: bool) -> BTreeSet<String> {
     if optimize {
         optimize::fold_branches(functions);
+        optimize::fold_fixed_constants(functions);
         optimize::remove_unused(functions);
     }
     let (live, _) = reachable(functions, RuntimeKind::Full);
@@ -992,6 +996,7 @@ pub(crate) fn emit_target(
 ) -> Module {
     let reads = optimize.then(|| {
         optimize::fold_branches(functions);
+        optimize::fold_fixed_constants(functions);
         optimize::remove_unused(functions)
     });
     let (live_blocks, runtime) = reachable(functions, literal_output);
@@ -1155,6 +1160,9 @@ pub(crate) fn emit_target(
         if !symbol.starts_with("llvm.") {
             runtime_symbols.insert(symbol);
         }
+    }
+    for (intrinsic, bits) in writer.checked_intrinsics {
+        writeln!(output, "declare {{ i{bits}, i1 }} @llvm.{intrinsic}.with.overflow.i{bits}(i{bits}, i{bits})").unwrap();
     }
     for bits in writer.integer_power_widths {
         output.push_str(&include_str!("integer_power.ll").replace("WIDTH", &bits.to_string()));
@@ -1349,7 +1357,8 @@ assert(contains("123", digit * any))
     #[test]
     fn integer_program_does_not_depend_on_generic_numeric_operations() {
         let ir = generated("var int n = 21\nif n > 0\n    println(\"{n * 2}\")\nend if");
-        assert!(ir.contains("mul i32"));
+        assert!(ir.contains("@llvm.smul.with.overflow.i32"));
+        assert!(ir.contains("@ax_integer_overflow("));
         assert!(ir.contains("icmp sgt i32"));
         for symbol in ["ax_box_native", "ax_format_fixed"] {
             assert!(ir.contains(&format!("@{symbol}(")), "missing {symbol}");
@@ -1380,10 +1389,17 @@ assert(contains("123", digit * any))
 
     #[test]
     fn bbs_initialization_paths_use_separate_runtime_entries() {
-        let constant = generated("val g = bbs(-1234567890123456789012345678901234567890 as Integer)\nprintln(\"{g.coin()}\")");
+        let constant = generated("val g = bbs(-1234567890123456789012345678901234567890)\nprintln(\"{g.coin()}\")");
         assert!(constant.contains("@ax_bbs_state"));
         assert!(!constant.contains("@ax_integer_literal"));
         assert!(!constant.contains("@ax_bbs_seed"));
+
+        let cast_literal = generated("val g = bbs(-12345678901234567890 as Integer)\nprintln(\"{g.coin()}\")");
+        assert!(cast_literal.contains("@ax_bbs_state"));
+
+        let wide_cast = crate::parser::parse("val g = bbs(1234567890123456789012345678901234567890 as Integer)").unwrap();
+        let error = sema::compile(&wide_cast, usize::BITS).err().expect("the cast source must fit its type");
+        assert!(error.message.contains("overflows"));
 
         let variable = generated("val Integer seed = 42\nval g = bbs(seed)\nprintln(\"{g.coin()}\")");
         assert!(variable.contains("@ax_bbs_seed"));

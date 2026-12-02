@@ -9,6 +9,8 @@ pub mod driver;
 pub mod ir;
 #[path = "../runtime/src/literal.rs"]
 mod literal;
+#[path = "../runtime/src/fixed.rs"]
+mod fixed;
 pub mod parser;
 pub mod project;
 mod random_seed;

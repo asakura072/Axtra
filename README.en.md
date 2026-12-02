@@ -99,6 +99,7 @@ A type determines what a value can represent and which operations it supports. A
 | Signed fixed-width integers | `i8`, `i16`, `i32`, `i64`, `i128`. `int` is an alias for `i32` |
 | Unsigned fixed-width integers | `u8`, `u16`, `u32`, `u64`, `u128`. `uint` is an alias for `u32` |
 | Target-width integers | `isize` and `usize` are signed and unsigned integers with the target platform's pointer width |
+| Fixed-width decimal numbers | `d8`, `d16`, `d32`, `d64`, `d128` |
 | Binary floating-point numbers | `r32`, `r64`, `r128`. `real` is an alias for `r64` |
 | Arbitrary-precision integers | `Integer` can represent integers outside the range of fixed-width types |
 | Exact rational numbers | `Fraction` can store an exact fraction such as `1/3` |
@@ -142,9 +143,9 @@ val in_range = square >= 10 and square <= 30
 println("{quotient} {remainder} {ratio:.2r} {square} {in_range}")
 ~~~
 
-This prints `3 1 0.75 25 true`. For an explicit conversion, write `expression as Type`, as in `count as real`.
+This prints `3 1 0.75 25 true`. For an explicit conversion, write `expression as Type`, as in `count as real`. A cast applies to the result of its operand. `(3 / 4) as r64` gives a real zero, and `(3 as r64) / 4` gives `0.75`. A numeric literal also gets its own type before conversion. To read a literal directly at higher precision, write `val r128 exact = 1.000000000000000000000000000000001`.
 
-Fixed-width integers wrap on overflow. Converting to a narrower integer with `as` truncates to the target bit width. For example, `1000u16 as u8` gives `232`.
+Fixed-width integer arithmetic and literals check for overflow by default. Use `wrap(expression)` for intentional wrapping. For example, `val u8 n = wrap(255u8 + 1)` produces `0`. Catch runtime overflow with `except OverflowError`. Converting to a narrower integer with `as` truncates to the target bit width. For example, `1000u16 as u8` gives `232`.
 
 `count += 1` is equivalent to `count = count + 1`. Exponentiation also has a compound assignment form, `**=`. Use `count++` and `count--` as standalone statements to add or subtract one.
 
@@ -162,7 +163,7 @@ Fixed-width integers wrap on overflow. Converting to a narrower integer with `as
 | Shifts | `<<`, `>>` |
 | Ordering | `<`, `<=`, `>`, `>=` |
 | Equality | `==`, `!=` |
-| Bitwise | `&`, `^`, `\|`, in descending order |
+| Bitwise | `&`, `^`, <code>&#124;</code>, in descending order |
 | Logical | `and`, `xor`, `or`, in descending order. `and` and `or` short-circuit. |
 
 </details>
@@ -176,7 +177,7 @@ val name = "Ada"
 println("Hello, {name}!")
 ~~~
 
-Ordinary strings support escapes such as `\n` and `\t` and preserve braces as written. In a format string, `{{` and `}}` print literal braces, `{value:?}` uses debug formatting, and `{value:.2r}` shows two decimal places.
+Ordinary strings support escapes such as `\n` and `\t` and preserve braces as written. In a format string, `{{` and `}}` print literal braces, `{value:?}` uses debug formatting, and `{value:.2r}` shows two decimal places. By default `r32`, `r64`, and `r128` use the fewest significant digits needed to read back the same float. Use a format such as `{value:.1r}` to round the display to a specific number of decimal places. Base-10 `Decimal` displays the stored decimal value with redundant trailing zeros removed.
 
 Use `r"…"`, `r#"…"#`, or `r#tag"…"#tag` for raw strings. Enclose multiline strings in triple double quotes.
 
@@ -500,20 +501,20 @@ end switch
 
 #### 3.3.1 Three-part loops
 
-`for Type name = initial | condition | step statement` initializes once, checks the boolean condition before each iteration, and runs the step statement after the body. The loop binding is mutable. Omit its type to infer it from the initial value. Parenthesize bitwise OR expressions in the initial value or condition.
+`for Type name = initial || condition || step statement` initializes once, checks the boolean condition before each iteration, and runs the step statement after the body. The loop binding is mutable. Omit its type to infer it from the initial value. `||` separates the clauses, and `|` is bitwise OR in any of them. For example, `for mask = 1 | 2 || mask < 5 or mask == 7 || mask += 1`.
 
-Use any valid binding name and any suitable type, including strings. For example, `for word = "a" | len(word) < 4 | word += "a"` visits `"a"`, `"aa"`, and `"aaa"` in order. The condition can be any expression that produces a `bool`.
+Use any valid binding name and any suitable type, including strings. For example, `for word = "a" || len(word) < 4 || word += "a"` visits `"a"`, `"aa"`, and `"aaa"` in order. The condition can be any expression that produces a `bool`.
 
 The last clause accepts an ordinary Axtra statement. It can assign a value, call a procedure, update another binding, or use an `if` block. Use `...` for a longer step statement. The loop body begins after the step statement ends. A `skip` in the body proceeds to the step. A `skip` in the step proceeds to the condition. `break` exits the loop.
 
 ~~~ax
 var sum = 0
-for int i = 1 | i <= 100 | i++
+for int i = 1 || i <= 100 || i++
     sum += i
 end for
 println("{sum}") // 5050
 
-for int i = 1 | i <= 256 | i *= 2
+for int i = 1 || i <= 256 || i *= 2
     println("{i}") // Prints 1, 2, 4, and so on through 256
 end for
 ~~~
@@ -523,7 +524,7 @@ def int successor(int current)
     (current + 3)
 end def
 
-for int i = 1 | i < 10 | i = successor(i)
+for int i = 1 || i < 10 || i = successor(i)
     println("{i}") // 1, 4, 7
 end for
 ~~~
@@ -531,7 +532,7 @@ end for
 Use `(first, second, ...)` to initialize multiple loop bindings. The compiler infers each type separately. Multiple-value assignment in the step evaluates every right-hand value before updating the bindings.
 
 ~~~ax
-for (left, right, tag) = (1, 2, "") | left <= 8 | (left, right, tag) = (right, left + right, tag + "*")
+for (left, right, tag) = (1, 2, "") || left <= 8 || (left, right, tag) = (right, left + right, tag + "*")
     println("{left} {tag}")
 end for
 ~~~
@@ -540,7 +541,11 @@ end for
 
 Different numeric types can be compared and used in arithmetic directly. Comparisons preserve operand values, so a negative `i64` is smaller than any `u64`. Arithmetic on different fixed-width integers uses the smallest fixed-width type that can represent both operand types, falling back to `Integer` when necessary. Shifts retain the type of the left operand. Mixed arithmetic with reals uses the widest real type involved. `Decimal` takes precedence and uses the current `prec` setting.
 
-Division of fixed-width integers with `/` truncates toward zero. Assignments, function arguments, and return values can supply an expected type for division. For example, `val real ratio = 3 / 4` gives `0.75`. Dividing two `Integer` values preserves the exact result. A `Fraction` with a reduced denominator of 1 displays as an integer.
+Division of fixed-width integers with `/` truncates toward zero. Without an expected type, dividing two reals of the same type uses that type. For example, `3.0 / 4.0` is inferred as `r64`. Assignments, function arguments, and return values can supply an expected type for division. For example, `val real ratio = 3 / 4` gives `0.75`. Dividing two `Integer` values preserves the exact result. A `Fraction` with a reduced denominator of 1 displays as an integer.
+
+`d8` through `d128` use the signed integer range of the indicated width for the coefficient, with a scale that varies by value. A type annotation or literal suffix can read a decimal exactly. For example, `0.1d64 + 0.2d64` gives `0.3`. Addition, subtraction, and remainder align the scales. Multiplication adds them. A coefficient that exceeds the integer range during alignment or arithmetic raises `OverflowError`.
+
+Division generates decimal places from integer quotients and remainders. It stops when the remainder is zero or when appending another digit would exceed capacity. The retained result is truncated toward zero. An overflow during alignment or in the integer quotient raises `OverflowError`. Dividing two values of the same type returns that type. Integer exponents use multiplication, with negative exponents taking the reciprocal through division. Powers with a floating-point or fixed-width decimal exponent return `r64`. Mixed fixed-width decimals and integers use the wider decimal type.
 
 Before a `Decimal` operation, set precision with `prec digits` or `prec digits, base`. The default base is 10, and rounding is to nearest, ties to even. An operation uses the nearest preceding precision setting in scope. Leaving a block restores the outer setting. Finite `r128` values round to 113 binary significant bits.
 
@@ -558,7 +563,7 @@ println("{quotient}, {ratio:.2r}, {numerator / denominator}, {rounded}")
 
 ### 3.5 Exceptions
 
-A `try` block needs at least one `except ErrorType` handler. Handlers are checked in order. To read the error message, write `except ErrorType as name` to bind it as a `str`. Division by zero, out-of-bounds access, input failures, and file errors can be caught. Error types include `Error`, `ArithmeticError`, `DivisionByZero`, `ValueError`, `IndexError`, `InputError`, and `IoError`. The runtime raises these exceptions.
+A `try` block needs at least one `except ErrorType` handler. Handlers are checked in order. To read the error message, write `except ErrorType as name` to bind it as a `str`. Division by zero, out-of-bounds access, input failures, and file errors can be caught. Error types include `Error`, `ArithmeticError`, `DivisionByZero`, `OverflowError`, `ValueError`, `IndexError`, `InputError`, and `IoError`. The runtime raises these exceptions.
 
 ~~~ax
 val int values[] = [10]

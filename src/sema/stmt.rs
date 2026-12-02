@@ -1783,7 +1783,7 @@ impl Compiler {
                     )
                 } else {
                     let counter = if fixed_integer(ty.code()) && right.is_none() {
-                        // The visible values already wrap at the source width.
+                        // The unbounded counter uses the visible source width.
                         ty.clone()
                     } else if ty.integer() {
                         Ty::Scalar(INTEGER)
@@ -2087,6 +2087,7 @@ impl Compiler {
                 "str",
                 "ArithmeticError",
                 "DivisionByZero",
+                "OverflowError",
                 "ValueError",
                 "IndexError",
                 "IoError",

@@ -308,7 +308,7 @@ impl Ratio {
         raw
     }
 
-    pub fn decimal_display(&self, max_significant: Option<u32>) -> String {
+    fn decimal_display(&self) -> String {
         if self.num.is_zero() {
             return "0".into();
         }
@@ -320,11 +320,11 @@ impl Ratio {
             den /= 5_u32;
             fives += 1;
         }
-        let places = if den.is_one() && max_significant.is_none() {
+        let places = if den.is_one() {
             (twos as u32).max(fives)
         } else {
             let exponent = self.exponent(10);
-            (max_significant.unwrap_or(40) as i32 - 1 - exponent).max(0) as u32
+            (39 - exponent).max(0) as u32
         };
         let out = self.fixed(places);
         if places > 0 {
@@ -446,13 +446,10 @@ impl Number {
             },
             Self::Float(x, ty) => display_real(*x, *ty, places),
             Self::Decimal(x) => x.display(places),
-            Self::Quad(x) => {
-                let value = quad::to_ratio(*x);
-                match places {
-                    Some(p) => value.fixed(p),
-                    None => value.decimal_display(Some(36)),
-                }
-            }
+            Self::Quad(x) => match places {
+                Some(p) => quad::to_ratio(*x).fixed(p),
+                None => quad::display_shortest(*x),
+            },
             Self::Exact(x, _) => match places {
                 Some(p) => x.fixed(p),
                 None if x.den.is_one() => x.num.to_string(),
@@ -467,14 +464,6 @@ pub fn display_real(value: f64, ty: u32, places: Option<u32>) -> String {
         Some(p) => format!("{value:.p$}", p = p as usize),
         None if ty == R32 => (value as f32).to_string(),
         None => value.to_string(),
-    }
-}
-
-pub fn int_width(ty: u32) -> Option<(usize, bool)> {
-    match ty {
-        I8..=I128 => Some((8_usize << (ty - I8), true)),
-        U8..=U128 => Some((8_usize << (ty - U8), false)),
-        _ => None,
     }
 }
 

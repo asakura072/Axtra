@@ -288,25 +288,27 @@ impl Decimal {
     pub(super) fn display(&self, places: Option<u32>) -> String {
         if self.radix != 10 || places.is_some() {
             let value = self.to_ratio();
-            return places.map_or_else(|| value.decimal_display(None), |p| value.fixed(p));
+            return places.map_or_else(|| value.decimal_display(), |p| value.fixed(p));
         }
-        let mut digits = self.coefficient.to_string();
-        if self.exponent >= 0 {
-            digits.extend(std::iter::repeat_n('0', self.exponent as usize));
-            return digits;
-        }
-        let negative = digits.starts_with('-');
-        let start = usize::from(negative);
-        let places = self.exponent.unsigned_abs() as usize;
-        if digits.len() - start <= places {
-            let zeros = places - (digits.len() - start);
-            digits.insert_str(start, &format!("0.{:0>zeros$}", ""));
-        } else {
-            digits.insert(digits.len() - places, '.');
-        }
-        digits.truncate(digits.trim_end_matches('0').trim_end_matches('.').len());
-        digits
+        plain_decimal(self.coefficient.to_string(), self.exponent)
     }
+}
+
+pub(super) fn plain_decimal(mut digits: String, exponent: i32) -> String {
+    if exponent >= 0 {
+        digits.extend(std::iter::repeat_n('0', exponent as usize));
+        return digits;
+    }
+    let start = usize::from(digits.starts_with('-'));
+    let places = exponent.unsigned_abs() as usize;
+    if digits.len() - start <= places {
+        let zeros = places - (digits.len() - start);
+        digits.insert_str(start, &format!("0.{:0>zeros$}", ""));
+    } else {
+        digits.insert(digits.len() - places, '.');
+    }
+    digits.truncate(digits.trim_end_matches('0').trim_end_matches('.').len());
+    digits
 }
 
 #[cfg(test)]
@@ -352,7 +354,7 @@ mod tests {
                         }
                         assert_eq!(a.compare(&b), Some(exact_a.compare(&exact_b)));
                         if radix == 10 {
-                            assert_eq!(a.display(None), exact_a.decimal_display(None));
+                            assert_eq!(a.display(None), exact_a.decimal_display());
                         }
                     }
                 }

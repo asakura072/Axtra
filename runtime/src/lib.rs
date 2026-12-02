@@ -1,5 +1,6 @@
 #[path = "../../src/abi.rs"]
 mod abi;
+mod bounded_decimal;
 mod cli;
 #[cfg(all(any(windows, target_os = "linux", target_os = "macos"), not(feature = "interpreter")))]
 mod dll;
@@ -52,6 +53,7 @@ enum MathOperation {
 #[derive(Clone)]
 enum Value {
     Number(Number),
+    BoundedDecimal(bounded_decimal::Decimal),
     Text(Rc<str>),
     Bool(bool),
     Pointer(usize),
@@ -91,10 +93,10 @@ impl Fault {
 
 impl From<String> for Fault {
     fn from(message: String) -> Self {
-        let kind = if message == "division by zero" {
-            "DivisionByZero"
-        } else {
-            "ValueError"
+        let kind = match message.as_str() {
+            "division by zero" => "DivisionByZero",
+            "integer overflow" | "fixed decimal overflow" => "OverflowError",
+            _ => "ValueError",
         };
         Self { kind, message }
     }
@@ -241,6 +243,7 @@ impl State {
             Some(Value::Number(n)) => {
                 n.compare(&Number::Exact(Ratio::int(0), I32)) != Some(Ordering::Equal)
             }
+            Some(Value::BoundedDecimal(value)) => !value.is_zero(),
             Some(Value::Char(c)) => *c != '\0',
             Some(Value::Text(t)) => !t.is_empty(),
             Some(Value::Array { values, .. }) => !values.is_empty(),
@@ -252,6 +255,7 @@ impl State {
     fn compare(&self, a: Handle, b: Handle) -> Option<Ordering> {
         match (self.value(a), self.value(b)) {
             (Some(Value::Number(a)), Some(Value::Number(b))) => a.compare(b),
+            (Some(Value::BoundedDecimal(a)), Some(Value::BoundedDecimal(b))) => Some(a.compare(*b)),
             (Some(Value::Enum { kind: x, value: a }), Some(Value::Enum { kind: y, value: b }))
                 if x == y =>
             {
@@ -305,6 +309,7 @@ impl State {
         let places = format_places(spec);
         let text = match value.unwrap() {
             Value::Number(n) => n.display(places),
+            Value::BoundedDecimal(n) => n.display(places),
             Value::Array { values, .. } => {
                 self.display_array(values, |state, value| state.display(value, "?"))?
             }
@@ -353,6 +358,9 @@ impl State {
                     .ok_or_else(|| Fault::new("ValueError", "expected one character"))?;
                 Value::Char(c)
             }
+            ty if bounded_decimal(ty) => Value::BoundedDecimal(
+                bounded_decimal::Decimal::literal(text, ty).map_err(str::to_owned)?
+            ),
             _ => Value::Number(number::read_number(text, ty, prec)?),
         };
         Ok(self.allocate(value))
@@ -367,6 +375,9 @@ impl State {
             return Ok(a);
         }
         let value = self.value(a).unwrap();
+        if bounded_decimal(ty) || matches!(value, Value::BoundedDecimal(_)) && numeric(ty) {
+            return self.cast_bounded_decimal(a, context);
+        }
         if ty == STR {
             if matches!(value, Value::Text(_)) {
                 return Ok(a);
@@ -411,6 +422,49 @@ impl State {
             _ => number::binary(op, &self.number(a)?, &self.number(b)?, ty, prec),
         }?;
         Ok(self.allocate(Value::Number(value)))
+    }
+
+    fn bounded_decimal(&self, id: Handle) -> FaultResult<bounded_decimal::Decimal> {
+        if let Some(Value::BoundedDecimal(value)) = self.value(id) {
+            Ok(*value)
+        } else {
+            Err(Fault::new("ValueError", "expected a fixed decimal"))
+        }
+    }
+
+    fn cast_bounded_decimal(&mut self, id: Handle, context: u64) -> FaultResult<Handle> {
+        use bounded_decimal::Decimal;
+        if id == 0 {
+            return Ok(0);
+        }
+        let (ty, precision) = number::context(context);
+        let value = self.value(id).ok_or_else(|| Fault::new("ValueError", "invalid decimal operand"))?;
+        if bounded_decimal(ty) {
+            let decimal = match value {
+                Value::BoundedDecimal(value) => value.convert(ty),
+                Value::Number(Number::Fixed(value)) => {
+                    let coefficient = if value.signed() {
+                        value.bits as i128
+                    } else {
+                        i128::try_from(value.bits).map_err(|_| "fixed decimal overflow".to_owned())?
+                    };
+                    Decimal::from_integer(coefficient, ty)
+                }
+                Value::Text(text) => Decimal::literal(text, ty),
+                _ => return Err(Fault::new("ValueError", "expected a fixed decimal, integer or base-ten string")),
+            }.map_err(str::to_owned)?;
+            return Ok(self.allocate(Value::BoundedDecimal(decimal)));
+        }
+
+        let decimal = self.bounded_decimal(id)?;
+        let value = match ty {
+            STR => Value::Text(decimal.display(None).into()),
+            R32 => Value::Number(Number::Float(f64::from(decimal.display(None).parse::<f32>().unwrap()), R32)),
+            R64 => Value::Number(Number::Float(decimal.display(None).parse::<f64>().unwrap(), R64)),
+            ty if fixed_integer(ty) => Value::Number(Number::Fixed(Fixed::new(decimal.trunc() as u128, ty))),
+            _ => Value::Number(number::read_number(&decimal.display(None), ty, precision)?),
+        };
+        Ok(self.allocate(value))
     }
 
     fn index(&self, id: Handle) -> FaultResult<usize> {
@@ -952,6 +1006,46 @@ impl State {
                     .ok_or_else(|| Fault::new("ValueError", "expected a scalar value"))?;
                 Ok(self.allocate(Value::Text(text.into())))
             }
+            BOUNDED_DECIMAL_LITERAL => {
+                self.literal(text, a)
+            }
+            BOUNDED_DECIMAL_NEG => {
+                if a == 0 {
+                    return Ok(0);
+                }
+                let value = self.bounded_decimal(a)?.neg().map_err(str::to_owned)?;
+                Ok(self.allocate(Value::BoundedDecimal(value)))
+            }
+            BOUNDED_DECIMAL_CAST => self.cast_bounded_decimal(a, b),
+            INTEGER_OVERFLOW_FAULT => Err(Fault::new("OverflowError", "integer overflow")),
+            BOUNDED_DECIMAL_BINARY => {
+                if matches!(text, "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                    return Ok(self.comparison(text, self.compare(a, b), a != 0 && b != 0));
+                }
+                if a == 0 || b == 0 {
+                    return Ok(0);
+                }
+                let a = self.bounded_decimal(a)?;
+                let result = if text == "**" {
+                    let (negative, magnitude) = match self.value(b) {
+                        Some(Value::Number(Number::Fixed(n))) => {
+                            let negative = n.signed() && (n.bits as i128) < 0;
+                            let magnitude = if negative { (n.bits as i128).unsigned_abs() } else { n.bits };
+                            (negative, magnitude)
+                        }
+                        _ => {
+                            let exponent = self.exact_integer(b)?;
+                            let magnitude = exponent.magnitude().to_u128()
+                                .ok_or_else(|| Fault::new("ValueError", "exponent is too large"))?;
+                            (exponent.sign() == num_bigint::Sign::Minus, magnitude)
+                        }
+                    };
+                    a.power(negative, magnitude)
+                } else {
+                    a.binary(text, self.bounded_decimal(b)?)
+                }.map_err(str::to_owned)?;
+                Ok(self.allocate(Value::BoundedDecimal(result)))
+            }
             FIXED_LITERAL => Ok(self.allocate(Value::Number(Number::Fixed(Fixed::literal(
                 text,
                 (a & 255) as u32,
@@ -961,21 +1055,25 @@ impl State {
                     return Ok(0);
                 }
                 let n = self.fixed(a)?;
-                let bits = if OP == FIXED_NEG {
-                    n.bits.wrapping_neg()
+                let result = if OP == FIXED_NEG && c & WRAP == 0 {
+                    n.checked_neg().map_err(str::to_owned)?
                 } else {
-                    !n.bits
+                    let bits = if OP == FIXED_NEG { n.bits.wrapping_neg() } else { !n.bits };
+                    Fixed::new(bits, n.ty)
                 };
-                Ok(self.allocate(Value::Number(Number::Fixed(Fixed::new(bits, n.ty)))))
+                Ok(self.allocate(Value::Number(Number::Fixed(result))))
             }
             FIXED_ADD..=FIXED_POW => {
                 if a == 0 || b == 0 {
                     return Ok(0);
                 }
-                let result = self
-                    .fixed(a)?
-                    .binary::<OP>(self.fixed(b)?)
-                    .map_err(str::to_owned)?;
+                let lhs = self.fixed(a)?;
+                let rhs = self.fixed(b)?;
+                let result = if c & WRAP == 0 {
+                    lhs.checked_binary::<OP>(rhs)
+                } else {
+                    lhs.binary::<OP>(rhs)
+                }.map_err(str::to_owned)?;
                 Ok(self.allocate(Value::Number(Number::Fixed(result))))
             }
             INTEGER_POW => {
@@ -1399,7 +1497,7 @@ pub extern "C" fn ax_matches(text: *const u8, size: u64) -> u32 {    let kind = 
         kind == err.kind
             || kind == "Error"
             || kind == "str"
-            || kind == "ArithmeticError" && err.kind == "DivisionByZero"
+            || kind == "ArithmeticError" && matches!(err.kind, "DivisionByZero" | "OverflowError")
     }))
 }
 

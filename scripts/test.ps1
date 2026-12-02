@@ -32,14 +32,14 @@ try {
             if ($Interpreter) {
                 $interpreted = if ($InputLine) { $InputLine | & $Interpreter $source @ProgramArgs } else { & $Interpreter $source @ProgramArgs }
                 if ($LASTEXITCODE -ne 0 -or ($interpreted -join [char]10) -cne ($Expected -join [char]10)) {
-                    throw "Interpreter failed for $Name. Expected $($Expected -join ' | '). Actual $($interpreted -join ' | ')."
+                    throw "Interpreter failed for $Name. Expected $($Expected -join ' || '). Actual $($interpreted -join ' || ')."
                 }
             }
         } finally {
             Pop-Location
         }
         if (($actual -join [char]10) -cne ($Expected -join [char]10)) {
-            throw "Output mismatch for $Name. Expected $($Expected -join ' | '). Actual $($actual -join ' | ')."
+            throw "Output mismatch for $Name. Expected $($Expected -join ' || '). Actual $($actual -join ' || ')."
         }
     }
 
@@ -146,18 +146,18 @@ println("{total}:{answer()}")
     $threePartFixture = Join-Path $directory 'three-part-for-fixture.ax'
     @'
 var sum = 0
-for int i = 1 | i <= 100 | i++
+for int i = 1 || i <= 100 || i++
     sum += i
 end for
 
 var powers = 0
-for int i = 1 | i <= 256 | i *= 2
+for int i = 1 || i <= 256 || i *= 2
     powers += i
 end for
 
 val i = 100
 var digits = 0
-for int i = 0 | i < 5 | i++
+for int i = 0 || i < 5 || i++
     i += 1
     if i == 3
         skip
@@ -166,15 +166,15 @@ for int i = 0 | i < 5 | i++
 end for
 
 var bits = 0
-for mask = (1 | 2) | (mask | 2) < 8 | mask <<= 1
+for mask = 1 | 2 || (mask | 2) < 8 || mask <<= 1
     bits += mask
 end for
 
 var updates = 0
-for j = 1 | j < 1 | updates++
+for j = 1 || j < 1 || updates++
     assert(false)
 end for
-for j = 1 | j < 2 | updates++
+for j = 1 || j < 2 || updates++
     break
 end for
 println("{sum}:{powers}:{i}:{digits}:{bits}:{updates}")
@@ -188,22 +188,22 @@ def int successor(int current)
 end def
 
 var positions = 0
-for i = 1 | i < 10 | i = successor(i)
+for i = 1 || i < 10 || i = successor(i)
     positions += i
 end for
 
 var active = true
-for _ = 0 | active | println("ran the step")
+for _ = 0 || active || println("ran the step")
     active = false
 end for
 
 var visits = 0
-for j = 1 | j < 5 | break
+for j = 1 || j < 5 || break
     visits += 1
 end for
 
 var total = 0
-for k = 1 | k <= 5 | ...
+for k = 1 || k <= 5 || ...
     if k < 3
         k += 2
         skip
@@ -214,7 +214,7 @@ for k = 1 | k <= 5 | ...
 end for
 
 var reads = 0
-for n = 1 | n < 3 | val _snapshot = n
+for n = 1 || n < 3 || val _snapshot = n
     reads += n
     n++
 end for
@@ -228,15 +228,15 @@ def bool keep_growing(str value)
     (len(value) < 4)
 end def
 
-for str word = "a" | keep_growing(word) | word += "a"
+for str word = "a" || keep_growing(word) || word += "a"
     println("{word}")
 end for
-for phase = "cold" | phase != "done" | phase = "done"
+for phase = "cold" || phase != "done" || phase = "done"
     println("{phase}")
 end for
 
 var series = 0
-for (left, right, tag) = (1, 2, "") | left <= 8 and len(tag) <= 5 | (left, right, tag) = (right, left + right, tag + "*")
+for (left, right, tag) = (1, 2, "") || left <= 8 and len(tag) <= 5 || (left, right, tag) = (right, left + right, tag + "*")
     series = series * 10 + left
 end for
 assert(series == 12358)
@@ -348,7 +348,7 @@ println("free OK")
         'short=false/true'
         'array loops=17'
         'unbounded=[2, 3, 4, 2, 4, 6, 0, -2, -4, 7]'
-        'range boundary=2:-128'
+        'range boundary=2:127'
         'range step must be nonzero'
         'kept fault: division by zero'
         'caught without a binding'
@@ -358,6 +358,108 @@ println("free OK")
         'delayed=11:13'
         'inferred array=[11, 13]'
     )
+    $divisionFixture = Join-Path $directory 'inferred-real-division-fixture.ax'
+    @'
+val quotient = 771.56 / 120.56
+val r32 left = 3.0
+val r32 right = 4.0
+val narrow = left / right
+val integer = 3 / 4
+val real fractional = 3 / 4
+val after_division = (3 / 4) as r64
+val before_division = (3 as r64) / 4
+val narrowed_literal = 256 as u8
+val widened_result = (1.000000000000000000000000000000001 + 0.0) as r128
+val widened_literal = 1.000000000000000000000000000000001 as r128
+val r128 precise_literal = 1.000000000000000000000000000000001
+assert(widened_result == 1 and widened_literal == widened_result and precise_literal > widened_literal)
+println("{after_division}:{before_division}:{narrowed_literal}")
+println("{quotient:.6r}")
+println("{narrow}:{integer}:{fractional}")
+'@ | Set-Content -LiteralPath $divisionFixture -Encoding utf8
+    Assert-Program 'inferred-real-division' $divisionFixture @('0:0.75:0', '6.399801', '0.75:0:0.75')
+    $floatFixture = Join-Path $directory 'float-display-fixture.ax'
+    @'
+val r32 low = 0.1 + 0.2
+val r64 normal = 0.1 + 0.2
+val r128 wide = 0.1 + 0.2
+val r128 simple = 0.1
+prec 34
+val Decimal exact = 0.1 + 0.2
+println("{low}:{normal}:{wide}:{simple}:{exact}")
+println("{low:.1r}:{normal:.1r}:{wide:.1r}:{exact:.1r}")
+assert(format("{simple}") == "0.1")
+assert(simple as str == "0.1")
+'@ | Set-Content -LiteralPath $floatFixture -Encoding utf8
+    Assert-Program 'float-display' $floatFixture @(
+        '0.3:0.30000000000000004:0.30000000000000000000000000000000004:0.1:0.3'
+        '0.3:0.3:0.3:0.3'
+    )
+    $fixedFixture = Join-Path $directory 'checked-and-decimal-fixture.ax'
+    @'
+val u8 top = 255
+assert(wrap(top + 1) == 0)
+assert(wrap(256) == 256)
+try
+    var u8 count = top
+    count++
+    assert(false)
+except OverflowError
+end try
+
+val i8 least = -128
+try
+    val _must_throw = -least
+    assert(false)
+except ArithmeticError
+end try
+assert(wrap(-least) == least)
+assert(wrap(least / -1) == least)
+try
+    val _left = top << 1
+    assert(false)
+except OverflowError
+end try
+try
+    val _power = top ** 2
+    assert(false)
+except OverflowError
+end try
+
+val d8 short = 0.1
+val d16 narrow = 0.9
+val d32 medium = 0.12 * 0.34
+val d64 large = 0.1 + 0.2
+val d128 huge = 0.30000000000000000000000000000000004
+assert(large == 0.3d64)
+assert(short + 0.2d8 == 0.3d8)
+val d16 divisor = 0.11
+val quotient = narrow / divisor
+val d8 eight = 8
+val half = eight ** -1
+val Integer exponent = -1
+assert((eight ** exponent) == half)
+val irrational = 2d32 ** 0.5
+assert(irrational > 1.414 and irrational < 1.415)
+assert((34 as d16) == 34d16)
+assert(("0.0034" as d32) == 0.0034d32)
+assert((1.7d16 as i32) == 1)
+assert((0.125d16 as r64) == 0.125)
+assert((narrow % divisor) == 0.02d16)
+try
+    val _alignment = 13d8 - 0.3d8
+    assert(false)
+except OverflowError
+end try
+try
+    val _division = 1d16 / 0d16
+    assert(false)
+except DivisionByZero
+end try
+println("{large}:{medium}:{quotient}:{half}:{huge}")
+'@ | Set-Content -LiteralPath $fixedFixture -Encoding utf8
+    Assert-Program 'checked-and-decimal' $fixedFixture @('0.3:0.0408:8.181:0.125:0.30000000000000000000000000000000004')
+    Assert-Diagnostic 'checked_literal' 'val u8 _value = 256' 'integer literal 256 overflows u8'
     Assert-Program 'numeric' 'tests/numeric.ax' @(
         'native=-128:0:-1:0:0.75:0.75:7:546142:1.5:1.625:-170141183460469231731687303715884105728'
         'exact=2/3:1:100000000000000000000000000000000000000000000:1/8:512'
@@ -602,7 +704,6 @@ end def'
     }
     Assert-Diagnostic 'move' ('var a = "text"', 'val mv b = a', 'println("{a}")' -join [char]10) 'a was moved'
     Assert-Diagnostic 'no_precision' 'Decimal x = 1/3' 'Decimal requires a preceding prec'
-    Assert-Diagnostic 'real_context' 'var n = 3.0 / 4.0' 'needs an expected result type'
     Assert-Diagnostic 'partial_return_group' ('def int answer()', '    (2 + 3) ** 2', 'end def' -join [char]10) 'can finish without returning a value'
     Assert-Diagnostic 'bad_end' ('if true', '    println("hi")', '    end if' -join [char]10) 'must align'
     Assert-Diagnostic 'backward_goto' ('@earlier', 'println("hi")', 'goto earlier' -join [char]10) 'only jump downward'
@@ -614,9 +715,9 @@ end def'
     Assert-Diagnostic 'keyword_jump_target' 'goto while' 'cannot use a language keyword or literal'
     Assert-Diagnostic 'declared_jump_target' ('goto destination', 'val destination = 1', '@destination' -join [char]10) 'conflicts with a declaration'
     Assert-Diagnostic 'misaligned_jump_block' ('start destination', '    end destination' -join [char]10) 'must align'
-    Assert-Diagnostic 'for_missing_separator' ('for int i = 1 | i++', 'end for' -join [char]10) 'expected |'
-    Assert-Diagnostic 'for_step_body_scope' ('for i = 1 | i < 3 | i += body_value', '    val body_value = 1', 'end for' -join [char]10) 'unknown variable body_value'
-    Assert-Diagnostic 'for_duplicate_initializer_name' ('for (x, x) = (1, 2) | x < 3 | x++', 'end for' -join [char]10) 'duplicate name x'
+    Assert-Diagnostic 'for_missing_separator' ('for int i = 1 || i++', 'end for' -join [char]10) 'expected ||'
+    Assert-Diagnostic 'for_step_body_scope' ('for i = 1 || i < 3 || i += body_value', '    val body_value = 1', 'end for' -join [char]10) 'unknown variable body_value'
+    Assert-Diagnostic 'for_duplicate_initializer_name' ('for (x, x) = (1, 2) || x < 3 || x++', 'end for' -join [char]10) 'duplicate name x'
     Assert-Diagnostic 'removed_collect' 'collect()' 'unknown function collect'
     Assert-Diagnostic 'len_arity' 'val _value = len()' 'len expects one argument'
     Assert-Diagnostic 'len_type' 'val _value = len(1)' 'len expects an array or a string'
@@ -777,11 +878,13 @@ println("{answer}:{next}")'
             'var rejected = unknown_value'
             'assert(false)'
             'twice(n)'
+            '771.56/120.56'
+            '(3/4) as r64'
             'exit()'
             'println("after exit")'
         ) | & $Interpreter -i -c 'var n = 6' 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0 -or ([regex]::Matches($repl, 'once')).Count -ne 1 -or
-            $repl -notmatch '\.\.\. ' -or $repl -notmatch '>>> 14' -or
+            $repl -notmatch '\.\.\. ' -or $repl -notmatch '>>> 14' -or $repl -notmatch '>>> 6\.399800928998' -or $repl -notmatch '(?m)^>>> 0\r?$' -or
             $repl -notmatch 'unknown variable unknown_value' -or $repl -notmatch 'AssertionError' -or
             ([regex]::Matches($repl, 'Enter exit or exit\(\)')).Count -ne 2 -or $repl -match 'after exit') {
             throw "Interactive session did not retain state or recover from errors. Actual: $repl"

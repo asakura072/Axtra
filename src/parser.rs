@@ -558,7 +558,7 @@ impl Parser {
         if self.symbol("(") {
             let names = self.multi_binding_names()?;
             self.need("=")?;
-            let values = self.expression(0, true)?;
+            let values = self.expr(0)?;
             let init = StmtKind::MultiDecl(Binding::Var, names, values);
             return self.three_part_for(pos, Stmt { pos: initial, kind: init });
         }
@@ -569,7 +569,7 @@ impl Parser {
         };
         let name = self.name()?;
         if self.eat("=") {
-            let value = self.expression(0, true)?;
+            let value = self.expr(0)?;
             let init = StmtKind::Decl(Decl {
                 binding: Binding::Var,
                 moved: false,
@@ -588,9 +588,9 @@ impl Parser {
     }
 
     fn three_part_for(&mut self, pos: Pos, init: Stmt) -> Result<StmtKind> {
-        self.need("|")?;
-        let cond = self.expression(0, true)?;
-        self.need("|")?;
+        self.need("||")?;
+        let cond = self.expr(0)?;
+        self.need("||")?;
         let next = Box::new(self.statement(false)?);
         self.open("for", pos)?;
         let body = self.body()?;

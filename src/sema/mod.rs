@@ -146,6 +146,7 @@ pub(crate) fn scalar_name(code: u32) -> &'static str {
     const NAMES: &[&str] = &[
         "", "str", "bool", "char", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64",
         "u128", "r32", "r64", "r128", "Integer", "Fraction", "Decimal", "null", "any",
+        "", "d8", "d16", "d32", "d64", "d128",
     ];
     NAMES[code as usize]
 }
@@ -158,7 +159,7 @@ fn scalar(name: &str) -> Option<Ty> {
         "int" => I32,
         "uint" => U8 + 2,
         "real" => R64,
-        _ => (1..=NULL).find(|code| scalar_name(*code) == name)?,
+        _ => (1..=NULL).chain(D8..=D128).find(|code| scalar_name(*code) == name)?,
     };
     Some(Ty::Scalar(code))
 }
@@ -343,6 +344,7 @@ fn type_id(types: &Rc<RefCell<ir::TypeTable>>, ty: &Ty) -> ir::TypeId {
             return ir::TYPE_BOXED;
         }
         match ty {
+            Ty::Scalar(code) if bounded_decimal(*code) => ir::TYPE_BOXED,
             Ty::Scalar(code) => *code,
             Ty::Array(element, Some(length)) => {
                 let element = intern(types, element, depth + 1);
@@ -376,6 +378,7 @@ struct Lower {
     entry: bool,
     echo: bool,
     probe: bool,
+    wrapping: bool,
     types: Rc<RefCell<ir::TypeTable>>,
 }
 
@@ -395,6 +398,7 @@ impl Lower {
             entry: id == 0,
             echo: false,
             probe: false,
+            wrapping: false,
         }
     }
 
@@ -653,7 +657,7 @@ fn type_name(name: &str) -> bool {
 fn builtin(name: &str) -> bool {
     matches!(
         name,
-        "print" | "println" | "input" | "len" | "free" | "size_of" | "align_of" | "offset_of"
+        "print" | "println" | "input" | "len" | "free" | "wrap" | "size_of" | "align_of" | "offset_of"
     )
 }
 
@@ -976,6 +980,27 @@ impl Compiler {
 
     fn literal(&self, l: &mut Lower, env: &Scope, ty: Ty, value: &str, pos: Pos) -> Result<Value> {
         let ctx = self.context(&ty, env, pos)?;
+        if fixed_integer(ty.code()) && !l.wrapping {
+            let negative = value.starts_with('-');
+            let code = ty.code();
+            let signed = code <= I128;
+            let width = 8 << if signed { code - I8 } else { code - U8 };
+            let limit = if signed {
+                (1_u128 << (width - 1)) - u128::from(!negative)
+            } else if negative {
+                0
+            } else {
+                u128::MAX >> (128 - width)
+            };
+            let fits = crate::literal::radix(value.strip_prefix('-').unwrap_or(value))
+                .ok()
+                .and_then(|(digits, base)| u128::from_str_radix(digits, base).ok())
+                .is_some_and(|magnitude| magnitude <= limit);
+            if !fits {
+                return Err(Error::new(pos, format!("integer literal {value} overflows {}", ty.describe()))
+                    .help("choose a wider type or use wrap(...) for intentional wrapping"));
+            }
+        }
         let real = match ty.code() {
             R32 => value.parse::<f32>().ok().map(f64::from),
             R64 => value.parse::<f64>().ok(),
@@ -995,6 +1020,7 @@ impl Compiler {
             CHAR => CHAR_LITERAL,
             INTEGER => INTEGER_LITERAL,
             code if fixed_integer(code) => FIXED_LITERAL,
+            code if bounded_decimal(code) => BOUNDED_DECIMAL_LITERAL,
             _ => LITERAL,
         };
         Ok(l.value(op, [ctx.into(), 0.into(), 0.into()], value, ty))

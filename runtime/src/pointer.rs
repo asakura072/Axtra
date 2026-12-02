@@ -35,7 +35,7 @@ fn width(ty: u32) -> usize {
         CHAR | R32 => 4,
         R64 => 8,
         _ => {
-            number::int_width(ty)
+            int_width(ty)
                 .expect("native pointer element type")
                 .0
                 / 8

@@ -140,7 +140,7 @@ impl Compiler {
                 let real = validate_number(body, pos)?;
                 let ty = match suffix {
                     Some(suffix) => {
-                        if real != matches!(suffix.code(), R32 | R64) {
+                        if !bounded_decimal(suffix.code()) && real != matches!(suffix.code(), R32 | R64) {
                             return Err(Error::new(
                                 pos,
                                 format!("literal {raw} does not match its type suffix"),
@@ -208,16 +208,7 @@ impl Compiler {
 
             E::Cast(e, t) => {
                 let dest = self.resolve_type(t, env, pos, false)?;
-                let val = self.expression(
-                    l,
-                    env,
-                    e,
-                    if literal_syntax(e) || division_syntax(e) {
-                        Some(&dest)
-                    } else {
-                        None
-                    },
-                )?;
+                let val = self.expression(l, env, e, None)?;
                 if (matches!(val.ty, Ty::Pointer(_)) || matches!(dest, Ty::Pointer(_)))
                     && !matches!(val.ty, Ty::System(_)) && !matches!(dest, Ty::System(_))
                     && val.ty != NULL_T
@@ -231,7 +222,7 @@ impl Compiler {
                         l.function.blocks[l.current].instructions.last_mut()
                     && *target == value
                 {
-                    // This cast consumes the power's fresh temporary.
+                    // The runtime computes the exact power before truncating it.
                     *ty = INTEGER;
                     args[2] = u64::from(INTEGER).into();
                     return Ok(Value::new(value, dest));
@@ -245,6 +236,16 @@ impl Compiler {
                 self.pointer_load(l, pointer, ty, pos)
             }
             E::Unary(op, a) => {
+                if op == "-" && let E::Number(raw) = &a.kind {
+                    let (body, ty) = number_suffix(raw).map_or((raw.as_str(), expected.cloned()),
+                        |(body, ty)| (body, Some(ty)));
+                    if let Some(ty) = ty
+                        && (bounded_decimal(ty.code()) || fixed_integer(ty.code()) && !validate_number(body, a.pos)?)
+                    {
+                        validate_number(body, a.pos)?;
+                        return self.literal(l, env, ty, &format!("-{body}"), pos);
+                    }
+                }
                 let value = self.expression(l, env, a, expected)?;
                 if let Ty::Record(n, ..) = &value.ty
                     && let Some(&method) = self.methods.get(&(n.clone(), op.clone()))
@@ -268,6 +269,11 @@ impl Compiler {
                         "~" => FIXED_NOT,
                         _ => UNARY,
                     }
+                } else if bounded_decimal(ty.code()) {
+                    if op == "+" {
+                        return Ok(value);
+                    }
+                    BOUNDED_DECIMAL_NEG
                 } else if native_real(ty.code()) {
                     match op.as_str() {
                         "+" => return Ok(value),
@@ -286,7 +292,8 @@ impl Compiler {
                 } else {
                     UNARY
                 };
-                Ok(l.value(operation, [value.arg, ctx.into(), 0.into()], op, ty))
+                let mode = if l.wrapping && operation == FIXED_NEG { WRAP } else { 0 };
+                Ok(l.value(operation, [value.arg, ctx.into(), mode.into()], op, ty))
             }
             E::Binary(op, a, b) => self.binary_expr(l, env, op, a, b, expected),
             E::Array(elems) => self.array(l, env, elems, expected, pos),
@@ -472,6 +479,15 @@ impl Compiler {
         }
         let a = val.ty.code();
         let b = to.code();
+        if bounded_decimal(a) || bounded_decimal(b) {
+            if bounded_decimal(b) && (bounded_decimal(a) || fixed_integer(a) || explicit && matches!(a, STR | ANY))
+                || bounded_decimal(a) && explicit && (numeric(b) || b == STR)
+            {
+                let context = self.context(to, env, pos)?;
+                return Ok(l.value(BOUNDED_DECIMAL_CAST, [val.arg, context.into(), 0.into()], "", to.clone()));
+            }
+            return Err(Error::new(pos, format!("cannot convert {} to {}", val.ty.describe(), to.describe())));
+        }
         if matches!(to, Ty::Scalar(_))
             && (val.ty.numeric() && to.numeric()
                 || explicit
@@ -567,7 +583,9 @@ impl Compiler {
             merge_scope(env, &[previous, next]);
             return Ok(Value::new(result, BOOL_T));
         }
-        let right_hint = if real_power {
+        let right_hint = if bounded_decimal(left.ty.code()) && op == "**" {
+            None
+        } else if real_power {
             hint
         } else if left.ty.high() && op == "**" {
             Some(&Ty::Scalar(INTEGER))
@@ -669,6 +687,16 @@ impl Compiler {
         if matches!(t, Ty::Enum(_)) && !equality {
             return Err(Error::new(pos, "enum values can only use == or !="));
         }
+        if bounded_decimal(a.ty.code()) || bounded_decimal(b.ty.code()) {
+            return self.bounded_decimal_binary(l, env, op, a, b, pos);
+        }
+        if op == "/" && fixed_integer(a.ty.code()) && fixed_integer(b.ty.code())
+            && let Some(want) = expected.filter(|ty| bounded_decimal(ty.code()))
+        {
+            let a = self.convert(l, env, a, want, pos, false)?;
+            let b = self.convert(l, env, b, want, pos, false)?;
+            return self.bounded_decimal_binary(l, env, op, a, b, pos);
+        }
         let common = a.ty.nominal() == b.ty.nominal() || a.ty == NULL_T || b.ty == NULL_T;
         let high = a.ty.high() && b.ty.high();
         if !common && !high {
@@ -734,29 +762,26 @@ impl Compiler {
             } else {
                 rank
             });
-        } else if op == "/" {
-            if let Some(want) = expected.filter(|t| t.numeric()) {
-                if want != &ty {
-                    if a.ty != NULL_T {
-                        a = self.convert(l, env, a, want, pos, false)?;
-                    }
-                    if b.ty != NULL_T {
-                        b = self.convert(l, env, b, want, pos, false)?;
-                    }
-                    ty = if want.code() == INTEGER {
-                        Ty::Scalar(FRACTION)
-                    } else {
-                        want.clone()
-                    };
-                }
-            } else if !ty.integer() {
-                return Err(Error::new(
-                    pos,
-                    "division of real operands needs an expected result type",
-                ).help("add a result type annotation or cast the whole division, such as (a / b) as r64"));
+        } else if op == "/"
+            && let Some(want) = expected.filter(|t| t.numeric())
+            && want != &ty
+        {
+            if a.ty != NULL_T {
+                a = self.convert(l, env, a, want, pos, false)?;
             }
+            if b.ty != NULL_T {
+                b = self.convert(l, env, b, want, pos, false)?;
+            }
+            ty = if want.code() == INTEGER {
+                Ty::Scalar(FRACTION)
+            } else {
+                want.clone()
+            };
         }
-        let ctx = self.context(&ty, env, pos)?;
+        let mut ctx = self.context(&ty, env, pos)?;
+        if l.wrapping && fixed_integer(ty.code()) {
+            ctx |= WRAP;
+        }
         let operation = if fixed_integer(ty.code()) {
             fixed_binary(op).unwrap_or(BINARY)
         } else if native_real(ty.code()) {
@@ -834,8 +859,51 @@ impl Compiler {
         } else {
             BINARY
         };
-        let ctx = self.context(&ty, env, pos)?;
+        let mut ctx = self.context(&ty, env, pos)?;
+        if l.wrapping && fixed_integer(ty.code()) {
+            ctx |= WRAP;
+        }
         Ok(l.value(opcode, [a.arg, b.arg, ctx.into()], op, ty))
+    }
+
+    fn bounded_decimal_binary(
+        &self, l: &mut Lower, env: &Scope, op: &str, a: Value, b: Value, pos: Pos,
+    ) -> Result<Value> {
+        let left = a.ty.code();
+        let right = b.ty.code();
+        if op == "**" {
+            if bounded_decimal(left) && b.ty.integer() {
+                return Ok(l.value(BOUNDED_DECIMAL_BINARY, [a.arg, b.arg, 0.into()], op, a.ty));
+            }
+            if !a.ty.numeric() || !b.ty.numeric() || b.ty.integer() {
+                return Err(Error::new(pos, "fixed decimal powers require an integer or real exponent"));
+            }
+            let ty = Ty::Scalar(R64);
+            let a = self.convert(l, env, a, &ty, pos, true)?;
+            let b = self.convert(l, env, b, &ty, pos, true)?;
+            let context = self.context(&ty, env, pos)?;
+            return Ok(l.value(REAL_POW, [a.arg, b.arg, context.into()], op, ty));
+        }
+
+        let width = |code| match code {
+            D8..=D128 => Some(code),
+            I8..=I128 => Some(D8 + code - I8),
+            U8..=U128 => Some(D8 + code - U8),
+            _ => None,
+        };
+        let ty = match (width(left), width(right)) {
+            (Some(left), Some(right)) => Ty::Scalar(left.max(right)),
+            (Some(code), None) if b.ty == NULL_T => Ty::Scalar(code),
+            (None, Some(code)) if a.ty == NULL_T => Ty::Scalar(code),
+            _ => return Err(Error::new(pos, "fixed decimals can only mix with other fixed decimals or fixed-width integers")),
+        };
+        let comparison = matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=");
+        if !comparison && !matches!(op, "+" | "-" | "*" | "/" | "%") {
+            return Err(Error::new(pos, format!("{op} does not accept fixed decimals")));
+        }
+        let a = self.convert(l, env, a, &ty, pos, true)?;
+        let b = self.convert(l, env, b, &ty, pos, true)?;
+        Ok(l.value(BOUNDED_DECIMAL_BINARY, [a.arg, b.arg, 0.into()], op, if comparison { BOOL_T } else { ty }))
     }
 
     fn read_variable(&mut self, l: &mut Lower, name: &str, var: &Variable, pos: Pos) -> Result<Value> {
@@ -1259,6 +1327,15 @@ impl Compiler {
                 }
                 if n == "free" {
                     return self.free_call(l, env, args, pos);
+                }
+                if n == "wrap" {
+                    let [expression] = args else {
+                        return Err(Error::new(pos, "wrap expects one expression"));
+                    };
+                    let previous = std::mem::replace(&mut l.wrapping, true);
+                    let value = self.expression(l, env, expression, expected);
+                    l.wrapping = previous;
+                    return value;
                 }
                 self.formatted_call(l, env, n, args, pos)
             }
@@ -2104,7 +2181,7 @@ fn binary_operand_hint(expr: &Expr, hint: Option<&Ty>, comparing: bool) -> Optio
     let preferred = if let Some(hint) = hint {
         if fixed_integer(hint.code()) {
             hint.code()
-        } else if !comparing || hint.code() == INTEGER {
+        } else if !comparing || hint.code() == INTEGER || bounded_decimal(hint.code()) {
             return Some(hint.clone());
         } else {
             I32
@@ -2165,14 +2242,6 @@ fn literal_syntax(e: &Expr) -> bool {
     }
 }
 
-fn division_syntax(e: &Expr) -> bool {
-    match &e.kind {
-        E::Group(e) => division_syntax(e),
-        E::Binary(op, ..) => op == "/",
-        _ => false,
-    }
-}
-
 /// The narrowest signed integer type that holds an integer literal, so a plain
 /// literal stays `int` (i32) until it needs more room.
 fn integer_literal_type(text: &str) -> Option<u32> {
@@ -2200,7 +2269,7 @@ fn integer_literal_type(text: &str) -> Option<u32> {
 /// `3.14r32`. The suffix is part of the literal token, so the numeric body is
 /// what the value parser sees.
 pub(super) fn number_suffix(raw: &str) -> Option<(&str, Ty)> {
-    const SUFFIXES: [(&str, u32); 10] = [
+    const SUFFIXES: [(&str, u32); 15] = [
         ("u16", U16),
         ("u32", U32),
         ("u64", U64),
@@ -2211,11 +2280,17 @@ pub(super) fn number_suffix(raw: &str) -> Option<(&str, Ty)> {
         ("i8", I8),
         ("r32", R32),
         ("r64", R64),
+        ("d128", D128),
+        ("d64", D64),
+        ("d32", D32),
+        ("d16", D16),
+        ("d8", D8),
     ];
     for (text, code) in SUFFIXES {
         if let Some(body) = raw.strip_suffix(text)
             && body.chars().any(|c| c.is_ascii_digit())
             && !body.ends_with(['e', 'E'])
+            && (!bounded_decimal(code) || body.bytes().all(|ch| ch.is_ascii_digit() || ch == b'.'))
         {
             return Some((body, Ty::Scalar(code)));
         }

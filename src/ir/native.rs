@@ -88,6 +88,7 @@ fn native_inputs(op: u32, ty: u32, args: [Arg; 3], text: &str) -> Option<usize> 
         LOGIC if text == "not" => 1,
         FIELD | INDEX_FIXED | LEN | PLACE_INDEX | PLACE_FIELD | PLACE_LOAD => 1,
         PLACE_STORE => 2,
+        FIXED_POW if !matches!(args[2], Arg::Const(mode) if mode & WRAP != 0) => return None,
         FIXED_ADD..=FIXED_POW | REAL_ADD..=REAL_POW | COMPARE_FIXED | COMPARE_REAL | LOGIC => 2,
         _ => return native_math(op).map(|(_, arity)| arity),
     })
@@ -803,6 +804,28 @@ impl Writer {
         self.line(format_args!("native_ok{n}:"));
     }
 
+    fn checked_integer_op(
+        &mut self, op: u32, ty: u32, lhs: &str, rhs: &str, catch: BlockId,
+    ) -> String {
+        let name = match (op, ty <= I128) {
+            (FIXED_ADD, true) => "sadd",
+            (FIXED_ADD, false) => "uadd",
+            (FIXED_SUB | FIXED_NEG, true) => "ssub",
+            (FIXED_SUB | FIXED_NEG, false) => "usub",
+            (FIXED_MUL, true) => "smul",
+            (FIXED_MUL, false) => "umul",
+            _ => unreachable!(),
+        };
+        let bits = width(ty);
+        self.checked_intrinsics.insert((name, bits));
+        let pair = self.result(format_args!(
+            "call {{ i{bits}, i1 }} @llvm.{name}.with.overflow.i{bits}(i{bits} {lhs}, i{bits} {rhs})"
+        ));
+        let overflow = self.result(format_args!("extractvalue {{ i{bits}, i1 }} {pair}, 1"));
+        self.guard_native(&overflow, INTEGER_OVERFLOW_FAULT, [0.into(); 3], "", catch);
+        self.result(format_args!("extractvalue {{ i{bits}, i1 }} {pair}, 0"))
+    }
+
     fn native_op_value(
         &mut self,
         op: u32,
@@ -920,12 +943,15 @@ impl Writer {
         }
         match op {
             FIXED_LITERAL => {
-                let (digits, base) = literal::radix(text).expect("validated fixed literal");
+                let negative = text.starts_with('-');
+                let (digits, base) = literal::radix(text.strip_prefix('-').unwrap_or(text))
+                    .expect("validated fixed literal");
                 let value = digits.chars().fold(0_u128, |value, digit| {
                     value
                         .wrapping_mul(u128::from(base))
                         .wrapping_add(u128::from(digit.to_digit(base).unwrap()))
                 });
+                let value = if negative { value.wrapping_neg() } else { value };
                 return (value & (u128::MAX >> (128 - width(ty)))).to_string();
             }
             BOOL_LITERAL => return literal::boolean_text(text).unwrap_or(false).to_string(),
@@ -940,7 +966,11 @@ impl Writer {
         let left_ty = self.native_kind(args[0]);
         let a = self.load_native(args[0]);
         let llvm = self.type_of(ty);
+        let wrapping = matches!(args[2], Arg::Const(mode) if mode & WRAP != 0);
         match op {
+            FIXED_NEG if !wrapping => return self.checked_integer_op(
+                op, ty, "0", &a, catch.expect("negation fault target"),
+            ),
             FIXED_NEG => return self.result(format_args!("sub {llvm} 0, {a}")),
             FIXED_NOT => return self.result(format_args!("xor {llvm} {a}, -1")),
             REAL_NEG => return self.result(format_args!("fneg double {a}")),
@@ -957,6 +987,11 @@ impl Writer {
         }
         let right_ty = self.native_kind(args[1]);
         let b = self.load_native(args[1]);
+        if !wrapping && matches!(op, FIXED_ADD | FIXED_SUB | FIXED_MUL) {
+            return self.checked_integer_op(
+                op, ty, &a, &b, catch.expect("integer overflow target"),
+            );
+        }
         if op == FIXED_POW {
             if (I8..=I128).contains(&right_ty) {
                 let negative = self.result(format_args!("icmp slt {llvm} {b}, 0"));
@@ -1039,7 +1074,11 @@ impl Writer {
                 let low = self.result(format_args!("icmp eq {llvm} {a}, {min}"));
                 let minus_one = self.result(format_args!("icmp eq {llvm} {b}, -1"));
                 let wraps = self.result(format_args!("and i1 {low}, {minus_one}"));
-                b = self.result(format_args!("select i1 {wraps}, {llvm} 1, {llvm} {b}"));
+                if op == FIXED_DIV && !wrapping {
+                    self.guard_native(&wraps, INTEGER_OVERFLOW_FAULT, [0.into(); 3], "", catch.expect("division fault target"));
+                } else {
+                    b = self.result(format_args!("select i1 {wraps}, {llvm} 1, {llvm} {b}"));
+                }
             }
         } else if matches!(op, FIXED_SHL | FIXED_SHR) {
             let count_width = width(right_ty).max(64);
@@ -1063,6 +1102,15 @@ impl Writer {
                 "shl"
             };
             let value = self.result(format_args!("{insn} {llvm} {a}, {clamped}"));
+            if op == FIXED_SHL && !wrapping {
+                let reverse = if ty <= I128 { "ashr" } else { "lshr" };
+                let restored = self.result(format_args!("{reverse} {llvm} {value}, {clamped}"));
+                let bits_lost = self.result(format_args!("icmp ne {llvm} {restored}, {a}"));
+                let nonzero = self.result(format_args!("icmp ne {llvm} {a}, 0"));
+                let over_width = self.result(format_args!("and i1 {over}, {nonzero}"));
+                let overflow = self.result(format_args!("or i1 {bits_lost}, {over_width}"));
+                self.guard_native(&overflow, INTEGER_OVERFLOW_FAULT, [0.into(); 3], "", catch.expect("shift fault target"));
+            }
             return if signed {
                 value
             } else {

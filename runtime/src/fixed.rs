@@ -1,5 +1,4 @@
 use crate::abi::*;
-use crate::number::int_width;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Fixed {
@@ -21,6 +20,8 @@ impl Fixed {
     }
 
     pub fn literal(raw: &str, ty: u32) -> Self {
+        let negative = raw.starts_with('-');
+        let raw = raw.strip_prefix('-').unwrap_or(raw);
         let (digits, base) = crate::literal::radix(raw).expect("validated literal radix");
         let mut bits = 0_u128;
         for ch in digits.chars() {
@@ -29,7 +30,7 @@ impl Fixed {
                 .wrapping_mul(u128::from(base))
                 .wrapping_add(u128::from(digit));
         }
-        Self::new(bits, ty)
+        Self::new(if negative { bits.wrapping_neg() } else { bits }, ty)
     }
 
     pub fn signed(self) -> bool {
@@ -44,6 +45,83 @@ impl Fixed {
             (self.bits as i128).to_string()
         } else {
             self.bits.to_string()
+        }
+    }
+
+    fn checked(self, bits: Option<u128>) -> Result<Self, &'static str> {
+        let bits = bits.ok_or("integer overflow")?;
+        let value = Self::new(bits, self.ty);
+        (value.bits == bits).then_some(value).ok_or("integer overflow")
+    }
+
+    pub fn checked_neg(self) -> Result<Self, &'static str> {
+        let bits = if self.signed() {
+            (self.bits as i128).checked_neg().map(|x| x as u128)
+        } else {
+            0_u128.checked_sub(self.bits)
+        };
+        self.checked(bits)
+    }
+
+    pub fn checked_binary<const OP: u32>(self, rhs: Self) -> Result<Self, &'static str> {
+        let (a, b) = (self.bits, rhs.bits);
+        match OP {
+            FIXED_ADD | FIXED_SUB | FIXED_MUL => {
+                let bits = if self.signed() {
+                    let (a, b) = (a as i128, b as i128);
+                    match OP {
+                        FIXED_ADD => a.checked_add(b),
+                        FIXED_SUB => a.checked_sub(b),
+                        _ => a.checked_mul(b),
+                    }.map(|x| x as u128)
+                } else {
+                    match OP {
+                        FIXED_ADD => a.checked_add(b),
+                        FIXED_SUB => a.checked_sub(b),
+                        _ => a.checked_mul(b),
+                    }
+                };
+                self.checked(bits)
+            }
+            FIXED_DIV if self.signed() => {
+                if b == 0 {
+                    return Err("division by zero");
+                }
+                self.checked((a as i128).checked_div(b as i128).map(|x| x as u128))
+            }
+            FIXED_SHL => {
+                let shift = u32::try_from(b).map_err(|_| "invalid shift count")?;
+                if shift > 16_000_000 {
+                    return Err("shift count exceeds the numeric resource limit");
+                }
+                if a == 0 {
+                    return Ok(self);
+                }
+                let shifted = self.checked(a.checked_shl(shift))?;
+                let restored = if self.signed() {
+                    ((shifted.bits as i128) >> shift) as u128
+                } else {
+                    shifted.bits >> shift
+                };
+                (restored == a).then_some(shifted).ok_or("integer overflow")
+            }
+            FIXED_POW => {
+                if rhs.negative() {
+                    return Err("negative exponent for a fixed-width integer");
+                }
+                let (mut base, mut exponent, mut result) = (self, b, Self::new(1, self.ty));
+                while exponent != 0 {
+                    if exponent & 1 != 0 {
+                        result = result.checked_binary::<FIXED_MUL>(base)?;
+                    }
+                    exponent >>= 1;
+                    if exponent != 0 {
+                        base = base.checked_binary::<FIXED_MUL>(base)?;
+                    }
+                }
+                Ok(result)
+            }
+            _ => self.binary::<OP>(rhs),
         }
     }
 

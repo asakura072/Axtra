@@ -317,21 +317,6 @@ impl Compiler {
     }
 
     fn random_bound(&mut self, l: &mut Lower, env: &mut Scope, e: &Expr, ty: &Ty) -> Result<Arg> {
-        let value = self.expression(l, env, e, Some(ty))?;
-        if value.ty != *ty {
-            return Err(Error::new(
-                e.pos,
-                format!(
-                    "random bound must be {}, found {}",
-                    ty.describe(),
-                    value.ty.describe()
-                ),
-            )
-            .help(format!(
-                "use as {} for an explicit conversion",
-                ty.describe()
-            )));
-        }
         if fixed_integer(ty.code())
             && let Some((body, radix, negative)) = integer_literal(e, false)
         {
@@ -351,6 +336,21 @@ impl Compiler {
                     format!("random bound is outside the range of {}", ty.describe()),
                 ));
             }
+        }
+        let value = self.expression(l, env, e, Some(ty))?;
+        if value.ty != *ty {
+            return Err(Error::new(
+                e.pos,
+                format!(
+                    "random bound must be {}, found {}",
+                    ty.describe(),
+                    value.ty.describe()
+                ),
+            )
+            .help(format!(
+                "use as {} for an explicit conversion",
+                ty.describe()
+            )));
         }
         Ok(value.arg)
     }
@@ -416,7 +416,10 @@ fn constant_seed_literal(e: &Expr, negative: bool) -> Option<(&str, u32, bool)> 
                 && ty.dimensions.is_empty()
                 && ty.args.is_empty() =>
         {
-            constant_seed_literal(inner, negative)
+            let (digits, radix, negative) = constant_seed_literal(inner, negative)?;
+            // Fold only when the literal fits its inferred signed type before the cast.
+            i128::from_str_radix(digits, radix).ok()?;
+            Some((digits, radix, negative))
         }
         E::Number(raw)
             if super::expr::number_suffix(raw).is_none()

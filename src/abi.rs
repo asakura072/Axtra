@@ -21,6 +21,12 @@ pub const FRACTION: u32 = 18;
 pub const DECIMAL: u32 = 19;
 pub const NULL: u32 = 20;
 pub const ANY: u32 = 21;
+pub const D8: u32 = 23;
+pub const D16: u32 = 24;
+pub const D32: u32 = 25;
+pub const D64: u32 = 26;
+pub const D128: u32 = 27;
+pub const WRAP: u64 = 1 << 63;
 
 pub const LITERAL: u32 = 1;
 pub const CAST: u32 = 2;
@@ -321,6 +327,11 @@ pub const PAT_REGEX: u32 = 298;
 pub const STR_LEN: u32 = 299;
 pub const DYNAMIC_LEN: u32 = 300;
 pub const ARRAY_FREE: u32 = 301;
+pub const BOUNDED_DECIMAL_LITERAL: u32 = 302;
+pub const BOUNDED_DECIMAL_BINARY: u32 = 303;
+pub const BOUNDED_DECIMAL_NEG: u32 = 304;
+pub const BOUNDED_DECIMAL_CAST: u32 = 305;
+pub const INTEGER_OVERFLOW_FAULT: u32 = 306;
 pub const RAND_DEFAULT: u64 = u64::MAX - 2;
 pub const NATIVE_POINTER: u32 = 22;
 // Compiler-only layout queries. LLVM folds these using the target data layout.
@@ -628,6 +639,11 @@ macro_rules! runtime_entries {
             STR_LEN => ax_str_length,
             DYNAMIC_LEN => ax_dynamic_length,
             ARRAY_FREE => ax_array_free,
+            BOUNDED_DECIMAL_LITERAL => ax_bounded_decimal_literal,
+            BOUNDED_DECIMAL_BINARY => ax_bounded_decimal_binary,
+            BOUNDED_DECIMAL_NEG => ax_bounded_decimal_neg,
+            BOUNDED_DECIMAL_CAST => ax_bounded_decimal_cast,
+            INTEGER_OVERFLOW_FAULT => ax_integer_overflow,
             RANDINT => ax_randint,
             RANDREAL => ax_randreal,
             RANDBITS => ax_randbits,
@@ -664,7 +680,19 @@ macro_rules! runtime_entries {
 pub(crate) use {native_math_entries, runtime_entries};
 
 pub fn numeric(ty: u32) -> bool {
-    (I8..=DECIMAL).contains(&ty)
+    (I8..=DECIMAL).contains(&ty) || bounded_decimal(ty)
+}
+
+pub fn int_width(ty: u32) -> Option<(usize, bool)> {
+    match ty {
+        I8..=I128 => Some((8_usize << (ty - I8), true)),
+        U8..=U128 => Some((8_usize << (ty - U8), false)),
+        _ => None,
+    }
+}
+
+pub fn bounded_decimal(ty: u32) -> bool {
+    (D8..=D128).contains(&ty)
 }
 
 pub fn fixed_integer(ty: u32) -> bool {
