@@ -1,0 +1,18 @@
+[package]
+name = "yamaquasi"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.80"
+license = "BSD-3-Clause"
+repository = "https://github.com/remyoudompheng/yamaquasi"
+publish = false
+
+[dependencies]
+bitvec_simd = "0.20"
+bnum = { version = "0.8", features = ["numtraits"] }
+num-bigint = "0.5.1"
+num-integer = "0.1"
+num-traits = "0.2"
+rand = "0.8"
+rayon = "1.12"
+wide = "0.7"

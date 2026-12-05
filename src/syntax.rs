@@ -60,6 +60,23 @@ pub fn normalize(source: &str) -> Cow<'_, str> {
     }
 }
 
+pub const REPL_INPUT_PROMPT: &str = ">>> ";
+pub const REPL_CONTINUATION_PROMPT: &str = "... ";
+
+pub fn strip_repl_prompts(mut line: &str) -> &str {
+    while let Some(rest) = line
+        .strip_prefix(REPL_INPUT_PROMPT)
+        .or_else(|| line.strip_prefix(REPL_CONTINUATION_PROMPT))
+    {
+        line = rest;
+    }
+    match line {
+        ">>>\n" | "...\n" => "\n",
+        ">>>" | "..." => "",
+        _ => line,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextLiteral {
     pub text: String,
@@ -408,13 +425,24 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn scan(&mut self) -> Result<()> {
+    fn scan(&mut self, source_prompts: bool) -> Result<()> {
         const SYMBOLS: &[&str] = &[
             "**=", "<<=", ">>=", "==", "!=", "<=", ">=", "++", "--", "**", "<<", ">>", "+=", "-=",
             "*=", "/=", "%=", "&=", "|=", "^=", "||", "..", "(", ")", "{", "}", "[", "]", ";", ",", ":",
             ".", "@", "=", "+", "-", "*", "/", "%", "&", "|", "^", "~", "<", ">",
         ];
         while let Some(c) = self.ch(0) {
+            if source_prompts && self.pos.col == 1 {
+                while self.starts(REPL_INPUT_PROMPT) || self.starts(REPL_CONTINUATION_PROMPT) {
+                    self.skip(REPL_INPUT_PROMPT.len());
+                }
+                if (self.starts(">>>") || self.starts("...")) && matches!(self.ch(3), None | Some('\n')) {
+                    self.skip(3);
+                }
+                if self.pos.col > 1 {
+                    continue;
+                }
+            }
             let pos = self.pos;
             let offset = self.next;
             if c == '\n' {
@@ -481,9 +509,11 @@ impl<'a> Lexer<'a> {
     }
 }
 
-pub(crate) fn lex(input: &[char], offset: usize, pos: Pos) -> Vec<At> {
+pub(crate) fn lex(
+    input: &[char], offset: usize, pos: Pos, source_prompts: bool,
+) -> Vec<At> {
     let mut lexer = Lexer::new(input, offset, pos);
-    if let Err(error) = lexer.scan() {
+    if let Err(error) = lexer.scan(source_prompts) {
         lexer.tokens.push(At {
             pos: error.pos,
             token: Token::Error(error),

@@ -773,6 +773,8 @@ fn link_runtime(
             "-luserenv",
             "-lws2_32",
             "-ldbghelp",
+            "-lbcrypt",
+            "-ladvapi32",
         ]);
     } else if target.contains("linux") {
         cc.args(["-ldl", "-lpthread", "-lm"]);
@@ -788,7 +790,16 @@ fn link_runtime(
             cc.arg("-lresolv");
         }
     } else if target.ends_with("-windows-gnu") {
-        cc.args(["-lws2_32", "-luserenv", "-lbcrypt", "-lntdll"]);
+        cc.args(["-lws2_32", "-luserenv", "-lbcrypt", "-ladvapi32", "-lntdll"]);
+    }
+    if target.contains("-windows-") {
+        // COFF linkers resolve references from selected archive members before
+        // removing unused sections. Import libraries supply those definitions;
+        // only surviving live references become imports in the executable.
+        cc.args(["-luser32", "-lgdi32", "-lcomctl32", "-lcomdlg32", "-lole32", "-lshell32", "-lshlwapi", "-ldwmapi", "-lmsimg32"]);
+    }
+    if target.contains("darwin") && symbols.iter().any(|symbol| symbol.starts_with("ax_gui_")) {
+        cc.args(["-framework", "AppKit", "-framework", "Foundation", "-lobjc"]);
     }
     Ok(())
 }

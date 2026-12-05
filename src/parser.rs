@@ -7,10 +7,13 @@ use crate::syntax::{self, At, Error, Pos, Result, Token};
 struct Parser {
     input: Vec<char>,
     tokens: Vec<At>,
+    source_prompts: bool,
     next: usize,
     blocks: Vec<(Cow<'static, str>, Pos)>,
     jump_points: HashMap<String, Pos>,
     jumps: Vec<(String, Pos)>,
+    gui_dimension: bool,
+    gui_children: bool,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -25,22 +28,26 @@ pub fn parse(source: &str) -> Result<Vec<Stmt>> {
 }
 
 pub(crate) fn parse_at(source: &str, line: usize) -> Result<Vec<Stmt>> {
-    Parser::new(source, Pos { line, col: 1 }).program()
+    Parser::new(source, Pos { line, col: 1 }, true).program()
 }
 
 pub fn parse_interactive(source: &str, line: usize) -> Result<Vec<Stmt>> {
     let source = syntax::normalize(source);
     let source = source.strip_suffix('\n').unwrap_or(&source);
-    let mut p = Parser::new(source, Pos { line, col: 1 });
+    let mut p = Parser::new(source, Pos { line, col: 1 }, false);
     p.program().map_err(|err| {
         let eof = p.tokens.last().unwrap().pos;
-        let incomplete = err.incomplete || p.eof() && err.pos == eof;
+        // The lexer also emits an EOF token when it stops on a bad token.
+        // That token's position alone cannot tell us that more input will help.
+        let lex_failed = p.tokens.iter().rev().nth(1)
+            .is_some_and(|at| matches!(at.token, Token::Error(_)));
+        let incomplete = err.incomplete || !lex_failed && p.eof() && err.pos == eof;
         err.at_eof(incomplete)
     })
 }
 
 pub fn parse_expression(source: &str, pos: Pos) -> Result<Expr> {
-    let mut p = Parser::new(source, pos);
+    let mut p = Parser::new(source, pos, false);
     p.lines();
     let expr = p.expr(0)?;
     p.lines();
@@ -51,16 +58,19 @@ pub fn parse_expression(source: &str, pos: Pos) -> Result<Expr> {
 }
 
 impl Parser {
-    fn new(source: &str, pos: Pos) -> Self {
+    fn new(source: &str, pos: Pos, source_prompts: bool) -> Self {
         let input: Vec<char> = syntax::normalize(source).chars().collect();
-        let tokens = syntax::lex(&input, 0, pos);
+        let tokens = syntax::lex(&input, 0, pos, source_prompts);
         Self {
             input,
             tokens,
+            source_prompts,
             next: 0,
             blocks: vec![],
             jump_points: HashMap::new(),
             jumps: vec![],
+            gui_dimension: false,
+            gui_children: false,
         }
     }
 
@@ -252,22 +262,9 @@ impl Parser {
         Ok(())
     }
 
-    fn branch_here(&self, branch: &str, kind: &str) -> bool {
-        if !self.word(branch) {
-            return false;
-        }
-        let col = self.at().pos.col;
-        let (_, current) = self.blocks.last().unwrap();
-        col == current.col
-            || !self.blocks[..self.blocks.len() - 1]
-                .iter()
-                .any(|(k, p)| k.as_ref() == kind && p.col == col)
-    }
-
     fn close(&mut self, allow_omission: bool) -> Result<()> {
         let (kind, start) = self.blocks.pop().unwrap();
-        let col = self.at().pos.col;
-        if self.word("end") && self.word_at(1) == Some(kind.as_ref()) && col == start.col {
+        if self.word("end") && self.word_at(1) == Some(kind.as_ref()) {
             self.bump();
             self.bump();
             return Ok(());
@@ -275,7 +272,7 @@ impl Parser {
         let matches_outer = if self.word("end") {
             self.blocks
                 .iter()
-                .any(|(k, p)| self.word_at(1) == Some(k.as_ref()) && p.col == col)
+                .any(|(k, _)| self.word_at(1) == Some(k.as_ref()))
         } else {
             let owner = match self.word_at(0) {
                 Some("else") => "if",
@@ -288,17 +285,6 @@ impl Parser {
         if allow_omission && matches_outer {
             return Ok(());
         }
-        if self.word("end") && self.word_at(1) == Some(kind.as_ref()) {
-            return Err(Error::new(
-                self.at().pos,
-                format!(
-                    "end {kind} must align with its opening keyword at column {}",
-                    start.col
-                ),
-            )
-            .related(start, format!("{kind} block starts here"))
-            .help(format!("move end {kind} to column {}", start.col)));
-        }
         Err(Error::new(self.at().pos, format!("expected end {kind}"))
             .related(start, format!("{kind} block starts here")))
     }
@@ -306,6 +292,15 @@ impl Parser {
     fn statement(&mut self, allow_return: bool) -> Result<Stmt> {
         let pos = self.at().pos;
         let kind = match self.word_at(0) {
+            Some("create") if self.word_at(1).is_some_and(crate::gui::component_kind) => {
+                let (component, parent, index) = self.gui_declaration(true)?;
+                StmtKind::GuiCreate(component, parent, index)
+            }
+            Some(_) if self.gui_children && self.gui_header() => {
+                let (component, parent, index) = self.gui_declaration(false)?;
+                StmtKind::GuiCreate(component, parent, index)
+            }
+            Some("window" | "dialog") if self.gui_header() => StmtKind::Gui(self.gui_declaration(false)?.0),
             Some("var" | "val" | "fin") if self.look(1) == &Token::Symbol("(") => {
                 let binding = self.binding().unwrap();
                 let names = self.multi_binding_names()?;
@@ -324,7 +319,7 @@ impl Parser {
                 self.open("if", pos)?;
                 let mut branches = vec![(condition, self.body()?)];
                 let mut fallback = vec![];
-                while self.branch_here("else", "if") {
+                while self.word("else") {
                     self.bump();
                     if self.eat_word("if") {
                         let condition = self.expr(0)?;
@@ -360,7 +355,7 @@ impl Parser {
                 let value = self.expr(0)?;
                 self.open("switch", pos)?;
                 let mut cases = vec![];
-                while self.branch_here("case", "switch") {
+                while self.word("case") {
                     self.bump();
                     let mut values = vec![];
                     if self.eat_word("_") {
@@ -403,7 +398,7 @@ impl Parser {
                 self.open("try", pos)?;
                 let body = self.body()?;
                 let mut handlers = vec![];
-                while self.branch_here("except", "try") {
+                while self.word("except") {
                     self.bump();
                     let ty = self.ty()?;
                     let name = self.eat_word("as").then(|| self.name()).transpose()?;
@@ -552,6 +547,90 @@ impl Parser {
         Ok(Stmt { pos, kind })
     }
 
+    fn gui_header(&self) -> bool {
+        self.word_at(0).is_some_and(crate::gui::component_kind)
+            && (self.word_at(1).is_some()
+                || matches!(self.look(1), Token::Line | Token::Eof | Token::Symbol(";" | "[")))
+    }
+
+    fn gui_declaration(&mut self, explicit: bool) -> Result<(GuiComponent, Option<Expr>, Option<Expr>)> {
+        let pos = self.at().pos;
+        if explicit {
+            self.bump();
+        }
+        let kind = self.name()?;
+        let name = if self.word_at(0).is_some() && !(explicit && self.word("in")) {
+            self.name()?
+        } else {
+            String::new()
+        };
+        let index = if self.eat("[") {
+            if name.is_empty() {
+                return self.error("an indexed component needs a name");
+            }
+            let index = self.expr(0)?;
+            self.need("]")?;
+            if !self.gui_children && !explicit { return self.error("a window declaration cannot have an index"); }
+            Some(index)
+        } else { None };
+        let parent = if explicit {
+            self.need_word("in")?;
+            Some(self.expr(0)?)
+        } else { None };
+        let block = if explicit { Cow::Borrowed("create") } else { Cow::Owned(kind.clone()) };
+        self.open(block, pos)?;
+        let mut members = Vec::new();
+        while !self.eof() && !self.boundary() {
+            let pos = self.at().pos;
+            if self.eat_word("on") {
+                let event = self.name()?;
+                let mut parameters = Vec::new();
+                if self.eat("(") && !self.eat(")") {
+                    loop {
+                        parameters.push(self.name()?);
+                        if self.eat(")") { break; }
+                        self.need(",")?;
+                    }
+                }
+                self.open("on", pos)?;
+                let previous = std::mem::replace(&mut self.gui_children, false);
+                let body = self.body();
+                self.gui_children = previous;
+                let body = body?;
+                self.close(true)?;
+                members.push(GuiMember::Event { name: event, parameters, body });
+            } else if matches!(self.word_at(0), Some("if" | "for")) {
+                let previous = std::mem::replace(&mut self.gui_children, true);
+                let statement = self.statement(false);
+                self.gui_children = previous;
+                members.push(GuiMember::Build(statement?));
+            } else if self.gui_header() {
+                let (child, _, index) = self.gui_declaration(false)?;
+                if index.is_some() { return Err(Error::new(pos, "an indexed component belongs in a conditional or loop declaration")); }
+                members.push(GuiMember::Child(child));
+            } else {
+                let binding = self.eat_word("bind");
+                let property = self.name()?;
+                let dimension = matches!(property.as_str(), "pos" | "size");
+                let previous = std::mem::replace(&mut self.gui_dimension, dimension);
+                let value = self.expr(0);
+                self.gui_dimension = previous;
+                let mut values = vec![value?];
+                if dimension {
+                    self.need(",")?;
+                    self.gui_dimension = true;
+                    let value = self.expr(0);
+                    self.gui_dimension = previous;
+                    values.push(value?);
+                }
+                members.push(GuiMember::Property { name: property, values, binding });
+            }
+            self.finish()?;
+        }
+        self.close(true)?;
+        Ok((GuiComponent { pos, kind, name, members }, parent, index))
+    }
+
     fn for_stmt(&mut self, pos: Pos) -> Result<StmtKind> {
         self.need_word("for")?;
         let initial = self.at().pos;
@@ -697,9 +776,6 @@ impl Parser {
                         .error("expected argument, option, flag, or end args");
                 }
             };
-            if field_pos.col <= pos.col {
-                return self.error("CLI fields must be indented under the configuration");
-            }
             self.bump();
             let field_name = self.name()?;
             self.open(keyword, field_pos)?;
@@ -805,14 +881,14 @@ impl Parser {
 
     fn looks_typed(&self) -> bool {
         self.word_at(0).is_some_and(|w| !KEYWORDS.contains(&w))
-            && (self.word_at(self.type_path_width()).is_some_and(|w| !KEYWORDS.contains(&w))
+            && (self.word_at(self.type_head_width()).is_some_and(|w| !KEYWORDS.contains(&w))
                 || self
                     .after_type_brackets()
                     .is_some_and(|n| self.word_at(n).is_some_and(|word| !KEYWORDS.contains(&word))))
     }
 
     fn after_type_brackets(&self) -> Option<usize> {
-        let path = self.type_path_width();
+        let path = self.type_head_width();
         if self.look(path) != &Token::Symbol("[") {
             return None;
         }
@@ -847,6 +923,28 @@ impl Parser {
         width
     }
 
+    fn type_head_width(&self) -> usize {
+        if matches!(self.word_at(0), Some("int" | "uint" | "dec"))
+            && self.look(1) == &Token::Symbol("(")
+        {
+            let mut depth = 1;
+            for (offset, at) in self.tokens[self.next + 2..].iter().enumerate() {
+                match at.token {
+                    Token::Symbol("(") => depth += 1,
+                    Token::Symbol(")") => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return offset + 3;
+                        }
+                    }
+                    Token::Line | Token::Eof => break,
+                    _ => {}
+                }
+            }
+        }
+        self.type_path_width()
+    }
+
     fn pointer_before_name(&self, mut offset: usize) -> bool {
         let start = offset;
         while matches!(self.look(offset), Token::Symbol("*" | "**")) {
@@ -876,6 +974,14 @@ impl Parser {
             self.need(".")?;
             name.push('.');
             name.push_str(&self.name()?);
+        }
+        if matches!(name.as_str(), "int" | "uint" | "dec") && self.eat("(") {
+            let width = self.small_number()? as usize;
+            if !(1..=crate::abi::MAX_NUMERIC_WIDTH).contains(&width) {
+                return self.error(format!("numeric bit width must be in 1..={}", crate::abi::MAX_NUMERIC_WIDTH));
+            }
+            self.need(")")?;
+            name = format!("{name}({width})");
         }
         let mut args = vec![];
         if self.symbol("[") && self.word_at(1).is_some() {
@@ -950,7 +1056,7 @@ impl Parser {
         let ty = if self.looks_typed()
             || binding.is_some()
                 && self.word_at(0).is_some()
-                && (self.pointer_before_name(self.type_path_width())
+                && (self.pointer_before_name(self.type_head_width())
                     || self
                         .after_type_brackets()
                         .is_some_and(|n| self.pointer_before_name(n)))
@@ -959,7 +1065,38 @@ impl Parser {
         } else {
             None
         };
-        let mut targets = vec![(self.name()?, self.array_dimensions()?)];
+        let name = self.name()?;
+        if self.eat("(") {
+            let pos = self.at().pos;
+            let mut args = self.argument_list(")", false)?;
+            self.need("=")?;
+            let source = self.expr(0)?;
+            let ExprKind::Call(callee, formula) = source.kind else {
+                return Err(Error::new(source.pos, "a symbolic declaration takes expr(formula)"));
+            };
+            let mut head = callee.as_ref();
+            let mut path = Vec::new();
+            while let ExprKind::Field(parent, field) = &head.kind {
+                path.push(field.as_str());
+                head = parent;
+            }
+            if let ExprKind::Name(name) = &head.kind { path.push(name); }
+            if !matches!(path.as_slice(), ["expr"] | ["expr", "math"] | ["expr", "math", "std"]) || formula.len() != 1 {
+                return Err(Error::new(source.pos, "a symbolic declaration takes expr(formula)"));
+            }
+            args.insert(0, formula.into_iter().next().unwrap());
+            return Ok(Decl {
+                binding: binding.unwrap_or(Binding::Var),
+                moved,
+                ty,
+                targets: vec![(name, vec![])],
+                value: Some(Expr {
+                    pos,
+                    kind: ExprKind::Call(Box::new(Expr { pos, kind: ExprKind::Name("#ax-expr".into()) }), args),
+                }),
+            });
+        }
+        let mut targets = vec![(name, self.array_dimensions()?)];
         while self.eat(",") {
             targets.push((self.name()?, self.array_dimensions()?));
         }
@@ -1023,6 +1160,11 @@ impl Parser {
         let pos = self.at().pos;
         self.need_word("def")?;
         let start = self.next;
+        // `def dec(...)` may also be a procedure declaration.
+        let width_procedure = matches!(self.word_at(0), Some("int" | "uint" | "dec"))
+            && self.look(1) == &Token::Symbol("(")
+            && !matches!(self.look(2), Token::Num(_))
+            && self.word_at(self.type_head_width()).is_none();
         let result = if self.eat("(") {
             self.lines();
             let mut args = vec![self.ty()?];
@@ -1036,7 +1178,7 @@ impl Parser {
                 return self.error("a multi-value return type needs at least two types");
             }
             Some(TypeName { name: String::new(), args, pointers: 0, dimensions: vec![] })
-        } else if self.word_at(0).is_some() {
+        } else if self.word_at(0).is_some() && !width_procedure {
             let ty = self.ty()?;
             if method && self.symbol("(") && ty.pointers > 0 {
                 self.next -= 1;
@@ -1232,7 +1374,9 @@ impl Parser {
         };
         let mut lhs = Expr { kind: first, pos };
         loop {
-            let kind = if min <= 16 && self.eat("(") {
+            let kind = if min <= 16 && self.gui_dimension && self.eat("%") {
+                ExprKind::Call(Box::new(Expr { pos, kind: ExprKind::Name("#gui-percent".into()) }), vec![lhs])
+            } else if min <= 16 && self.eat("(") {
                 let args = self.call_arguments(&lhs)?;
                 ExprKind::Call(Box::new(lhs), args)
 
@@ -1395,7 +1539,7 @@ impl Parser {
             let start = self.next;
             let pos = self.at().pos;
             if let Ok(ty) = self.ty()
-                && (ty.pointers != 0 || !ty.dimensions.is_empty() || !ty.args.is_empty())
+                && (ty.pointers != 0 || !ty.dimensions.is_empty() || !ty.args.is_empty() || ty.name.ends_with(')'))
             {
                 self.lines();
                 if self.symbol(")") || self.symbol(",") {
@@ -1466,7 +1610,7 @@ impl Parser {
             pos,
             offset,
         });
-        self.tokens.extend(syntax::lex(&self.input, end, end_pos));
+        self.tokens.extend(syntax::lex(&self.input, end, end_pos, self.source_prompts));
         self.next = start;
         match self.argument_list(")", true) {
             Ok(args) => Ok(args),
@@ -1587,5 +1731,30 @@ mod tests {
         let missing = parse_interactive("extern \"vendor\"\n    def i32 count()", 1).unwrap_err();
         assert!(missing.incomplete);
         assert_eq!(missing.message, "expected end extern");
+    }
+
+    #[test]
+    fn interactive_distinguishes_pasted_prompt_from_continuation() {
+        let error = parse_interactive("for i in range [2,8]\n    ... end for\n", 3).unwrap_err();
+        assert!(!error.incomplete);
+        assert_eq!(error.pos.line, 4);
+        assert_eq!(error.message, "only whitespace or a comment may follow ...");
+
+        let partial = "val n = 1 + ...\n";
+        assert!(parse_interactive(partial, 1).unwrap_err().incomplete);
+        assert!(parse_interactive(&format!("{partial}    2\n"), 1).is_ok());
+    }
+
+    #[test]
+    fn source_prompts_keep_physical_locations() {
+        let source = ">>> if true\n... >>> val n = 1 + ...\n...         2\n    end if\n... >>>";
+        let parsed = parse(source).unwrap();
+        assert_eq!(parsed[0].pos, Pos { line: 1, col: 5 });
+
+        let mismatched = parse(">>> if true\n...     end for").unwrap_err();
+        assert_eq!(mismatched.pos, Pos { line: 2, col: 9 });
+        assert_eq!(mismatched.message, "expected end if");
+
+        assert!(parse(">>> ... args Options\n    flag help\n... ...     end flag\nend args").is_ok());
     }
 }

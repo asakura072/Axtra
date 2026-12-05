@@ -116,7 +116,7 @@ impl Compiler {
                     "CLI fields need a scalar value type and flags need bool",
                 ));
             }
-            let context = self.context(&ty, env, pos)?;
+            let context = self.context(&ty, env);
             if let Some(default) = &field.default {
                 if !super::expr::cli_literal(default)? {
                     return Err(Error::new(

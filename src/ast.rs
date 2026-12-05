@@ -208,4 +208,23 @@ pub enum StmtKind {
     Enum(String, Option<TypeName>, Vec<Expr>),
     Use(Vec<(Vec<String>, Option<String>)>),
     Macro(String, Vec<String>, Vec<Stmt>),
+    Gui(GuiComponent),
+    GuiCreate(GuiComponent, Option<Expr>, Option<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub struct GuiComponent {
+    pub pos: Pos,
+    pub kind: String,
+    /// Empty for an anonymous component, preserving the library encoding.
+    pub name: String,
+    pub members: Vec<GuiMember>,
+}
+
+#[derive(Clone, Debug)]
+pub enum GuiMember {
+    Child(GuiComponent),
+    Property { name: String, values: Vec<Expr>, binding: bool },
+    Event { name: String, parameters: Vec<String>, body: Vec<Stmt> },
+    Build(Stmt),
 }

@@ -15,6 +15,13 @@ use decimal::Decimal;
 
 pub type NumericResult<T> = Result<T, String>;
 
+pub(super) fn require_decimal_precision(digits: u32) -> NumericResult<()> {
+    if digits == 0 {
+        return Err("Decimal calculation requires prec".into());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ratio {
     pub num: BigInt,
@@ -460,6 +467,9 @@ impl Number {
 }
 
 pub fn display_real(value: f64, ty: u32, places: Option<u32>) -> String {
+    if value == f64::INFINITY {
+        return "+inf".into();
+    }
     match places {
         Some(p) => format!("{value:.p$}", p = p as usize),
         None if ty == R32 => (value as f32).to_string(),
@@ -469,6 +479,9 @@ pub fn display_real(value: f64, ty: u32, places: Option<u32>) -> String {
 
 pub fn context(raw: u64) -> (u32, (u32, u32)) {
     let ty = (raw & 255) as u32;
+    if ty == 255 {
+        return (((raw >> 8) & u64::from(u32::MAX)) as u32, (0, 0));
+    }
     let base = ((raw >> 8) & 255) as u32;
     let digits = (raw >> 40) as u32;
     (ty, (digits, base))
@@ -486,6 +499,9 @@ pub fn coerce(ratio: Ratio, ty: u32, (digits, base): (u32, u32)) -> NumericResul
         INTEGER => Number::Exact(Ratio::int(ratio.trunc()), ty),
         FRACTION => Number::Exact(ratio, ty),
         DECIMAL => Number::Decimal(Decimal::from_ratio(ratio, (digits, base))?),
+        _ if parameter_width(ty).is_some() && integer_width(ty).is_some() => {
+            return width_integer(ratio.trunc(), ty, true);
+        }
         _ => {
             let (width, _) = int_width(ty).ok_or("invalid numeric type")?;
             let bits = ratio
@@ -529,6 +545,9 @@ pub fn cast(value: Number, ty: u32, prec: (u32, u32)) -> NumericResult<Number> {
 pub fn read_number(text: &str, ty: u32, prec: (u32, u32)) -> NumericResult<Number> {
     if ty == DECIMAL && !text.contains('/') {
         let (coefficient, exponent, radix) = read_scaled(text)?;
+        if prec.0 == 0 {
+            return Ok(Number::Decimal(Decimal::new(coefficient, exponent, radix)?));
+        }
         if radix == prec.1 || exponent == 0 {
             return Ok(Number::Decimal(Decimal::round(
                 coefficient,
@@ -591,6 +610,9 @@ fn read_scaled(text: &str) -> NumericResult<(BigInt, i64, u32)> {
 }
 
 pub fn unary(op: &str, a: Number, ty: u32, prec: (u32, u32)) -> NumericResult<Number> {
+    if ty == DECIMAL {
+        require_decimal_precision(prec.0)?;
+    }
     if ty == DECIMAL
         && let Number::Decimal(ref value) = a
         && let Some((coefficient, exponent)) = value.scaled(prec.1)
@@ -625,7 +647,93 @@ pub fn unary(op: &str, a: Number, ty: u32, prec: (u32, u32)) -> NumericResult<Nu
     coerce(ratio, ty, prec)
 }
 
+pub fn width_integer(mut value: BigInt, ty: u32, wrap: bool) -> NumericResult<Number> {
+    let (width, signed) = integer_width(ty).ok_or("expected a fixed-width integer")?;
+    if wrap {
+        let modulus = BigInt::one() << width;
+        value = value.mod_floor(&modulus);
+        if signed && value.bits() == width as u64 {
+            value -= modulus;
+        }
+    } else if value.is_negative() {
+        if !signed || value.bits() > width as u64
+            || value.bits() == width as u64
+                && value.magnitude() > &(num_bigint::BigUint::one() << (width - 1))
+        {
+            return Err("integer overflow".into());
+        }
+    } else if value.bits() > (width - usize::from(signed)) as u64 {
+        return Err("integer overflow".into());
+    }
+    if fixed_integer(ty) {
+        let bits = if value.is_negative() {
+            value.to_i128().unwrap() as u128
+        } else {
+            value.to_u128().unwrap()
+        };
+        Ok(Number::Fixed(crate::fixed::Fixed::new(bits, ty)))
+    } else {
+        Ok(Number::Exact(Ratio::int(value), ty))
+    }
+}
+
+pub fn width_binary(op: &str, a: &Number, b: &Number, ty: u32, wrap: bool) -> NumericResult<Number> {
+    let (width, _) = integer_width(ty).ok_or("expected a fixed-width integer")?;
+    let (a, b) = (a.integer()?, b.integer()?);
+    let value = match op {
+        "+" => a + b,
+        "-" => a - b,
+        "*" => a * b,
+        "/" | "%" => {
+            if b.is_zero() {
+                return Err("division by zero".into());
+            }
+            if op == "/" { a / b } else { a % b }
+        }
+        "&" => a & b,
+        "|" => a | b,
+        "^" => a ^ b,
+        "<<" | ">>" => {
+            let count = b.to_usize().ok_or("invalid shift count")?;
+            if count > 16_000_000 {
+                return Err("shift count exceeds the numeric resource limit".into());
+            }
+            if op == ">>" {
+                a >> count
+            } else if count < width {
+                a << count
+            } else if wrap || a.is_zero() {
+                BigInt::ZERO
+            } else {
+                return Err("integer overflow".into());
+            }
+        }
+        "**" => {
+            if b.is_negative() {
+                return Err("negative exponent for a fixed-width integer".into());
+            }
+            let exponent = b.magnitude();
+            let mut base = a;
+            let mut value = BigInt::one();
+            for bit in 0..exponent.bits() {
+                if exponent.bit(bit) {
+                    value = width_integer(value * &base, ty, wrap)?.integer()?;
+                }
+                if bit + 1 < exponent.bits() {
+                    base = width_integer(&base * &base, ty, wrap)?.integer()?;
+                }
+            }
+            value
+        }
+        _ => return Err("invalid numeric operation".into()),
+    };
+    width_integer(value, ty, wrap)
+}
+
 pub fn divmod(a: &Number, b: &Number, ty: u32, prec: (u32, u32)) -> NumericResult<(Number, Number)> {
+    if ty == DECIMAL {
+        require_decimal_precision(prec.0)?;
+    }
     if fixed_integer(ty) && let (Number::Fixed(a), Number::Fixed(b)) = (a, b) {
         if b.bits == 0 {
             return Err("division by zero".into());
@@ -640,6 +748,14 @@ pub fn divmod(a: &Number, b: &Number, ty: u32, prec: (u32, u32)) -> NumericResul
         };
         let fixed = |n| Number::Fixed(crate::fixed::Fixed::new(n, ty));
         return Ok((fixed(quotient), fixed(remainder)));
+    }
+    if integer_width(ty).is_some() {
+        let (a, b) = (a.integer()?, b.integer()?);
+        if b.is_zero() {
+            return Err("division by zero".into());
+        }
+        let (q, r) = a.div_rem(&b);
+        return Ok((width_integer(q, ty, false)?, width_integer(r, ty, false)?));
     }
     let integer = |q| Number::Exact(Ratio::int(q), INTEGER);
     if ty == DECIMAL && let (Some((a, a_exp)), Some((b, b_exp))) =
@@ -669,6 +785,9 @@ pub fn binary(
     ty: u32,
     prec: (u32, u32),
 ) -> NumericResult<Number> {
+    if ty == DECIMAL {
+        require_decimal_precision(prec.0)?;
+    }
     if ty == DECIMAL
         && matches!(op, "+" | "-" | "*" | "/" | "%")
         && let (Some((a, a_exp)), Some((b, b_exp))) =

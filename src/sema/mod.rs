@@ -1,9 +1,12 @@
+mod array;
 mod cli;
 mod c_types;
 mod expr;
+mod gui;
 mod pointer;
 pub(crate) mod modules;
 mod random;
+mod symbolic;
 mod stmt;
 mod stdlib;
 mod system;
@@ -84,7 +87,7 @@ impl Ty {
         numeric(self.code())
     }
     fn integer(&self) -> bool {
-        matches!(self.code(), I8..=U128 | INTEGER)
+        self.code() == INTEGER || integer_width(self.code()).is_some()
     }
     fn high(&self) -> bool {
         matches!(self.code(), INTEGER..=DECIMAL)
@@ -109,7 +112,17 @@ impl Ty {
 
     fn describe(&self) -> String {
         match self {
-            Self::Scalar(n) => scalar_name(*n).into(),
+            Self::Scalar(n) => match parameter_width(*n) {
+                Some((kind, width)) => {
+                    let name = match kind {
+                        WidthKind::Signed => "int",
+                        WidthKind::Unsigned => "uint",
+                        WidthKind::Decimal => "dec",
+                    };
+                    format!("{name}({width})")
+                }
+                None => scalar_name(*n).into(),
+            },
             Self::Array(..) => {
                 let mut element = self;
                 let mut dimensions = String::new();
@@ -147,12 +160,21 @@ pub(crate) fn scalar_name(code: u32) -> &'static str {
     const NAMES: &[&str] = &[
         "", "str", "bool", "char", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64",
         "u128", "r32", "r64", "r128", "Integer", "Fraction", "Decimal", "null", "any",
-        "", "d8", "d16", "d32", "d64", "d128",
+        "", "d8", "d16", "d32", "d64", "d128", "Expr", "Component", "Condition", "MathSet", "Distribution",
     ];
     NAMES[code as usize]
 }
 
 fn scalar(name: &str) -> Option<Ty> {
+    if let Some((kind, width)) = name.strip_suffix(')').and_then(|name| name.split_once('(')) {
+        let kind = match kind {
+            "int" => WidthKind::Signed,
+            "uint" => WidthKind::Unsigned,
+            "dec" => WidthKind::Decimal,
+            _ => return None,
+        };
+        return width_type(kind, width.parse().ok()?).map(Ty::Scalar);
+    }
     let code = match name {
         "Rng" => return Some(Ty::Rng),
         "Pattern" => return Some(Ty::Pattern),
@@ -160,15 +182,35 @@ fn scalar(name: &str) -> Option<Ty> {
         "int" => I32,
         "uint" => U8 + 2,
         "real" => R64,
+        "Expr" => MATH_EXPR,
+        "Component" => GUI_CONTROL,
+        "Condition" => MATH_CONDITION,
+        "MathSet" => MATH_SET,
+        "Distribution" => MATH_DISTRIBUTION,
         _ => (1..=NULL).chain(D8..=D128).find(|code| scalar_name(*code) == name)?,
     };
     Some(Ty::Scalar(code))
+}
+
+fn fits_width_literal(digits: &str, radix: u32, negative: bool, width: usize, signed: bool) -> bool {
+    use num_bigint::BigUint;
+    BigUint::parse_bytes(digits.as_bytes(), radix).is_some_and(|n| {
+        if !negative {
+            n.bits() <= (width - usize::from(signed)) as u64
+        } else if n.bits() == 0 {
+            true
+        } else {
+            signed && (n.bits() < width as u64
+                || n.bits() == width as u64 && n <= (BigUint::from(1u8) << (width - 1)))
+        }
+    })
 }
 
 #[derive(Clone)]
 struct Value {
     arg: Arg,
     ty: Ty,
+    expression_form: ExpressionForm,
     /// The value was just allocated here and no binding refers to it, so it can
     /// be stored without a defensive copy.
     fresh: bool,
@@ -179,6 +221,7 @@ impl Value {
         Self {
             arg: arg.into(),
             ty,
+            expression_form: ExpressionForm::General,
             fresh: false,
         }
     }
@@ -186,6 +229,7 @@ impl Value {
         Self {
             arg: arg.into(),
             ty,
+            expression_form: ExpressionForm::General,
             fresh: true,
         }
     }
@@ -195,12 +239,34 @@ impl Value {
     fn void() -> Self {
         Self::new(0, Ty::Void)
     }
+
+    fn polynomial(mut self) -> Self {
+        self.expression_form = ExpressionForm::Polynomial;
+        self
+    }
+
+    fn evaluated(mut self) -> Self {
+        self.expression_form = ExpressionForm::Evaluated;
+        self
+    }
+
+    fn is_polynomial(&self) -> bool {
+        self.expression_form == ExpressionForm::Polynomial
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ExpressionForm {
+    General,
+    Polynomial,
+    Evaluated,
 }
 
 #[derive(Clone)]
 struct Variable {
     slot: Slot,
     ty: Ty,
+    expression_form: ExpressionForm,
     declared: Rc<OnceCell<Ty>>,
     binding: Binding,
     consumed: Option<Consumption>,
@@ -276,6 +342,7 @@ struct Job {
     bindings: BTreeMap<String, Ty>,
     args: Vec<Ty>,
     result: Ty,
+    precision: u64,
     origin: Pos,
 }
 
@@ -293,7 +360,7 @@ struct Compiler {
     macro_defs: Vec<Macro>,
     methods: HashMap<(String, String), usize>,
     jobs: Vec<Job>,
-    instances: HashMap<(usize, Vec<Ty>), usize>,
+    instances: HashMap<(usize, Vec<Ty>, u64), usize>,
     lowered: BTreeMap<usize, (Ty, ir::Function)>,
     active: BTreeSet<usize>,
     active_defaults: BTreeSet<(usize, usize)>,
@@ -345,7 +412,7 @@ fn type_id(types: &Rc<RefCell<ir::TypeTable>>, ty: &Ty) -> ir::TypeId {
             return ir::TYPE_BOXED;
         }
         match ty {
-            Ty::Scalar(code) if bounded_decimal(*code) => ir::TYPE_BOXED,
+            Ty::Scalar(code) if matches!(*code, MATH_EXPR..=MATH_DISTRIBUTION) || bounded_decimal(*code) || parameter_width(*code).is_some() => ir::TYPE_BOXED,
             Ty::Scalar(code) => *code,
             Ty::Array(element, Some(length)) => {
                 let element = intern(types, element, depth + 1);
@@ -380,6 +447,7 @@ struct Lower {
     echo: bool,
     probe: bool,
     wrapping: bool,
+    gui: gui::Pending,
     types: Rc<RefCell<ir::TypeTable>>,
 }
 
@@ -400,6 +468,7 @@ impl Lower {
             echo: false,
             probe: false,
             wrapping: false,
+            gui: gui::Pending::default(),
         }
     }
 
@@ -536,6 +605,7 @@ fn compile_entries_for<'a>(
         main.function.slots = entry.globals;
         main.echo = interactive;
         c.lower_block(&mut main, &mut env, stmts, true)?;
+        c.finish_gui(&mut main, &env)?;
         c.globals = env.clone();
         if !interactive && !stmts.iter().any(|s| executable(&s.kind))
             && let Some(&id) = env.funcs.get("main")
@@ -553,6 +623,10 @@ fn compile_entries_for<'a>(
 
 fn finish(mut c: Compiler, entry: ir::Function) -> Result<(Vec<ir::Function>, ir::TypeTable, Vec<Error>)> {
     let mut ir = vec![entry];
+    // Resolve real calls before checking unused definitions with their lexical
+    // defaults. A callee may obtain its precision from an indirect call.
+    let mut cursor = 0;
+    c.materialize_jobs(&mut cursor)?;
     for id in 0..c.functions.len() {
         let def = &c.functions[id];
         if def.syntax.params.iter().any(|p| {
@@ -594,14 +668,7 @@ fn finish(mut c: Compiler, entry: ir::Function) -> Result<(Vec<ir::Function>, ir
         c.instantiate(id, args, pos)?;
     }
 
-    let mut cursor = 0;
-    while let Some(job) = c.jobs.get(cursor).cloned() {
-        if cursor > 4096 {
-            return Err(Error::new(job.origin, "too many generic specializations"));
-        }
-        c.materialize(&job)?;
-        cursor += 1;
-    }
+    c.materialize_jobs(&mut cursor)?;
     for (slot, consumption) in &c.global_consumptions {
         if let Some(name) = c.global_access.get(slot) {
             let (action, pos) = match *consumption {
@@ -925,7 +992,13 @@ impl Compiler {
     }
 
     fn instantiate(&mut self, id: usize, args: Vec<Ty>, pos: Pos) -> Result<Job> {
-        if let Some(index) = self.instances.get(&(id, args.clone())) {
+        let precision = self.functions[id].scope.precision;
+        self.instantiate_with_precision(id, args, precision, pos)
+    }
+
+    fn instantiate_with_precision(&mut self, id: usize, args: Vec<Ty>, precision: u64, pos: Pos) -> Result<Job> {
+        let key = (id, args.clone(), precision);
+        if let Some(index) = self.instances.get(&key) {
             return Ok(self.jobs[*index].clone());
         }
         let def = &self.functions[id];
@@ -962,25 +1035,32 @@ impl Compiler {
             bindings: scope.concrete,
             args: args.clone(),
             result,
+            precision,
             origin: pos,
         };
-        self.instances.insert((id, args), self.jobs.len());
+        self.instances.insert(key, self.jobs.len());
         self.jobs.push(job.clone());
         Ok(job)
     }
 
-    fn context(&self, ty: &Ty, env: &Scope, pos: Pos) -> Result<u64> {
-        if ty.code() == DECIMAL && env.precision == 0 {
-            return Err(
-                Error::new(pos, "Decimal requires a preceding prec statement in scope")
-                    .help("add a prec statement before this operation, such as prec 28"),
-            );
-        }
-        Ok(operation(ty.code(), env.precision))
+    fn context(&self, ty: &Ty, env: &Scope) -> u64 {
+        operation(ty.code(), env.precision)
     }
 
     fn literal(&self, l: &mut Lower, env: &Scope, ty: Ty, value: &str, pos: Pos) -> Result<Value> {
-        let ctx = self.context(&ty, env, pos)?;
+        let ctx = self.context(&ty, env);
+        if parameter_width(ty.code()).is_some()
+            && let Some((width, signed)) = integer_width(ty.code())
+            && !l.wrapping
+        {
+            let negative = value.starts_with('-');
+            let fits = crate::literal::radix(value.strip_prefix('-').unwrap_or(value))
+                .is_ok_and(|(digits, base)| fits_width_literal(digits, base, negative, width, signed));
+            if !fits {
+                return Err(Error::new(pos, format!("integer literal {value} overflows {}", ty.describe()))
+                    .help("choose a wider type or use wrap(...) for intentional wrapping"));
+            }
+        }
         if fixed_integer(ty.code()) && !l.wrapping {
             let negative = value.starts_with('-');
             let code = ty.code();
@@ -1120,6 +1200,17 @@ impl Compiler {
         Ok(ty)
     }
 
+    fn materialize_jobs(&mut self, cursor: &mut usize) -> Result<()> {
+        while let Some(job) = self.jobs.get(*cursor).cloned() {
+            if *cursor > 4096 {
+                return Err(Error::new(job.origin, "too many function specializations"));
+            }
+            self.materialize(&job)?;
+            *cursor += 1;
+        }
+        Ok(())
+    }
+
     fn lower_function(&mut self, job: &Job, def: &Definition) -> Result<(Ty, ir::Function)> {
         let mut l = Lower::new(job.id, job.result.clone(), self.types.clone());
         if self.record_modules {
@@ -1136,6 +1227,7 @@ impl Compiler {
             return Ok((job.result.clone(), l.function));
         }
         let mut env = def.scope.clone();
+        env.precision = job.precision;
         env.unsafe_allowed = false;
         env.vars.retain(|_, v| v.slot.global);
         for variable in env.vars.values_mut() {
@@ -1149,6 +1241,7 @@ impl Compiler {
         env.concrete = job.bindings.clone();
         if def.syntax.params.iter().any(|p| p.default.is_some()) {
             let mut defaults = self.default_scope(def);
+            defaults.precision = job.precision;
             defaults.concrete = job.bindings.clone();
             let mut check = Lower::new(job.id, Ty::Void, self.types.clone());
             check.probe = true;
@@ -1176,6 +1269,7 @@ impl Compiler {
                     slot,
                     declared: Rc::new(OnceCell::from(ty.nominal())),
                     ty: ty.clone(),
+                    expression_form: ExpressionForm::General,
                     binding: p.binding,
                     consumed: None,
                     borrowed_array: !p.moved && matches!(ty, Ty::Array(..)),

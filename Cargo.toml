@@ -11,6 +11,7 @@ num-bigint.workspace = true
 num-integer.workspace = true
 num-traits.workspace = true
 gix-encoding.workspace = true
+symplex.workspace = true
 serde.workspace = true
 toml.workspace = true
 zlib-rs = { version = "=0.6.9", default-features = false, features = ["std"] }
@@ -18,6 +19,7 @@ zlib-rs = { version = "=0.6.9", default-features = false, features = ["std"] }
 [workspace]
 members = ["axship", "axtra", "axtra/runtime", "runtime"]
 default-members = [".", "axship", "axtra"]
+exclude = ["runtime/vendor/yamaquasi", "runtime/vendor/symplex"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -36,6 +38,15 @@ regex-automata = { version = "0.4", default-features = false, features = ["std",
 regex-syntax = "0.8"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
+symplex = { path = "runtime/vendor/symplex", version = "=0.60.1" }
+symplex-bigint = { package = "num-bigint", version = "0.4.8" }
+rustc-hash = "2"
+bnum = { version = "0.8", features = ["numtraits"] }
+yamaquasi = { path = "runtime/vendor/yamaquasi" }
+native-windows-gui = { version = "=1.0.13", default-features = false, features = ["frame", "combobox", "textbox", "file-dialog", "color-dialog", "listbox", "trackbar", "progress-bar"] }
+winapi = { version = "0.3.9", features = ["winuser", "wingdi", "commctrl", "commdlg"] }
+objc2 = "=0.6.5"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDate", "NSGeometry", "NSString", "NSURL", "objc2-core-foundation"] }
 
 [profile.release]
 strip = "debuginfo"

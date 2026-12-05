@@ -16,6 +16,7 @@ Axtra is a statically typed programming language. Use `axtra` to run source dire
   - [3.6 Moves and shadowing](#36-moves-and-shadowing) · [3.7 Module imports](#37-module-imports) · [3.8 Generics and macros](#38-generics-and-macros)
 - [4 Standard library](#4-standard-library)
   - [4.1 Name lookup and common modules](#41-name-lookup-and-common-modules) · [4.2 String formatting and output buffering](#42-string-formatting-and-output-buffering) · [4.3 Text patterns](#43-text-patterns) · [4.4 Random numbers](#44-random-numbers) · [4.5 Command-line arguments](#45-command-line-arguments)
+  - [4.6 Symbolic mathematics and number theory](#46-symbolic-mathematics-and-number-theory) · [4.7 Declarative GUI](#47-declarative-gui)
 - [5 System and native interoperability](#5-system-and-native-interoperability)
   - [5.1 Target information and conditional compilation](#51-target-information-and-conditional-compilation) · [5.2 Raw pointers](#52-raw-pointers) · [5.3 System APIs](#53-system-apis) · [5.4 C scalar types](#54-c-scalar-types) · [5.5 Compiling and calling C source](#55-compiling-and-calling-c-source)
 - [6 Axship projects](#6-axship-projects)
@@ -46,7 +47,7 @@ You can copy each example below into its own `.ax` file and run it with `axtra <
 
 Executable statements at the outermost level of a file run from top to bottom. You can declare variables, functions, and types at that level. If the file contains only declarations, a parameterless `def main()` can serve as its entry point.
 
-Put one statement on each line in ordinary code. Separate statements with semicolons when you need several on one line. End a line with `...` to continue the current statement on the next line. `//` starts a line comment, and `/* ... */` delimits a nestable block comment.
+Put one statement on each line in ordinary code. Separate statements with semicolons when you need several on one line. End a line with `...` to continue the current statement on the next line. `//` starts a line comment, and `/* ... */` delimits a nestable block comment. Source files can include copied `>>>` and `...` prompts at the start of a physical line.
 
 ~~~ax
 // Two statements can share a line.
@@ -56,7 +57,7 @@ val total = left + ...
 println("{total}") // 5
 ~~~
 
-Keywords such as `if`, `for`, `while`, and `def` open blocks. Indent statements within the block and align the closing `end if`, `end for`, `end while`, or `end def` with its opening keyword. A local name declared in a block is visible within that block and its nested blocks.
+Keywords such as `if`, `for`, `while`, and `def` open blocks. The corresponding `end if`, `end for`, `end while`, or `end def` closes the block. Indentation is a formatting convention. For readability, indent the body and align the closing keyword with the opening keyword. A local name declared in a block is visible within that block and its nested blocks.
 
 Use lowercase snake case for ordinary bindings, as in `item_count`. Type names and type parameters start with an uppercase letter, as in `Point` and `T`.
 
@@ -111,7 +112,16 @@ A type determines what a value can represent and which operations it supports. A
 
 Arrays are also built into the language. See [Arrays and indexing](#26-arrays-and-indexing) for their element types, lengths, and literals.
 
-Without an expected type, a plain integer such as `42` has type `int` and widens to `i64` or `i128` if needed. Add a suffix to name the type explicitly, as in `8080u16` and `36.5r32`. Suffixes also apply in function arguments, comparisons, and array elements. The declared type and suffix must agree. For example, `val u8 count = 1000u16` is a type error. A decimal point in `3.14u16` is an error as well.
+Without an expected type, a plain integer such as `42` has type `int` and widens to `i64` or `i128` if needed. Add a suffix to name the type explicitly, as in `8080u16`, `36.5r32`, `2i128`, `2u128`, and `1.1r128`. Suffixes also apply in function arguments, comparisons, and array elements. The declared type and suffix must agree. For example, `val u8 count = 1000u16` is a type error. A decimal point in `3.14u16` is an error as well.
+
+`int(n)`, `uint(n)`, and `dec(n)` accept a decimal integer width from `1` to `65536`. The first two declare signed and unsigned integers. `dec(n)` uses an `n`-bit signed coefficient with a scale that varies by value. Existing widths denote the same types. For example, `int(32)` is `i32`, `uint(64)` is `u64`, and `dec(128)` is `d128`.
+
+~~~ax
+val int(256) count = 340282366920938463463374607431768211456
+val uint(24) mask = 0xFFFFFF
+val dec(96) total = 0.1 + 0.2
+println("{count} {wrap(mask + 1)} {total}")
+~~~
 
 Other base-10 literals include `0.75` or `1e3`. `0b101`, `0o17`, and `0xFF` use bases 2, 8, and 16. Use an underscore followed by a base to specify any base from 2 through 36, as in `abc47_15`.
 
@@ -210,6 +220,17 @@ println("{scores.len()}") // 3
 ~~~
 
 Declare a fixed-length array with `val int fixed[3] = [3, 5, 7]`. Declare a dynamic array with `var int values[] = [2, 4]`. Assigning beyond the end of a dynamic array, as in `values[3] = 8`, grows it and fills the gap with default values. `var int items[]` creates an empty array, and `var int items[3]` fills three positions with the default value.
+
+`std.array` provides general array operations. The standard library's usual name lookup applies. Call `insert(items, 1, 7)` directly, or qualify it as `array.insert` or `std.array.insert`.
+
+| Function | Behavior |
+| --- | --- |
+| `insert(items, index, value)` | Insert at the given index and shift following elements right. An index equal to the length appends the value. |
+| `remove(items, index)` | Remove and return the element at the given index and shift following elements left. |
+| `swap(items, i, j)` | Exchange the elements at the given indices. |
+| `sort(items)` | Return a new array in stable ascending order, preserving its element type and any fixed length. |
+
+Insertion and removal require a writable dynamic array. Swapping accepts a writable fixed-length or dynamic array. Out-of-range indices in these operations raise `IndexError`. Sorting accepts mutually comparable numbers, strings, characters, and booleans. Unqualified `remove` selects the array or text operation from the first argument type. Use `array.remove` or `text.remove` to select it explicitly.
 
 An array can contain other arrays. Use `grid[row][column]` to index one level at a time. Dimensions are written from outermost to innermost. `int[3][2] grid`, `int grid[3][2]`, and `int[2] grid[3]` each declare three rows of two integers. Add brackets for more dimensions, as in `int[2][3][4] volume`. `len(grid)` counts the rows, and `len(grid[row])` counts the elements in that row. An `int[][]` can hold rows of different lengths.
 
@@ -432,7 +453,7 @@ println("{even:?} {grid:?}")
 
 ### 3.3 Advanced control flow
 
-When the next keyword closes an enclosing block or starts its next branch, you can omit the immediately preceding inner closer. In the example below, `end def` also closes the inner `if`.
+When the next keyword closes an enclosing block or starts its next branch, you can omit the immediately preceding inner closer. A closing or branch keyword applies to the nearest block that accepts it. To start the outer `else` in a nested `if`, first close the inner block with `end if`. In the example below, `end def` also closes the inner `if`.
 
 ~~~ax
 def int sign(int value)
@@ -454,7 +475,7 @@ println("{sign(-4)}")
 - A custom loop can use `for term in { var n | n = 1; n < 6; n *= 2 }` to give initialization, a continuation condition, and an update in that order.
 - `break` exits a loop and `skip` advances to its next iteration. Put `@outer` alone on the line before a loop to target it with `break outer` or `skip outer`.
 - `goto label` jumps to a target in the current block or an enclosing block. The target must have a greater source line number. Jump target names must be unique within a source file. A `goto` target name must avoid keywords, built-in names, and visible declarations.
-- `start label … end label` declares a block entered through `goto`. Ordinary execution skips the entire block. After a jump into the block, execution reaching `end label` continues with the following statement. Align `end label` with `start label`.
+- `start label … end label` declares a block entered through `goto`. Ordinary execution skips the entire block. After a jump into the block, execution reaching `end label` continues with the following statement.
 - A standalone `@label` marks a jump location. Ordinary execution continues through that location.
 
 ~~~ax
@@ -547,7 +568,9 @@ The operand types determine the division. Dividing two fixed-width integers with
 
 Division generates decimal places from integer quotients and remainders. It stops when the remainder is zero or when appending another digit would exceed capacity. The retained result is truncated toward zero. An overflow during alignment or in the integer quotient raises `OverflowError`. Dividing two values of the same type returns that type. Integer exponents use multiplication, with negative exponents taking the reciprocal through division. Powers with a floating-point or fixed-width decimal exponent return `r64`. Mixed fixed-width decimals and integers use the wider decimal type.
 
-Before a `Decimal` operation, set precision with `prec digits` or `prec digits, base`. The default base is 10, and rounding is to nearest, ties to even. An operation uses the nearest preceding precision setting in scope. Leaving a block restores the outer setting. Finite `r128` values round to 113 binary significant bits.
+Set `Decimal` calculation precision with `prec digits` or `prec digits, base`. The default base is 10, and rounding is to nearest, ties to even. Without `prec`, you can declare a `Decimal`, store a finite numeric literal exactly, and copy or compare existing values. An operation that computes a `Decimal` result raises `ValueError` when it runs without active precision. Leaving a block restores the outer setting. Finite `r128` values round to 113 binary significant bits.
+
+A function inherits the active `prec` at its call site. A `prec` inside the function overrides that setting. Scalar math functions use the current precision for `Decimal` inputs. For example, `cos(x)` returns a `Decimal` when `x` is a `Decimal`.
 
 For `Decimal`, `/` returns the fractional quotient rounded to the current precision. The `%` operator starts with the remainder associated with the integer quotient truncated toward zero, then rounds the remainder to the current precision. For example, `7.5 / 2` is `3.75`, and the truncated quotient `3` gives a remainder of `1.5`.
 
@@ -636,6 +659,7 @@ Call `sin(0)` directly when its name is free. If a local declaration shadows `si
 
 | Module | API |
 | --- | --- |
+| `array` | `insert`, `remove`, `swap`, and `sort`. See [Arrays and indexing](#26-arrays-and-indexing) |
 | `math` | `sqrt(x)`, `pow(x, y)`, `min(x, y)`, `max(x, y)`, `abs(x)`, `floor(x)`, `ceil(x)`, `round(x)`, `trunc(x)`, `exp(x)`, `ln(x)`, `log(x, base)`, `log2(x)`, `log10(x)`, `hypot(x, y)`, `clamp(x, low, high)` |
 | `math.trig` | `sin(x)`, `cos(x)`, `tan(x)`, `asin(x)`, `acos(x)`, `atan(x)`, `atan2(y, x)`, `sinh(x)`, `cosh(x)`, `tanh(x)` use radians |
 | `math.stats` | `sum(values)`, `mean(values)`, `median(values)`, `variance(values)`, `std_dev(values)` take numeric arrays and return `r64`. Variance uses the full population. An empty sum is zero |
@@ -759,7 +783,7 @@ The compiler links random engines and sampling operations referenced by reachabl
 
 ### 4.5 Command-line arguments
 
-Declare a file-scope configuration with `args Name` and close it with an aligned `end args`. The name starts with an uppercase letter. A configuration can be reused. An `argument` consumes a positional token in declaration order. Required positionals come before optional ones. An `option` takes a value. A `flag` becomes true when present and defaults to false. Field names use ASCII lowercase snake case. For example, `max_count` gives `--max-count`, and `short "m"` adds `-m`.
+Declare a file-scope configuration with `args Name` and close it with `end args`. The name starts with an uppercase letter. A configuration can be reused. An `argument` consumes a positional token in declaration order. Required positionals come before optional ones. An `option` takes a value. A `flag` becomes true when present and defaults to false. Field names use ASCII lowercase snake case. For example, `max_count` gives `--max-count`, and `short "m"` adds `-m`.
 
 ~~~ax
 args ProgramArgs
@@ -810,6 +834,52 @@ When the program receives zero arguments, the parsed result compares equal to `n
 Save this example as `cli.ax`. Run `axtra cli.ax --help`, `axtra cli.ax -h`, or `axtra cli.ax` to see its usage. The example handles help before checking for an input path.
 
 [Back to contents](#contents)
+
+### 4.6 Symbolic mathematics and number theory
+
+Use `val f("x") = expr("x^2 + 1")` to declare an expression and its argument order. `var` and `fin` are also valid, and Axtra can infer `Expr`. In the formula, `^` denotes exponentiation. Calls can substitute exact numbers and other expressions.
+
+```ax
+val f("x") = expr("x^2 - 4")
+val roots = solve(f)
+val differentiated = diff(f)
+println("{roots:?}")
+println("{differentiated(3) as Integer}")
+
+for item in factorint(360)
+    println("{item.prime}^{item.exp}")
+end for
+```
+
+Basic functions such as `std.math.gcd` and `std.math.lcm` live directly under `std.math`. Advanced functions use a domain path, such as `std.math.linalg.determinant` or `std.math.ntheory.factorint`. Both follow standard library name lookup. Pass matrices as nested arrays. Symbolic results compose with other expressions and can use `as` when they have a definite numeric value. See the [math function index](docs/math-api.md).
+
+Symbolic evaluation favors integers, fractions, and exact expressions. For example, `gamma(3)` displays `2` and `gamma(0.5)` displays `sqrt(pi)`. Use a cast such as `as r64` to get a decimal approximation. Infinite results display as `+inf`, `-inf`, or `inf`. Opposite infinite one-sided real limits display as `inf`. When only one side is defined, its direction determines the sign.
+
+### 4.7 Declarative GUI
+
+```ax
+window Main
+    title "Axtra"
+    size 360, 200
+    label Status
+        pos 5%, 10%
+        text "Ready"
+    end label
+    button Done
+        pos 5%, 60%
+        text "Done"
+        on click
+            close_window(Main)
+end window
+```
+
+Declare child controls inside their parent. Percentages in position and size refer to the parent's client area. Event handlers can read and change properties, such as `Status.text = "Done"`. Controls use the system appearance by default. Functions in `std.gui` follow standard library lookup, so `close_window`, `gui.close_window` and `std.gui.close_window` are available.
+
+GUI bytecode selects the Windows, GTK 3, or AppKit backend at runtime. On Linux, running GUI code requires GTK 3 and a graphical session.
+
+Children declared inside a parent appear within it. The identifier is optional. Both `button` and `button Confirm` end with `end button`, and a named component can be referenced by its name. An `if` determines which components appear, and a `for` declares components for each iteration. In a loop, access `button Item[i]` through `Item[i]`. Its event handlers can read the loop variables for that item. While a window is running, `create button NewButton in Content` adds a child. Its block ends with `end create`. Use `destroy_component(NewButton)` to remove the child. Both blocks follow Axtra's usual rules for omitting `end`.
+
+`select_color()` returns `"#RRGGBB"`. `select_font()` returns the font family name. Cancelling a dialog returns `null`.
 
 ## 5 System and native interoperability
 
@@ -1185,7 +1255,7 @@ Building from source requires Rust and Cargo. Run `cargo build --locked --worksp
 | `axtra -i hello.ax` | Open an interactive session after running a file |
 | `axtra -h` / `axtra -V` | Show help or the version |
 
-The interactive session retains variables and functions and displays the results of bare expressions. The `...` prompt asks for more input, such as `end def` to close a function definition. Enter `help` or `help()` on its own for help. Enter `exit`, `exit()`, or EOF to quit. The standard library function `exit(code)` terminates the process with the specified exit code. Arguments after the filename, the code supplied to `-c`, or a standalone `-` go to the Axtra program. For example, `axtra cli.ax --help` shows that program's help.
+The interactive session retains variables and functions and displays the results of bare expressions. The `...` prompt asks for more input, such as `end def` to close a function definition. You can paste code copied from the REPL. Before displaying pasted input, Axtra strips consecutive `>>>` and `...` prompts from the beginning of each line and preserves the following code and its indentation. After a syntax error, the interpreter discards the current submission and returns to `>>>`. Enter `help` or `help()` on its own for help. Enter `exit`, `exit()`, or EOF to quit. The standard library function `exit(code)` terminates the process with the specified exit code. Arguments after the filename, the code supplied to `-c`, or a standalone `-` go to the Axtra program. For example, `axtra cli.ax --help` shows that program's help.
 
 ### 7.2 Compiler commands
 
@@ -1265,6 +1335,6 @@ The compiler keeps booleans, fixed-width integers, `r32`, and `r64` values as na
 
 Run `cargo test --locked --workspace` to check the tests in the repository. With the local fixtures in `examples/` and `tests/`, you can also run `.\scripts\test.ps1` to check native and interpreted output and diagnostics.
 
-Errors and warnings show the file location, source line, and a marker. Diagnostics for moves, generic instantiation, optional fields, and block alignment also point to related locations. Errors in string interpolation point to the expression in the original source.
+Errors and warnings show the file location, source line, and a marker. Diagnostics for moves, generic instantiation, optional fields, and block closers also point to related locations. Errors in string interpolation point to the expression in the original source.
 
 [Back to contents](#contents)

@@ -23,6 +23,19 @@ gix-encoding.workspace = true
 unicode-general-category.workspace = true
 regex-automata.workspace = true
 regex-syntax.workspace = true
+symplex.workspace = true
+symplex-bigint.workspace = true
+rustc-hash.workspace = true
+bnum.workspace = true
+yamaquasi.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+native-windows-gui.workspace = true
+winapi.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

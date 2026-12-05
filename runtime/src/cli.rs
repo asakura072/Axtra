@@ -241,6 +241,11 @@ impl State {
                 }
                 Value::Number(Number::Fixed(fixed))
             }
+            ty if integer_width(ty).is_some() => {
+                let value = text.parse::<num_bigint::BigInt>().map_err(|_| invalid())?;
+                Value::Number(number::width_integer(value, ty, false).map_err(|_| invalid())?)
+            }
+            ty if bounded_decimal(ty) => return self.literal(text, field.context).map_err(|_| invalid()),
             R32 => Value::Number(Number::Float(
                 f64::from(
                     text.parse::<f32>()

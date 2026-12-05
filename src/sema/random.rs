@@ -312,7 +312,8 @@ impl Compiler {
                 ));
             }
         };
-        let context = self.context(&ty, env, pos)? | flags << 16;
+        let offset = if parameter_width(ty.code()).is_some() { 40 } else { 16 };
+        let context = self.context(&ty, env) | flags << offset;
         Ok(l.value(op, [left, right, receiver], context.to_string(), ty))
     }
 

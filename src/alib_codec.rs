@@ -365,4 +365,12 @@ variants!(StmtKind {
     22 Enum(name, ty, values), 23 Use(paths), 24 Macro(name, args, body),
     25 JumpBlock(name, body),
     26 ThreePartFor { init, cond, next, body },
+    27 Gui(component),
+    28 GuiCreate(component, parent, index),
+});
+record!(GuiComponent { pos, kind, name, members });
+variants!(GuiMember {
+    0 Child(component), 1 Property { name, values, binding },
+    2 Event { name, parameters, body },
+    3 Build(statement),
 });

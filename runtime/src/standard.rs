@@ -15,6 +15,8 @@ mod threads;
 
 #[cfg(feature = "interpreter")]
 pub use threads::{ax_thread_result, spawn_interpreted};
+#[cfg(all(windows, feature = "interpreter"))]
+pub(crate) use platform::read_console_clipboard;
 
 pub(super) fn mutex<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|error| error.into_inner())
@@ -109,7 +111,7 @@ impl State {
         self.allocate(Value::Text(text.into()))
     }
 
-    fn std_box_array(&mut self, values: Vec<Handle>) -> Handle {
+    pub(super) fn std_box_array(&mut self, values: Vec<Handle>) -> Handle {
         self.allocate(Value::Array {
             values: Rc::new(values),
             bound: None,

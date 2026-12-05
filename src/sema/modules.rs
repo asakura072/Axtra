@@ -214,6 +214,7 @@ pub(crate) fn compile(
             }
         }
         compiler.lower_block(&mut entry, &mut scope, code, true)?;
+        compiler.finish_gui(&mut entry, &scope)?;
         if is_entry {
             if !exports.is_empty() {
                 for name in exports {

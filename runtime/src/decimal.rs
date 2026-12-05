@@ -4,7 +4,7 @@ use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
-use super::{NumericResult, Ratio};
+use super::{NumericResult, Ratio, require_decimal_precision};
 
 /// An exact coefficient times a power of the radix chosen by `prec`.
 #[derive(Clone, Debug)]
@@ -154,9 +154,7 @@ impl Decimal {
         exponent: i64,
         (digits, radix): (u32, u32),
     ) -> NumericResult<Self> {
-        if digits == 0 {
-            return Err("Decimal requires prec".into());
-        }
+        require_decimal_precision(digits)?;
         if coefficient.bits() <= u64::from(digits) * u64::from(radix.ilog2())
             || coefficient.magnitude() < power(radix, digits).magnitude()
         {
@@ -174,9 +172,7 @@ impl Decimal {
         exponent: i64,
         (digits, radix): (u32, u32),
     ) -> NumericResult<Self> {
-        if digits == 0 {
-            return Err("Decimal requires prec".into());
-        }
+        require_decimal_precision(digits)?;
         if b.is_zero() {
             return Err("division by zero".into());
         }

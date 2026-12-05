@@ -1,13 +1,20 @@
 #[path = "../../src/abi.rs"]
 mod abi;
+mod array;
 mod bounded_decimal;
 mod cli;
 #[cfg(all(any(windows, target_os = "linux", target_os = "macos"), not(feature = "interpreter")))]
 mod dll;
 mod fixed;
+mod fixed_math;
+mod gui;
 #[cfg(feature = "interpreter")]
 pub mod interpreter;
 mod literal;
+mod mathematics;
+mod math_domains;
+#[cfg(feature = "interpreter")]
+use math_domains::*;
 mod number;
 mod output;
 #[cfg(not(feature = "interpreter"))]
@@ -19,6 +26,7 @@ mod random;
 mod random_seed;
 mod standard;
 mod text;
+mod width_decimal;
 #[cfg(windows)]
 mod windows_loader;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -50,10 +58,34 @@ enum MathOperation {
     Binary(fn(f64, f64) -> f64),
 }
 
+// Link the formatter where a math value is constructed. The generic output
+// path only needs this pointer, even when it is formatting a mixed array.
+#[derive(Clone)]
+struct Displayable<T> {
+    value: T,
+    display: fn(&T) -> String,
+}
+
+impl<T> Displayable<T> {
+    fn new(value: T, display: fn(&T) -> String) -> Self {
+        Self { value, display }
+    }
+
+    fn text(&self) -> String {
+        (self.display)(&self.value)
+    }
+}
+
 #[derive(Clone)]
 enum Value {
     Number(Number),
     BoundedDecimal(bounded_decimal::Decimal),
+    WidthDecimal(width_decimal::Decimal),
+    Symbolic(Displayable<mathematics::Symbolic>),
+    MathCondition(Displayable<symplex::prelude::BoolEx>),
+    MathSet(Displayable<symplex::prelude::SetEx>),
+    Distribution(Displayable<symplex::stats::Distribution>),
+    Gui(usize),
     Text(Rc<str>),
     Bool(bool),
     Pointer(usize),
@@ -123,6 +155,8 @@ struct State {
     depth: usize,
     regions: pointer::Regions,
     pending: Option<Fault>,
+    symbolic_context: std::cell::RefCell<Option<symplex::prelude::Context>>,
+    gui: Option<Box<dyn std::any::Any>>,
     input: VecDeque<String>,
     process_args: cli::ProcessArgs,
     cli_schemas: Option<std::collections::HashMap<(usize, usize), Rc<cli::Schema>>>,
@@ -244,6 +278,7 @@ impl State {
                 n.compare(&Number::Exact(Ratio::int(0), I32)) != Some(Ordering::Equal)
             }
             Some(Value::BoundedDecimal(value)) => !value.is_zero(),
+            Some(Value::WidthDecimal(value)) => !value.coefficient.is_zero(),
             Some(Value::Char(c)) => *c != '\0',
             Some(Value::Text(t)) => !t.is_empty(),
             Some(Value::Array { values, .. }) => !values.is_empty(),
@@ -256,6 +291,7 @@ impl State {
         match (self.value(a), self.value(b)) {
             (Some(Value::Number(a)), Some(Value::Number(b))) => a.compare(b),
             (Some(Value::BoundedDecimal(a)), Some(Value::BoundedDecimal(b))) => Some(a.compare(*b)),
+            (Some(Value::WidthDecimal(a)), Some(Value::WidthDecimal(b))) => Some(a.compare(b)),
             (Some(Value::Enum { kind: x, value: a }), Some(Value::Enum { kind: y, value: b }))
                 if x == y =>
             {
@@ -310,6 +346,12 @@ impl State {
         let text = match value.unwrap() {
             Value::Number(n) => n.display(places),
             Value::BoundedDecimal(n) => n.display(places),
+            Value::WidthDecimal(n) => n.display(places),
+            Value::Symbolic(expression) => expression.text(),
+            Value::MathCondition(condition) => condition.text(),
+            Value::MathSet(set) => set.text(),
+            Value::Distribution(distribution) => distribution.text(),
+            Value::Gui(_) => "<Component>".into(),
             Value::Array { values, .. } => {
                 self.display_array(values, |state, value| state.display(value, "?"))?
             }
@@ -358,6 +400,9 @@ impl State {
                     .ok_or_else(|| Fault::new("ValueError", "expected one character"))?;
                 Value::Char(c)
             }
+            ty if bounded_decimal(ty) && parameter_width(ty).is_some() => Value::WidthDecimal(
+                width_decimal::Decimal::literal(text, ty).map_err(str::to_owned)?,
+            ),
             ty if bounded_decimal(ty) => Value::BoundedDecimal(
                 bounded_decimal::Decimal::literal(text, ty).map_err(str::to_owned)?
             ),
@@ -375,7 +420,7 @@ impl State {
             return Ok(a);
         }
         let value = self.value(a).unwrap();
-        if bounded_decimal(ty) || matches!(value, Value::BoundedDecimal(_)) && numeric(ty) {
+        if bounded_decimal(ty) || matches!(value, Value::BoundedDecimal(_) | Value::WidthDecimal(_)) && numeric(ty) {
             return self.cast_bounded_decimal(a, context);
         }
         if ty == STR {
@@ -439,6 +484,22 @@ impl State {
         }
         let (ty, precision) = number::context(context);
         let value = self.value(id).ok_or_else(|| Fault::new("ValueError", "invalid decimal operand"))?;
+        if bounded_decimal(ty) && parameter_width(ty).is_some() {
+            use width_decimal::Decimal;
+            let decimal = match value {
+                Value::WidthDecimal(value) => Decimal::new(value.coefficient.clone(), value.scale, ty),
+                Value::BoundedDecimal(value) => {
+                    let (coefficient, scale) = value.parts();
+                    Decimal::new(coefficient.into(), scale, ty)
+                }
+                Value::Number(value) if integer_width(value.ty()).is_some() => {
+                    Decimal::new(value.integer()?, 0, ty)
+                }
+                Value::Text(text) => Decimal::literal(text, ty),
+                _ => return Err(Fault::new("ValueError", "expected a fixed decimal, integer or base-ten string")),
+            }.map_err(str::to_owned)?;
+            return Ok(self.allocate(Value::WidthDecimal(decimal)));
+        }
         if bounded_decimal(ty) {
             let decimal = match value {
                 Value::BoundedDecimal(value) => value.convert(ty),
@@ -451,9 +512,24 @@ impl State {
                     Decimal::from_integer(coefficient, ty)
                 }
                 Value::Text(text) => Decimal::literal(text, ty),
+                Value::WidthDecimal(value) => value.coefficient.to_i128()
+                    .ok_or("fixed decimal overflow")
+                    .and_then(|coefficient| Decimal::from_parts(coefficient, value.scale, ty)),
+                Value::Number(value) if integer_width(value.ty()).is_some() => value.integer()?
+                    .to_i128().ok_or("fixed decimal overflow")
+                    .and_then(|coefficient| Decimal::from_integer(coefficient, ty)),
                 _ => return Err(Fault::new("ValueError", "expected a fixed decimal, integer or base-ten string")),
             }.map_err(str::to_owned)?;
             return Ok(self.allocate(Value::BoundedDecimal(decimal)));
+        }
+
+        if let Value::WidthDecimal(value) = value {
+            let value = if ty == STR {
+                Value::Text(value.display(None).into())
+            } else {
+                Value::Number(number::coerce(value.ratio(), ty, precision)?)
+            };
+            return Ok(self.allocate(value));
         }
 
         let decimal = self.bounded_decimal(id)?;
@@ -775,6 +851,20 @@ impl State {
         text: &str,
     ) -> FaultResult<Handle> {
         match OP {
+            MATH_PRIME..=MATH_CRT => self.integer_math::<OP>(a, b, c),
+            MATH_FIXED_GCD..=MATH_FIXED_IS_COPRIME => self.fixed_math::<OP>(a, b, c),
+            MATH_DECIMAL => self.decimal_math(a, b, text),
+            MATH_DECIMAL_ABS..=MATH_DECIMAL_CLAMP => self.decimal_rational_math::<OP>(a, b),
+            MATH_GAMMA_RATIONAL..=MATH_ERFC_RATIONAL => self.rational_special::<OP>(a),
+            MATH_FACTORINT..=MATH_DIVISOR_SUM | MATH_DIVISOR_SIGMA..=MATH_LIOUVILLE
+                | MATH_FACTORINT_32..=MATH_ISPRIME_32 => self.factor_math::<OP>(a, b),
+            SYMBOL_NEW..=SYMBOL_SERIES => self.symbolic_math::<OP>(a, b, text),
+            SYMBOL_POLYNOMIAL_NEW..=SYMBOL_POLYNOMIAL_CALL => self.polynomial_math::<OP>(a, b),
+            SYMBOL_POLYNOMIAL_CAST => self.symbolic_cast::<true>(a, b),
+            SYMBOL_POLYNOMIAL_BINARY => self.polynomial_binary(a, b, text),
+            SYMBOL_POLYNOMIAL_SCALE => self.polynomial_scale(a, b),
+            SYMBOL_POLYNOMIAL_EQUAL => self.polynomial_equal(a, b, c != 0),
+            SYMBOL_EVALUATED_TEXT => self.evaluated_expression_text(a),
             PAT_LITERAL..=PAT_ENCODED | PAT_UNICODE..=PAT_COUNT | PAT_REGEX => {
                 self.pattern_operation::<OP, REGEX>(a, b, c, text)
             }
@@ -1012,17 +1102,39 @@ impl State {
                 if a == 0 {
                     return Ok(0);
                 }
+                if let Some(Value::WidthDecimal(value)) = self.value(a) {
+                    let value = value.neg().map_err(str::to_owned)?;
+                    return Ok(self.allocate(Value::WidthDecimal(value)));
+                }
                 let value = self.bounded_decimal(a)?.neg().map_err(str::to_owned)?;
                 Ok(self.allocate(Value::BoundedDecimal(value)))
             }
             BOUNDED_DECIMAL_CAST => self.cast_bounded_decimal(a, b),
             INTEGER_OVERFLOW_FAULT => Err(Fault::new("OverflowError", "integer overflow")),
+            WIDTH_INTEGER_BINARY => {
+                if a == 0 || b == 0 {
+                    return Ok(0);
+                }
+                let (ty, _) = number::context(c);
+                let value = number::width_binary(text, &self.number(a)?, &self.number(b)?, ty, c & WRAP != 0)?;
+                Ok(self.allocate(Value::Number(value)))
+            }
             BOUNDED_DECIMAL_BINARY => {
                 if matches!(text, "==" | "!=" | "<" | "<=" | ">" | ">=") {
                     return Ok(self.comparison(text, self.compare(a, b), a != 0 && b != 0));
                 }
                 if a == 0 || b == 0 {
                     return Ok(0);
+                }
+                if let Some(Value::WidthDecimal(left)) = self.value(a) {
+                    let value = if text == "**" {
+                        left.power(self.number(b)?.integer()?)
+                    } else if let Some(Value::WidthDecimal(right)) = self.value(b) {
+                        left.binary(text, right)
+                    } else {
+                        Err("expected a fixed decimal")
+                    }.map_err(str::to_owned)?;
+                    return Ok(self.allocate(Value::WidthDecimal(value)));
                 }
                 let a = self.bounded_decimal(a)?;
                 let result = if text == "**" {
@@ -1031,6 +1143,11 @@ impl State {
                             let negative = n.signed() && (n.bits as i128) < 0;
                             let magnitude = if negative { (n.bits as i128).unsigned_abs() } else { n.bits };
                             (negative, magnitude)
+                        }
+                        Some(Value::Number(Number::Exact(n, ty))) if integer_width(*ty).is_some() => {
+                            let magnitude = n.num.magnitude().to_u128()
+                                .ok_or_else(|| Fault::new("ValueError", "exponent is too large"))?;
+                            (n.num.sign() == num_bigint::Sign::Minus, magnitude)
                         }
                         _ => {
                             let exponent = self.exact_integer(b)?;
@@ -1115,6 +1232,15 @@ impl State {
             UNARY if a == 0 => Ok(0),
             UNARY => {
                 let (ty, prec) = number::context(b);
+                if parameter_width(ty).is_some() && integer_width(ty).is_some() {
+                    let value = self.number(a)?.integer()?;
+                    let value = match text {
+                        "-" => number::width_integer(-value, ty, c & WRAP != 0)?,
+                        "~" => number::width_integer(!value, ty, true)?,
+                        _ => number::width_integer(value, ty, false)?,
+                    };
+                    return Ok(self.allocate(Value::Number(value)));
+                }
                 let value = number::unary(text, self.number(a)?, ty, prec)?;
                 Ok(self.allocate(Value::Number(value)))
             }
@@ -1148,6 +1274,10 @@ impl State {
             }
             ARRAY_APPEND => self.append_owned(a, b),
             ARRAY_FREE => self.free_array(a),
+            ARRAY_INSERT => self.insert_array_item(a, b, c),
+            ARRAY_REMOVE => self.remove_array_item(a, b),
+            ARRAY_SWAP => self.swap_array_items(a, b, c),
+            ARRAY_SORT => self.sort_array(a),
             PUSH | SET | SET_FIXED => {
                 let at = if OP == PUSH {
                     self.array(a)?.0.len()
@@ -1411,7 +1541,20 @@ macro_rules! export_default_runtime_entries {
     };
 }
 
-runtime_entries!(export_default_runtime_entries);
+runtime_entries!(export_default_runtime_entries, core_runtime_entries);
+
+macro_rules! export_gui_runtime_entries {
+    (; $($op:ident => $entry:ident,)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $entry(a: Handle, b: Handle, c: Handle, text: *const u8, size: u64) -> Handle {
+                dispatch(|state, a, b, c, text| state.gui_operation::<$op>(a, b, c, text), a, b, c, text, size)
+            }
+        )*
+    };
+}
+
+gui_entries!(export_gui_runtime_entries);
 
 #[cfg(not(feature = "interpreter"))]
 macro_rules! export_regex_pattern_entries {

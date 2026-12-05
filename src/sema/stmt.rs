@@ -2,7 +2,7 @@ use super::expr::{check_static_bound, expand_path, shape_differs, validate_numbe
 use super::*;
 use crate::ast::{Decl, ExceptionHandler, ExprKind as E, Iter, StmtKind as S};
 
-enum Step {
+pub(super) enum Step {
     Field {
         parent: Value,
         name: String,
@@ -548,6 +548,8 @@ impl Compiler {
         let pos = stmt.pos;
         match &stmt.kind {
             S::Decl(d) => self.declaration(l, env, d, pos, global)?,
+            S::Gui(component) => self.declare_gui(l, env, component, global)?,
+            S::GuiCreate(component, parent, index) => self.construct_gui(l, env, component, parent.as_ref(), index.as_ref())?,
             S::MultiDecl(binding, names, rhs) => {
                 for name in names {
                     self.binding_name(name, env, pos)?;
@@ -1003,7 +1005,7 @@ impl Compiler {
         }
     }
 
-    fn bind_value(
+    pub(super) fn bind_value(
         &mut self,
         l: &mut Lower,
         env: &mut Scope,
@@ -1019,6 +1021,8 @@ impl Compiler {
         }
         let slot = l.function.slot(global);
         let deferred_init = value.is_none();
+        let expression_form = value.as_ref().filter(|_| binding == Binding::Val)
+            .map_or(ExpressionForm::General, |value| value.expression_form);
         let ty = if let Some(value) = value {
             let value = self.own(l, value);
             l.set(slot, value.arg);
@@ -1036,6 +1040,7 @@ impl Compiler {
                 // Branches share the binding's type, but track definite assignment separately.
                 declared: Rc::new(declared.map(OnceCell::from).unwrap_or_default()),
                 ty,
+                expression_form,
                 binding,
                 consumed: None,
                 borrowed_array: false,
@@ -1063,6 +1068,9 @@ impl Compiler {
             return self.multi_assignment(l, env, places, rhs.unwrap(), place.pos);
         }
         if self.set_cli_default(l, env, place, op, rhs)? {
+            return Ok(());
+        }
+        if self.set_gui_property(l, env, place, op, rhs)? {
             return Ok(());
         }
         let mut ungrouped = place;
@@ -1264,7 +1272,22 @@ impl Compiler {
         };
         let allow_null =
             raw.ty == NULL_T && matches!(steps.last(), Some(Step::Field { optional: true, .. }));
-        let mut value = self.convert(l, env, raw, &ty, pos, allow_null)?;
+        let value = self.convert(l, env, raw, &ty, pos, allow_null)?;
+        let value = self.store_assignment_path(l, data.slot, steps, value, pos)?;
+        let target = env.vars.get_mut(name).unwrap();
+        target.ty = value.ty;
+        target.maybe_uninit = false;
+        Ok(())
+    }
+
+    pub(super) fn store_assignment_path(
+        &self,
+        l: &mut Lower,
+        slot: Slot,
+        steps: Vec<Step>,
+        mut value: Value,
+        pos: Pos,
+    ) -> Result<Value> {
         for step in steps.into_iter().rev() {
             match step {
                 Step::Field { parent, name, .. } => {
@@ -1300,11 +1323,8 @@ impl Compiler {
                 }
             }
         }
-        l.set(data.slot, value.arg);
-        let target = env.vars.get_mut(name).unwrap();
-        target.ty = value.ty;
-        target.maybe_uninit = false;
-        Ok(())
+        l.set(slot, value.arg);
+        Ok(value)
     }
 
     fn if_stmt(
@@ -1782,7 +1802,7 @@ impl Compiler {
                         }),
                     )
                 } else {
-                    let counter = if fixed_integer(ty.code()) && right.is_none() {
+                    let counter = if integer_width(ty.code()).is_some() && right.is_none() {
                         // The unbounded counter uses the visible source width.
                         ty.clone()
                     } else if ty.integer() {
@@ -2196,6 +2216,15 @@ fn widen_numeric(a: &Ty, b: &Ty) -> Option<Ty> {
     }
     if matches!(ca, R32 | R64) || matches!(cb, R32 | R64) {
         return Some(Ty::Scalar(if ca == R32 && cb == R32 { R32 } else { R64 }));
+    }
+    if parameter_width(ca).is_some() || parameter_width(cb).is_some() {
+        if integer_width(ca).is_some() && integer_width(cb).is_some() {
+            return Some(Ty::Scalar(super::expr::promote_fixed(ca, cb)));
+        }
+        let width = |code| decimal_width(code).or_else(|| integer_width(code).map(|(bits, _)| bits));
+        if bounded_decimal(ca) || bounded_decimal(cb) {
+            return width_type(WidthKind::Decimal, width(ca)?.max(width(cb)?)).map(Ty::Scalar);
+        }
     }
     let bits = |code: u32| match code {
         I8 | U8 => 8,

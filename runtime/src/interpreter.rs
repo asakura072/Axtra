@@ -6,6 +6,11 @@ use std::sync::OnceLock;
 
 pub use crate::standard::{ax_thread_result, spawn_interpreted};
 
+#[cfg(windows)]
+pub fn read_console_clipboard() -> std::io::Result<Option<String>> {
+    crate::standard::read_console_clipboard()
+}
+
 pub(super) static ARGUMENTS: OnceLock<Vec<OsString>> = OnceLock::new();
 
 pub fn set_arguments(args: Vec<OsString>) {

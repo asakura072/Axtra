@@ -17,11 +17,13 @@ fn main() {
         "src/alib.rs",
         "src/alib_codec.rs",
         "src/ast.rs",
+        "src/formula.rs",
         "src/parser.rs",
         "src/project.rs",
         "src/sema/mod.rs",
         "src/sema/expr.rs",
         "src/sema/modules.rs",
+        "src/sema/symbolic.rs",
         "src/syntax.rs",
     ] {
         println!("cargo:rerun-if-changed={path}");

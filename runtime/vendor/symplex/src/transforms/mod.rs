@@ -1,0 +1,16 @@
+pub(crate) mod apart;
+pub(crate) mod diff;
+pub(crate) mod eval;
+pub(crate) mod evalf;
+pub(crate) mod expand;
+pub(crate) mod heurisch;
+pub(crate) mod inequalities;
+pub(crate) mod integrate;
+pub mod logic;
+pub(crate) mod pattern;
+pub(crate) mod realness;
+pub mod rsolve;
+pub mod sets;
+pub(crate) mod solve;
+pub(crate) mod subs;
+pub(crate) mod trig_integ;

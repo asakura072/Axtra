@@ -30,6 +30,52 @@ enum Kind {
     Text,
     Bool,
     Int,
+    Big,
+    Bigs,
+    ExtendedGcd,
+    Factors,
+    Expr,
+    Scalar,
+    Rational,
+    Symbol,
+    Scalars,
+    Rationals,
+    RationalRows,
+    RationalMatrix,
+    Modulus,
+    Expressions,
+    Matrix,
+    MatrixOperand,
+    ExprMatrix,
+    Matrices,
+    Symbols,
+    Reals,
+    RealArray,
+    RealMatrix,
+    Ints,
+    Nat,
+    Nats,
+    Unsigneds,
+    Bools,
+    BoolMatrix,
+    BigMatrix,
+    Condition,
+    Conditions,
+    Set,
+    Distribution,
+    TestResult,
+    LinearProgram,
+    MellinResult,
+    AnovaResult,
+    PcaResult,
+    ProofResult,
+    ClassGroupResult,
+    CoxResult,
+    LogitResult,
+    MnLogitResult,
+    OrderedLogitResult,
+    LeastSquaresResult,
+    Control,
     Uint,
     Real,
     Bytes,
@@ -55,6 +101,86 @@ impl Kind {
             Self::Text => STR_T,
             Self::Bool => BOOL_T,
             Self::Int => INT_T,
+            Self::Big | Self::Modulus => Ty::Scalar(INTEGER),
+            Self::Bigs => array(Ty::Scalar(INTEGER)),
+            Self::Expr => Ty::Scalar(MATH_EXPR),
+            Self::Scalar | Self::Rational => ANY_T,
+            Self::Symbol => STR_T,
+            Self::Scalars | Self::Rationals | Self::RationalRows | Self::RationalMatrix => array(ANY_T),
+            Self::Expressions => array(Ty::Scalar(MATH_EXPR)),
+            Self::Matrix | Self::MatrixOperand | Self::Reals | Self::Ints => array(ANY_T),
+            Self::ExprMatrix => array(array(Ty::Scalar(MATH_EXPR))),
+            Self::Matrices => array(array(array(Ty::Scalar(MATH_EXPR)))),
+            Self::Symbols => array(STR_T),
+            Self::RealMatrix => array(array(Ty::Scalar(R64))),
+            Self::RealArray => array(Ty::Scalar(R64)),
+            Self::Nat => Ty::Scalar(U64),
+            Self::Nats => array(ANY_T),
+            Self::Unsigneds => array(Ty::Scalar(U64)),
+            Self::Bools => array(BOOL_T),
+            Self::BoolMatrix => array(array(BOOL_T)),
+            Self::BigMatrix => array(array(Ty::Scalar(INTEGER))),
+            Self::Condition => Ty::Scalar(MATH_CONDITION),
+            Self::Conditions => array(Ty::Scalar(MATH_CONDITION)),
+            Self::Set => Ty::Scalar(MATH_SET),
+            Self::Distribution => Ty::Scalar(MATH_DISTRIBUTION),
+            Self::TestResult => record(&[("statistic", Ty::Scalar(MATH_EXPR)), ("p_value", Ty::Scalar(MATH_EXPR)), ("degrees", Ty::Scalar(MATH_EXPR)), ("alternative", STR_T)]),
+            Self::LinearProgram => record(&[("status", STR_T), ("point", array(Ty::Scalar(MATH_EXPR))), ("objective", Ty::Scalar(MATH_EXPR)), ("duals", array(Ty::Scalar(MATH_EXPR))), ("farkas", array(Ty::Scalar(MATH_EXPR)))]),
+            Self::MellinResult => record(&[("value", Ty::Scalar(MATH_EXPR)), ("condition", Ty::Scalar(MATH_CONDITION))]),
+            Self::AnovaResult => record(&[("statistic", Ty::Scalar(MATH_EXPR)), ("p_value", Ty::Scalar(MATH_EXPR)), ("between", Ty::Scalar(U64)), ("within", Ty::Scalar(U64)), ("eta_squared", Ty::Scalar(MATH_EXPR))]),
+            Self::PcaResult => record(&[("eigenvalues", array(Ty::Scalar(MATH_EXPR))), ("components", array(array(Ty::Scalar(MATH_EXPR)))), ("explained_variance_ratio", array(Ty::Scalar(MATH_EXPR)))]),
+            Self::ProofResult => record(&[("status", STR_T), ("certificate", STR_T), ("variables", array(STR_T)), ("point", array(Ty::Scalar(MATH_EXPR))), ("value", Ty::Scalar(MATH_EXPR))]),
+            Self::ClassGroupResult => record(&[("order", Ty::Scalar(INTEGER)), ("invariants", array(Ty::Scalar(INTEGER))), ("generators", array(record(&[("prime", Ty::Scalar(INTEGER)), ("coordinates", array(Ty::Scalar(INTEGER)))])))]),
+            Self::CoxResult => record(&[("coefficients", array(Ty::Scalar(R64))), ("standard_errors", array(Ty::Scalar(R64))), ("p_values", array(Ty::Scalar(R64))), ("hazard_ratios", array(Ty::Scalar(R64))), ("covariance", array(array(Ty::Scalar(R64)))), ("log_likelihood", Ty::Scalar(R64))]),
+            Self::LogitResult | Self::MnLogitResult | Self::OrderedLogitResult => {
+                let real = Ty::Scalar(R64);
+                let vector = array(real.clone());
+                let matrix = array(vector.clone());
+                let parameters = if matches!(self, Self::MnLogitResult) { matrix.clone() } else { vector.clone() };
+                let probabilities = if matches!(self, Self::LogitResult) { vector.clone() } else { matrix.clone() };
+                let mut fields = vec![
+                    ("coefficients", parameters.clone()),
+                    ("standard_errors", parameters.clone()),
+                    ("z_values", parameters.clone()),
+                    ("p_values", parameters),
+                    ("log_likelihood", real.clone()),
+                    ("null_log_likelihood", real.clone()),
+                    ("pseudo_r_squared", real),
+                    ("converged", BOOL_T),
+                    ("iterations", Ty::Scalar(U64)),
+                    ("covariance", matrix),
+                    ("fitted_probabilities", probabilities),
+                ];
+                if matches!(self, Self::OrderedLogitResult) {
+                    fields.push(("thresholds", vector));
+                }
+                record(&fields)
+            }
+            Self::LeastSquaresResult => {
+                let expr = Ty::Scalar(MATH_EXPR);
+                let values = array(expr.clone());
+                record(&[
+                    ("coefficients", values.clone()),
+                    ("fitted", values.clone()),
+                    ("residuals", values.clone()),
+                    ("covariance", array(values)),
+                    ("r_squared", expr.clone()),
+                    ("adjusted_r_squared", expr.clone()),
+                    ("residual_sum_squares", expr.clone()),
+                    ("explained_sum_squares", expr.clone()),
+                    ("total_sum_squares", expr.clone()),
+                    ("residual_mean_square", expr),
+                    ("model_degrees", Ty::Scalar(U64)),
+                    ("residual_degrees", Ty::Scalar(U64)),
+                ])
+            }
+            Self::Factors => array(record(&[("prime", Ty::Scalar(INTEGER)), ("exp", Ty::Scalar(U32))])),
+            Self::Control => Ty::Scalar(GUI_CONTROL),
+            Self::ExtendedGcd => record(&[
+                ("gcd", Ty::Scalar(INTEGER)),
+                ("x", Ty::Scalar(INTEGER)),
+                ("y", Ty::Scalar(INTEGER)),
+            ]),
             Self::Uint => Ty::Scalar(U64),
             Self::Real => Ty::Scalar(R64),
             Self::Bytes => array(Ty::Scalar(U8)),
@@ -81,6 +207,36 @@ struct Function {
     param_names: &'static [&'static str],
     result: Kind,
 }
+
+macro_rules! symplex_functions {
+    (; $($num:literal $op:ident $entry:ident $group:ident $name:ident($($arg:ident: $kind:ident),*) -> $out:ident $context:ident $body:block;)*) => {
+        fn symplex_function(path: &[String]) -> Option<&'static Function> {
+            let (name, prefix) = without_std(path).split_last()?;
+            let group = match prefix {
+                [] if path.len() == 1 => None,
+                [module] if module == "math" => None,
+                [module, group] if module == "math" => Some(group.as_str()),
+                _ => return None,
+            };
+            match name.as_str() {
+                $(stringify!($name) if path.len() == 1 || match group {
+                    None => foundational_math($op),
+                    Some(group) => !foundational_math($op) && group == stringify!($group),
+                } => Some(&Function {
+                    op: $op, module: "math", name: stringify!($name), alias: "", params: &[$(Kind::$kind),*],
+                    param_names: &[$(stringify!($arg)),*], result: Kind::$out,
+                }),)*
+                _ => None,
+            }
+        }
+
+        fn symplex_module(group: &str) -> bool {
+            [$(stringify!($group)),*].contains(&group)
+        }
+    }
+}
+
+symplex_entries!(symplex_functions);
 
 macro_rules! catalog {
     ($($op:ident => ($module:literal, $name:literal, $alias:literal, [$($param:ident $arg:ident),*], $result:ident),)*) => {
@@ -170,6 +326,53 @@ catalog! {
     TEMP_DIR => ("env", "temp_dir", "", [], Text),
     HOME_DIR => ("env", "home_dir", "", [], Text),
     CLI_PARSE_PROCESS => ("cli", "parse_args", "", [], Void),
+    MATH_PRIME => ("math", "prime", "", [Big n], Big),
+    MATH_PRIMEPI => ("math", "primepi", "", [Big n], Big),
+    MATH_ISPRIME => ("math", "isprime", "", [Big n], Bool),
+    MATH_NEXTPRIME => ("math", "nextprime", "", [Big n], Big),
+    MATH_PREVPRIME => ("math", "prevprime", "", [Big n], Big),
+    MATH_GCD => ("math", "gcd", "", [Big a, Big b], Big),
+    MATH_LCM => ("math", "lcm", "", [Big a, Big b], Big),
+    MATH_XGCD => ("math", "extended_gcd", "", [Big a, Big b], ExtendedGcd),
+    MATH_POWMOD => ("math", "powmod", "", [Big a, Big b, Big m], Big),
+    MATH_MODINV => ("math", "modinv", "", [Big a, Big m], Big),
+    MATH_FACTORIAL => ("math", "factorial", "", [Big n], Big),
+    MATH_PERM => ("math", "permutation", "", [Big n, Big k], Big),
+    MATH_COMB => ("math", "combination", "", [Big n, Big k], Big),
+    MATH_CATALAN => ("math", "catalan", "", [Big n], Big),
+    MATH_STIRLING1 => ("math", "stirling1", "", [Big n, Big k], Big),
+    MATH_STIRLING2 => ("math", "stirling2", "", [Big n, Big k], Big),
+    MATH_FIB => ("math", "fibonacci", "", [Big n], Big),
+    MATH_LUCAS => ("math", "lucas", "", [Big n], Big),
+    MATH_CRT => ("math", "crt", "", [Bigs remainders, Bigs moduli], Big),
+    MATH_FACTORINT => ("math", "factorint", "", [Big n], Factors),
+    MATH_DIVISORS => ("math", "divisors", "", [Big n], Bigs),
+    MATH_TOTIENT => ("math", "totient", "", [Big n], Big),
+    MATH_MOBIUS => ("math", "mobius", "", [Big n], Big),
+    MATH_DIVISOR_COUNT => ("math", "divisor_count", "", [Big n], Big),
+    MATH_DIVISOR_SUM => ("math", "divisor_sum", "", [Big n], Big),
+    MATH_DIVISOR_SIGMA => ("math", "divisor_sigma", "", [Big n, Big power], Big),
+    MATH_PRIME_NU => ("math", "primenu", "", [Big n], Big),
+    MATH_PRIME_OMEGA => ("math", "primeomega", "", [Big n], Big),
+    MATH_IS_PERFECT => ("math", "is_perfect", "", [Big n], Bool),
+    MATH_LIOUVILLE => ("math", "liouville", "", [Big n], Big),
+    SYMBOL_DIFF => ("math", "diff", "", [], Void),
+    SYMBOL_NEW => ("math", "expr", "", [Text formula], Expr),
+    SYMBOL_INTEGRATE => ("math", "integrate", "", [], Void),
+    SYMBOL_LIMIT => ("math", "limit", "", [], Void),
+    SYMBOL_SOLVE => ("math", "solve", "", [], Void),
+    SYMBOL_FACTOR => ("math", "factor", "", [], Void),
+    SYMBOL_SERIES => ("math", "series", "", [], Void),
+    GUI_DESTROY => ("gui", "destroy_component", "", [Control component], Void),
+    GUI_CLOSE => ("gui", "close_window", "", [Control window], Void),
+    GUI_MESSAGE_BOX => ("gui", "message_box", "", [Text title, Text text], Void),
+    GUI_CONFIRM_BOX => ("gui", "confirm_box", "", [Text title, Text text], Bool),
+    GUI_SELECT_FILE => ("gui", "select_file", "", [], Text),
+    GUI_SELECT_FILES => ("gui", "select_files", "", [], Strings),
+    GUI_SELECT_DIR => ("gui", "select_dir", "", [], Text),
+    GUI_SELECT_COLOR => ("gui", "select_color", "", [], Text),
+    GUI_SELECT_FONT => ("gui", "select_font", "", [], Text),
+    GUI_SAVE_FILE => ("gui", "save_file", "", [], Text),
     IO_READ_LINE => ("io", "read_line", "", [Text stream], Text),
     IO_READ => ("io", "ioread", "read", [Text stream, Uint size], Bytes),
     IO_WRITE => ("io", "iowrite", "write", [Text stream, Bytes bytes], Uint),
@@ -245,6 +448,7 @@ pub(super) fn is_root(name: &str) -> bool {
     matches!(
         name,
         "std"
+            | "array"
             | "rand"
             | "text"
             | "math"
@@ -261,6 +465,7 @@ pub(super) fn is_root(name: &str) -> bool {
             | "env"
             | "cli"
             | "sys"
+            | "gui"
     )
 }
 
@@ -276,12 +481,17 @@ fn without_std(path: &[String]) -> &[String] {
     }
 }
 
+fn foundational_math(op: u32) -> bool {
+    matches!(op, MATH_PRIME..=MATH_COMB | MATH_FIB | MATH_LUCAS | SYMBOL_NEW
+        | MX_ISQRT | MX_IS_COPRIME | MX_GCD_MANY | MX_PRIME_RANGE)
+}
+
 pub(super) fn valid_module(path: &[String]) -> bool {
     match without_std(path) {
         [] => path.len() == 1,
         [root] if is_root(root) && root != "std" => true,
-        [module, child] if module == "math" && matches!(child.as_str(), "trig" | "stats") => true,
-        _ => path.len() > 1 && (is_format(path) || is_feature(path) || super::random::library_operation(path).is_some() || super::text::signature(path).is_some() || constant(path).is_some() || signature(path).is_some()),
+        [module, child] if module == "math" && (matches!(child.as_str(), "trig" | "stats" | "ntheory" | "combinatorics" | "calculus" | "algebra") || symplex_module(child)) => true,
+        _ => path.len() > 1 && (is_format(path) || is_feature(path) || super::array::operation(path).is_some() || super::random::library_operation(path).is_some() || super::text::signature(path).is_some() || constant(path).is_some() || signature(path).is_some()),
     }
 }
 
@@ -291,12 +501,18 @@ pub(super) fn is_format(path: &[String]) -> bool {
 }
 
 fn qualifies(f: &Function, path: &[String]) -> bool {
+    let advanced_math = matches!(f.op, MATH_CATALAN..=MATH_CRT | MATH_FACTORINT..=MATH_DIVISOR_SUM | SYMBOL_DIFF..=SYMBOL_SERIES | MATH_DIVISOR_SIGMA..=MATH_LIOUVILLE)
+        && !foundational_math(f.op);
     match path {
         [] => f.module.is_empty(),
-        [module] => module == f.module || (module == "fio" && f.module == "file"),
+        [module] => module == f.module && !advanced_math || (module == "fio" && f.module == "file"),
         [module, submodule] if module == "math" && f.module == "math" => match submodule.as_str() {
             "trig" => matches!(f.op, SIN..=ATAN2 | SINH | COSH | TANH),
             "stats" => matches!(f.op, SUM | MEAN | MEDIAN | VARIANCE | STD_DEV),
+            "ntheory" => advanced_math && matches!(f.op, MATH_CRT | MATH_FACTORINT..=MATH_DIVISOR_SUM | MATH_DIVISOR_SIGMA..=MATH_LIOUVILLE),
+            "combinatorics" => advanced_math && matches!(f.op, MATH_CATALAN..=MATH_STIRLING2),
+            "calculus" => matches!(f.op, SYMBOL_DIFF..=SYMBOL_LIMIT | SYMBOL_SERIES),
+            "algebra" => matches!(f.op, SYMBOL_SOLVE | SYMBOL_FACTOR),
             _ => false,
         },
         _ => false,
@@ -307,7 +523,7 @@ pub(super) fn signature(path: &[String]) -> Option<(&str, u32, Vec<Ty>, &'static
     let (name, _) = path.split_last()?;
     let (_, qualifier) = without_std(path).split_last()?;
     let f = if path.len() == 1 {
-        short_function(name)?
+        short_function(name)
     } else {
         short_function(name)
             .filter(|f| qualifies(f, qualifier))
@@ -315,8 +531,8 @@ pub(super) fn signature(path: &[String]) -> Option<(&str, u32, Vec<Ty>, &'static
                 FUNCTIONS
                     .iter()
                     .find(|f| !f.alias.is_empty() && name == f.alias && qualifies(f, qualifier))
-            })?
-    };
+            })
+    }.or_else(|| symplex_function(path))?;
     Some((
         f.name,
         f.op,

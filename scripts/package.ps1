@@ -45,6 +45,18 @@ try {
         Copy-Item -LiteralPath (Join-Path $release "$tool$suffix") -Destination $package
     }
     Copy-Item -LiteralPath 'README.md', 'README.en.md' -Destination $package
+    $docs = Join-Path $package 'docs'
+    New-Item -ItemType Directory -Force -Path $docs | Out-Null
+    Copy-Item -LiteralPath 'docs/math-api.md' -Destination $docs
+    $notices = Join-Path $package 'licenses'
+    New-Item -ItemType Directory -Force -Path $notices | Out-Null
+    Copy-Item -LiteralPath 'runtime/vendor/yamaquasi/LICENSE' -Destination (Join-Path $notices 'Yamaquasi-BSD-3-Clause.txt')
+    if ($native -like '*windows*' -or $Target -like '*windows*') {
+        Copy-Item -LiteralPath 'runtime/vendor/NATIVE-WINDOWS-GUI-LICENSE.txt' -Destination $notices
+    }
+    foreach ($notice in 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES.md') {
+        Copy-Item -LiteralPath "runtime/vendor/symplex-notices/$notice" -Destination (Join-Path $notices "Symplex-$notice")
+    }
 
     foreach ($name in $archives.Keys) {
         Copy-Item -LiteralPath $archives[$name] -Destination (Join-Path $package $name) -Force

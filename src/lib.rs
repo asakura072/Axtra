@@ -11,6 +11,7 @@ pub mod ir;
 mod literal;
 #[path = "../runtime/src/fixed.rs"]
 mod fixed;
+mod formula;
 pub mod parser;
 pub mod project;
 mod random_seed;
@@ -18,3 +19,4 @@ mod runtime_archive;
 pub mod sema;
 pub mod syntax;
 mod system_apis;
+mod gui;

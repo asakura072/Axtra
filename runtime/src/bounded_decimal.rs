@@ -16,6 +16,14 @@ pub(super) struct Decimal {
 }
 
 impl Decimal {
+    pub(super) fn parts(self) -> (i128, u16) {
+        (self.coefficient, self.scale)
+    }
+
+    pub(super) fn from_parts(coefficient: i128, scale: u16, ty: u32) -> Result<Self> {
+        Ok(Self::new(Self::check(coefficient, ty)?, scale, ty))
+    }
+
     fn limit(ty: u32, negative: bool) -> u128 {
         let sign_bit = 1_u128 << ((8 << (ty - D8)) - 1);
         sign_bit - u128::from(!negative)
@@ -240,11 +248,11 @@ impl Decimal {
     }
 }
 
-fn render(coefficient: i128, scale: u32) -> String {
+pub(super) fn render(coefficient: impl std::fmt::Display, scale: u32) -> String {
     let mut text = coefficient.to_string();
     if scale > 0 {
         let places = scale as usize;
-        let start = usize::from(coefficient < 0);
+        let start = usize::from(text.starts_with('-'));
         if text.len() - start <= places {
             let zeros = places - (text.len() - start);
             text.insert_str(start, &format!("0.{:0>zeros$}", ""));

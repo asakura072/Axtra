@@ -48,6 +48,11 @@ pub(super) fn calendar(seconds: f64, local: bool) -> FaultResult<String> {
     os::calendar(seconds.floor() as i64, local).map_err(os_error("TimeError"))
 }
 
+#[cfg(all(windows, feature = "interpreter"))]
+pub(crate) fn read_console_clipboard() -> io::Result<Option<String>> {
+    os::clipboard_read()
+}
+
 impl State {
     #[inline(always)]
     pub(super) fn std_terminal<const OP: u32>(&mut self) -> FaultResult<Handle> {

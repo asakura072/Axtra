@@ -1,0 +1,1032 @@
+//! The [`Context`] is the user-facing entry point for symplex.
+//!
+//! It owns an expression arena and an assumption cache, wrapped in a
+//! single [`RwLock`] for thread-safe access. Expressions ([`Ex`](crate::api::expr::Ex))
+//! store a reference-counted handle to this inner state, so operators
+//! and queries work without any special scoping.
+//!
+//! # Locking architecture
+//!
+//! ```text
+//! Arc<RwLock<ContextInner>>
+//!   ├── arena: Arena                       (protected by outer RwLock)
+//!   └── assumptions: Mutex<AssumptionCache> (interior lock for cache)
+//! ```
+//!
+//! - **Display / structural checks:** acquire outer `read()` — concurrent.
+//! - **Expression construction:** acquire outer `write()` — exclusive.
+//! - **Assumption queries:** acquire outer `read()` + inner `assumptions.lock()`
+//!   — concurrent arena reads, serialized cache writes.
+//!
+//! Lock ordering is inherent in the nesting: outer first, inner second, so
+//! the library's own code cannot deadlock on these two locks.  The outer
+//! lock is not re-entrant: a closure given to
+//! [`Context::with_arena_mut`] that uses an `Ex` or a `Context` of the
+//! same context deadlocks (see the warning there).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use parking_lot::{Mutex, RwLock};
+
+use crate::base::arena::Arena;
+use crate::base::assumptions::{Assumption, AssumptionCache, Props};
+use crate::base::config::EvalConfig;
+use crate::base::node::{CtxId, ExprId};
+
+/// Global counter for unique context IDs.
+static NEXT_CTX_ID: AtomicU32 = AtomicU32::new(0);
+
+/// The shared inner state of a [`Context`].
+///
+/// Protected by a single [`RwLock`].  The [`AssumptionCache`] has its own
+/// interior [`Mutex`] so that assumption queries (which mutate the cache)
+/// can proceed under a shared read lock on the arena.
+pub(crate) struct ContextInner {
+    /// The expression arena — nodes, numbers, sort keys, symbols.
+    pub(crate) arena: Arena,
+    /// Cached assumption computations.  Interior `Mutex` because
+    /// queries need `&mut` access for caching, but only need `&Arena`
+    /// (shared read) for the actual computation.
+    pub(crate) assumptions: Mutex<AssumptionCache>,
+}
+
+/// The user-facing entry point for symplex.
+///
+/// A `Context` owns an expression arena and an assumption cache.
+/// It is cheaply cloneable — clones share the same underlying state.
+///
+/// # Examples
+///
+/// ```
+/// use symplex::prelude::*;
+///
+/// let ctx = Context::new();
+/// let x = ctx.symbol("x");
+/// let expr = &x + 1;
+/// assert_eq!(format!("{expr}"), "x + 1");
+/// ```
+#[derive(Clone)]
+pub struct Context {
+    pub(crate) id: CtxId,
+    pub(crate) inner: Arc<RwLock<ContextInner>>,
+}
+
+impl Context {
+    /// Creates a new context with default configuration.
+    pub fn new() -> Self {
+        Self::with_config(EvalConfig::default())
+    }
+
+    /// Creates a new context with custom evaluation configuration.
+    pub fn with_config(config: EvalConfig) -> Self {
+        let id = CtxId(NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed));
+        Context {
+            id,
+            inner: Arc::new(RwLock::new(ContextInner {
+                arena: Arena::with_config(config),
+                assumptions: Mutex::new(AssumptionCache::new()),
+            })),
+        }
+    }
+
+    /// Frees the numeric constants (`π`, `e`, `ln 2`, `ln 10`) that numeric
+    /// evaluation keeps for the calling thread.
+    ///
+    /// `eval_f64`, `eval_decimal` and the other numeric evaluations keep
+    /// these constants per thread, at the highest precision an evaluation
+    /// on the thread has needed, so that the next evaluation does not
+    /// compute them again: `π` to a million digits takes seconds the first
+    /// time and a copy afterwards.  The memory is proportional to that
+    /// precision — a few kilobytes at the default
+    /// [`EvalConfig::max_evalf_precision`], 4 MB for each value kept after
+    /// an evaluation to ten million digits — and is released when the
+    /// thread ends, or by this call.  A program that evaluates once at a
+    /// very high precision and then keeps running can call it afterwards.
+    ///
+    /// Results never depend on the cache: the constants are correctly
+    /// rounded to the precision an evaluation asks for, whether they were
+    /// kept or are computed anew.
+    ///
+    /// The cache belongs to the thread, not to a context, so this is an
+    /// associated function: it affects every context used on the calling
+    /// thread and no other thread.
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    /// let ctx = Context::new();
+    /// let first = ctx.pi().eval_decimal(50).unwrap();
+    /// Context::clear_numeric_cache();
+    /// assert_eq!(ctx.pi().eval_decimal(50).unwrap(), first);
+    /// ```
+    pub fn clear_numeric_cache() {
+        crate::base::bigfloat::clear_consts();
+    }
+
+    /// Helper — wrap an [`ExprId`] into a user-facing [`Ex`](crate::api::expr::Ex) handle.
+    #[inline]
+    fn make_ex(&self, id: ExprId) -> crate::api::expr::Ex {
+        crate::api::expr::Ex::from_raw_parts(self.id, Arc::clone(&self.inner), id)
+    }
+
+    /// Helper — wrap an [`ExprId`] into a user-facing [`SetEx`](crate::api::expr::SetEx) handle.
+    #[inline]
+    fn make_set_ex(&self, id: ExprId) -> crate::api::expr::SetEx {
+        crate::api::expr::SetEx::from_raw_parts(self.id, Arc::clone(&self.inner), id)
+    }
+
+    /// The Boolean constant `True` (SymPy `S.true`) — the catch-all
+    /// condition of a [`piecewise`](crate::api::expr::Ex::piecewise) and
+    /// the neutral element of `and`.
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    /// let ctx = Context::new();
+    /// let x = ctx.symbol("x");
+    /// let abs = Ex::piecewise(&[(&(-&x), &x.lt(&ctx.int(0))), (&x, &ctx.bool_true())]);
+    /// assert_eq!(abs.subs(&x, &ctx.int(-3)).eval(), ctx.int(3));
+    /// ```
+    pub fn bool_true(&self) -> crate::api::expr::BoolEx {
+        let id = self.inner.read().arena.bool_true();
+        crate::api::expr::BoolEx::from_raw_parts(self.id, Arc::clone(&self.inner), id)
+    }
+
+    /// The Boolean constant `False` (SymPy `S.false`).
+    pub fn bool_false(&self) -> crate::api::expr::BoolEx {
+        let id = self.inner.read().arena.bool_false();
+        crate::api::expr::BoolEx::from_raw_parts(self.id, Arc::clone(&self.inner), id)
+    }
+
+    // ── Atom construction ──────────────────────────────────────────────
+
+    /// Creates a symbolic variable.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` is empty; [`try_symbol`](Self::try_symbol) returns
+    /// an error instead (for names that come from user input).
+    pub fn symbol(&self, name: &str) -> crate::api::expr::Ex {
+        assert!(!name.is_empty(), "symbol name cannot be empty");
+        let id = self.inner.write().arena.symbol(name);
+        self.make_ex(id)
+    }
+
+    /// [`symbol`](Self::symbol) for a name that may be empty.
+    ///
+    /// # Errors
+    ///
+    /// [`SymplexError::InvalidArgument`](crate::base::errors::SymplexError::InvalidArgument)
+    /// if `name` is empty.
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    /// let ctx = Context::new();
+    /// assert_eq!(ctx.try_symbol("x").unwrap(), ctx.symbol("x"));
+    /// assert!(ctx.try_symbol("").is_err());
+    /// ```
+    pub fn try_symbol(
+        &self,
+        name: &str,
+    ) -> Result<crate::api::expr::Ex, crate::base::errors::SymplexError> {
+        if name.is_empty() {
+            return Err(crate::base::errors::SymplexError::invalid_argument(
+                "Context::symbol",
+                "symbol name cannot be empty",
+            ));
+        }
+        let id = self.inner.write().arena.symbol(name);
+        Ok(self.make_ex(id))
+    }
+
+    /// Create a symbolic variable (alias for [`symbol`](Context::symbol)).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` is empty, as [`symbol`](Self::symbol) does;
+    /// [`try_symbol`](Self::try_symbol) returns an error instead.
+    pub fn var(&self, name: &str) -> crate::api::expr::Ex {
+        self.symbol(name)
+    }
+
+    /// Parse a mathematical expression string in this context.
+    ///
+    /// All symbols created during parsing belong to this context,
+    /// so the result can be freely combined with other expressions
+    /// from the same context.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let expr = ctx.parse("x^2 + 1").unwrap();
+    /// assert!(format!("{expr}").contains("x"));
+    /// ```
+    pub fn parse(
+        &self,
+        input: &str,
+    ) -> Result<crate::api::expr::Ex, crate::base::errors::SymplexError> {
+        crate::output::parse::parse(self, input).map_err(|e| {
+            crate::base::errors::SymplexError::ComputationFailed {
+                operation: "parse",
+                reason: e.to_string(),
+            }
+        })
+    }
+
+    /// Create a symbol with mathematical assumptions.
+    ///
+    /// The assumptions replace any declared earlier on a symbol of the same
+    /// name in this context.
+    ///
+    /// # Errors
+    ///
+    /// - [`SymplexError::InvalidArgument`](crate::base::errors::SymplexError::InvalidArgument)
+    ///   if `name` is empty;
+    /// - [`SymplexError::ContradictoryAssumptions`](crate::base::errors::SymplexError::ContradictoryAssumptions)
+    ///   if the assumptions contradict each other once their consequences
+    ///   are drawn (`Positive` with `Negative`, `Integer` with `Irrational`,
+    ///   `Positive` with `Zero`, …).
+    ///
+    /// Nothing is declared when an error is returned.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let t = ctx.symbol_with("t", &[Assumption::Positive, Assumption::Real]).unwrap();
+    /// assert_eq!(ctx.query(&t, Props::POSITIVE), Some(true));
+    /// assert_eq!(ctx.query(&t, Props::REAL), Some(true));
+    /// // Inferred by forward-chaining:
+    /// assert_eq!(ctx.query(&t, Props::COMPLEX), Some(true));
+    ///
+    /// let err = ctx.symbol_with("u", &[Assumption::Positive, Assumption::Negative]).unwrap_err();
+    /// assert_eq!(err.to_string(), "contradictory assumptions for 'u': cannot be both positive and negative");
+    /// assert!(matches!(ctx.symbol_with("", &[Assumption::Real]), Err(SymplexError::InvalidArgument { .. })));
+    /// ```
+    pub fn symbol_with(
+        &self,
+        name: &str,
+        assumptions: &[Assumption],
+    ) -> Result<crate::api::expr::Ex, crate::base::errors::SymplexError> {
+        if name.is_empty() {
+            return Err(crate::base::errors::SymplexError::invalid_argument(
+                "Context::symbol_with",
+                "symbol name cannot be empty",
+            ));
+        }
+        let declared = crate::base::assumptions::Assumptions::declare(
+            name,
+            crate::base::assumptions::Assumptions::default(),
+            assumptions,
+        )?;
+        Ok(self.declare_symbol(name, declared))
+    }
+
+    /// Declare the symbol `name` with `assumptions`, replacing any earlier
+    /// declaration.  For the crate's own constant, consistent sets and a
+    /// non-empty name; [`symbol_with`](Self::symbol_with) validates both.
+    pub(crate) fn declare_symbol(
+        &self,
+        name: &str,
+        assumptions: crate::base::assumptions::Assumptions,
+    ) -> crate::api::expr::Ex {
+        let mut inner = self.inner.write();
+        let sym_id = inner.arena.symbols.intern(name);
+        let expr_id = inner
+            .arena
+            .intern(crate::base::node::ExprNode::Symbol(sym_id));
+        // On the symbol table, and on the expression in the assumption cache.
+        inner.arena.set_symbol_assumptions(sym_id, assumptions);
+        inner
+            .assumptions
+            .lock()
+            .set_symbol_assumptions(expr_id, assumptions);
+        drop(inner);
+        self.make_ex(expr_id)
+    }
+
+    /// Query a mathematical property of an expression.
+    ///
+    /// Returns `Some(true)` if the property is provably true,
+    /// `Some(false)` if provably false, or `None` if unknown.  The same
+    /// question as [`Ex::query`](crate::api::expr::Expr::query) and the
+    /// same answer, by the same code: the structural rules, then for a
+    /// constant the decisions by its value, in the same two readings
+    /// (realness and signs where the expression is defined, finiteness at
+    /// every point, poles included).  Up to 0.60.0 this was the structural
+    /// answer alone: `cos(pi/16)` was positive by `Ex::query` and unknown
+    /// here.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ex` belongs to a different context (the standard
+    /// cross-context guard).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let one = ctx.int(1);
+    /// assert_eq!(ctx.query(&one, Props::POSITIVE), Some(true));
+    /// assert_eq!(ctx.query(&one, Props::INTEGER), Some(true));
+    /// let c = ctx.parse("cos(pi/16)").unwrap();
+    /// assert_eq!(ctx.query(&c, Props::POSITIVE), Some(true));
+    /// assert_eq!(ctx.query(&c, Props::POSITIVE), c.query(Props::POSITIVE));
+    /// ```
+    pub fn query(&self, ex: &crate::api::expr::Ex, prop: Props) -> Option<bool> {
+        // The cross-context guard; the answer is `Ex::query`'s.
+        let _ = self.own_id(ex);
+        ex.query(prop)
+    }
+
+    /// Creates an integer expression.
+    pub fn int(&self, n: i64) -> crate::api::expr::Ex {
+        let id = self.inner.write().arena.int(n);
+        self.make_ex(id)
+    }
+
+    /// The additive identity (0) in this context.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let z = ctx.zero();
+    /// assert_eq!(format!("{z}"), "0");
+    /// assert!(z.is_zero_structural());
+    /// ```
+    #[must_use]
+    pub fn zero(&self) -> crate::api::expr::Ex {
+        self.int(0)
+    }
+
+    /// The multiplicative identity (1) in this context.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let o = ctx.one();
+    /// assert_eq!(format!("{o}"), "1");
+    /// assert!(o.is_one_structural());
+    /// ```
+    #[must_use]
+    pub fn one(&self) -> crate::api::expr::Ex {
+        self.int(1)
+    }
+
+    /// Creates a rational expression `p/q`, reduced to lowest terms.
+    ///
+    /// A zero denominator never panics: `p/0` with `p ≠ 0` is `zoo`
+    /// (complex infinity) and `0/0` is `nan` — the same values that
+    /// `ctx.int(p) / ctx.int(0)` produces.
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// assert_eq!(format!("{}", ctx.rational(6, -4)), "-3/2");
+    /// assert_eq!(ctx.rational(1, 0), ctx.complex_infinity());
+    /// assert_eq!(ctx.rational(-7, 0), ctx.complex_infinity());
+    /// assert_eq!(ctx.rational(0, 0), ctx.nan());
+    /// assert_eq!(ctx.rational(1, 0), ctx.int(1) / ctx.int(0));
+    /// ```
+    pub fn rational(&self, p: i64, q: i64) -> crate::api::expr::Ex {
+        let id = self.inner.write().arena.rational(p, q);
+        self.make_ex(id)
+    }
+
+    // ── Constants ──────────────────────────────────────────────────────
+
+    /// The constant π.
+    pub fn pi(&self) -> crate::api::expr::Ex {
+        let id = self.inner.read().arena.pi;
+        self.make_ex(id)
+    }
+
+    /// Euler's number *e*.
+    pub fn e(&self) -> crate::api::expr::Ex {
+        let id = self.inner.read().arena.e_const;
+        self.make_ex(id)
+    }
+
+    /// The imaginary unit *i*.
+    pub fn i_unit(&self) -> crate::api::expr::Ex {
+        let id = self.inner.read().arena.i_unit;
+        self.make_ex(id)
+    }
+
+    /// The Euler–Mascheroni constant γ ≈ 0.5772156649…
+    ///
+    /// Evaluates to arbitrary precision (Brent–McMillan).  Its
+    /// (ir)rationality is unproven, so `is_rational()` returns `None`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let g = ctx.euler_gamma();
+    /// assert_eq!(format!("{g}"), "EulerGamma");
+    /// assert!(g.eval_decimal(30).unwrap().starts_with("0.57721566490153286060651209008"));
+    /// assert_eq!(g.is_positive(), Some(true));
+    /// assert_eq!(g.is_rational(), None);
+    /// ```
+    pub fn euler_gamma(&self) -> crate::api::expr::Ex {
+        let id = self.inner.read().arena.euler_gamma;
+        self.make_ex(id)
+    }
+
+    /// Catalan's constant G = Σ (−1)ⁿ/(2n+1)² ≈ 0.9159655942…
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let g = ctx.catalan();
+    /// assert_eq!(format!("{g}"), "Catalan");
+    /// assert!(g.eval_decimal(30).unwrap().starts_with("0.91596559417721901505460351493"));
+    /// ```
+    pub fn catalan(&self) -> crate::api::expr::Ex {
+        let id = self.inner.read().arena.catalan;
+        self.make_ex(id)
+    }
+
+    /// The golden ratio φ = (1 + √5)/2 ≈ 1.6180339887…
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let phi = ctx.golden_ratio();
+    /// assert_eq!(format!("{phi}"), "GoldenRatio");
+    /// assert!(phi.eval_decimal(30).unwrap().starts_with("1.61803398874989484820458683437"));
+    /// assert_eq!(phi.is_rational(), Some(false));
+    /// ```
+    pub fn golden_ratio(&self) -> crate::api::expr::Ex {
+        let id = self.inner.read().arena.golden_ratio;
+        self.make_ex(id)
+    }
+
+    /// Create a named physical constant with a known exact value.
+    ///
+    /// The constant displays as `name` but evaluates numerically to `value`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` belongs to a different context.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let c = ctx.physical_constant("c", ctx.int(299_792_458));
+    /// assert_eq!(format!("{c}"), "c");
+    /// ```
+    pub fn physical_constant(
+        &self,
+        name: &str,
+        value: crate::api::expr::Ex,
+    ) -> crate::api::expr::Ex {
+        let val_id = self.own_id(&value);
+        let id = self.inner.write().arena.physical_constant(name, val_id);
+        self.make_ex(id)
+    }
+
+    /// Positive infinity.
+    pub fn infinity(&self) -> crate::api::expr::Ex {
+        let id = self.inner.read().arena.infinity;
+        self.make_ex(id)
+    }
+
+    /// Negative infinity (-∞).
+    pub fn neg_infinity(&self) -> crate::api::expr::Ex {
+        let inner = self.inner.read();
+        let id = inner.arena.neg_infinity;
+        drop(inner);
+        self.make_ex(id)
+    }
+
+    /// Complex infinity (`zoo`) — infinite magnitude, undefined direction.
+    ///
+    /// This is the value of `1/0`, `ζ(1)`, `Γ(0)`, …
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let zoo = ctx.complex_infinity();
+    /// assert_eq!(format!("{zoo}"), "zoo");
+    /// assert_eq!(ctx.int(1).zeta(), zoo);
+    /// ```
+    pub fn complex_infinity(&self) -> crate::api::expr::Ex {
+        let id = self.inner.read().arena.complex_infinity;
+        self.make_ex(id)
+    }
+
+    /// Not-a-number.
+    pub fn nan(&self) -> crate::api::expr::Ex {
+        let id = self.inner.read().arena.nan;
+        self.make_ex(id)
+    }
+
+    // ── Set construction ───────────────────────────────────────────────
+
+    /// The empty set ∅.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let e = ctx.empty_set();
+    /// assert_eq!(format!("{e}"), "EmptySet");
+    /// ```
+    pub fn empty_set(&self) -> crate::api::expr::SetEx {
+        let id = self.inner.read().arena.empty_set;
+        self.make_set_ex(id)
+    }
+
+    /// The universal set (all values).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let u = ctx.universal_set();
+    /// assert_eq!(format!("{u}"), "UniversalSet");
+    /// ```
+    pub fn universal_set(&self) -> crate::api::expr::SetEx {
+        let id = self.inner.read().arena.universal_set;
+        self.make_set_ex(id)
+    }
+
+    /// The real number line: `(-∞, ∞)`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let r = ctx.reals();
+    /// let s = format!("{r}");
+    /// assert!(s.contains("-oo") && s.contains("oo"), "reals: {s}");
+    /// ```
+    pub fn reals(&self) -> crate::api::expr::SetEx {
+        let mut inner = self.inner.write();
+        let neg_inf = inner.arena.neg_infinity;
+        let inf = inner.arena.infinity;
+        let id = inner
+            .arena
+            .interval(neg_inf, inf, crate::base::interval::IntervalKind::Open);
+        drop(inner);
+        self.make_set_ex(id)
+    }
+
+    /// Create an interval between two endpoints, included or excluded
+    /// according to `kind` (`[a, b]`, `(a, b)`, `(a, b]` or `[a, b)`).
+    ///
+    /// An [`Interval<Ex>`](crate::Interval) converts with
+    /// [`Interval::to_set`](crate::Interval::to_set).
+    ///
+    /// # Panics
+    ///
+    /// Panics if an endpoint belongs to a different context.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// // Closed interval [0, 1]
+    /// let i = ctx.interval(&ctx.int(0), &ctx.int(1), IntervalKind::Closed);
+    /// let s = format!("{i}");
+    /// assert!(s.contains("[") && s.contains("]"), "closed interval: {s}");
+    ///
+    /// // Open interval (0, 1)
+    /// let i = ctx.interval(&ctx.int(0), &ctx.int(1), IntervalKind::Open);
+    /// let s = format!("{i}");
+    /// assert!(s.contains("(") && s.contains(")"), "open interval: {s}");
+    ///
+    /// // Half-open (0, 1]
+    /// let i = ctx.interval(&ctx.int(0), &ctx.int(1), IntervalKind::LeftOpen);
+    /// assert_eq!(format!("{i}"), "(0, 1]");
+    /// ```
+    pub fn interval(
+        &self,
+        start: &crate::api::expr::Ex,
+        end: &crate::api::expr::Ex,
+        kind: crate::base::interval::IntervalKind,
+    ) -> crate::api::expr::SetEx {
+        let (start, end) = (self.own_id(start), self.own_id(end));
+        let id = self.inner.write().arena.interval(start, end, kind);
+        self.make_set_ex(id)
+    }
+
+    /// Create a finite set `{elements[0], elements[1], …}`.
+    ///
+    /// Elements are sorted and deduplicated.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an element belongs to a different context.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let s = ctx.finite_set(&[ctx.int(3), ctx.int(1), ctx.int(2)]);
+    /// let display = format!("{s}");
+    /// assert!(display.contains("{") && display.contains("}"), "finite set: {display}");
+    /// ```
+    pub fn finite_set(&self, elements: &[crate::api::expr::Ex]) -> crate::api::expr::SetEx {
+        let ids: Vec<ExprId> = elements.iter().map(|e| self.own_id(e)).collect();
+        let id = self.inner.write().arena.finite_set(&ids);
+        self.make_set_ex(id)
+    }
+
+    // ── Arena access ───────────────────────────────────────────────────
+
+    /// Provides mutable access to the expression arena.
+    ///
+    /// The closure receives `&mut Arena` and can call any arena method
+    /// (e.g., `arena.add()`, `arena.sin()`, `arena.symbol()`).
+    ///
+    /// This is primarily used by the [`rule!`](crate::rule) macro to
+    /// build pattern expressions directly in the arena.  Most users
+    /// should prefer the higher-level `Ex` methods instead.
+    ///
+    /// # Panics
+    ///
+    /// **Deadlock warning:** The write lock on the context is held for the
+    /// entire duration of the closure. If the closure captures and uses a
+    /// `Context` or `Ex` handle from the **same** context (calling methods
+    /// like `.sin()`, `.expand()`, `format!()`, or any operation that
+    /// acquires the lock), the thread will deadlock.
+    ///
+    /// **Safe:** Only call `Arena` methods inside the closure.
+    ///
+    /// **Unsafe (deadlocks):** Do NOT call `Context` methods, `Ex` methods,
+    /// or `format!("{}", some_ex)` inside the closure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let result = ctx.with_arena_mut(|arena| {
+    ///     let x = arena.symbol("x");
+    ///     let two = arena.int(2);
+    ///     arena.pow(x, two)
+    /// });
+    /// ```
+    pub fn with_arena_mut<R>(&self, f: impl FnOnce(&mut crate::base::arena::Arena) -> R) -> R {
+        let mut guard = self.inner.write();
+        f(&mut guard.arena)
+    }
+
+    // ── Deserialization ────────────────────────────────────────────────
+
+    /// Convert a serialized [`ExprTree`](crate::output::tree::ExprTree) back into
+    /// an expression handle in this context.
+    ///
+    /// The resulting expression is fully canonicalized.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let x = ctx.symbol("x");
+    /// let expr = &x.powi(2) + 1;
+    /// let tree = expr.to_tree();
+    /// let back = ctx.from_tree(&tree);
+    /// assert_eq!(format!("{back}"), format!("{expr}"));
+    /// ```
+    pub fn from_tree(&self, tree: &crate::output::tree::ExprTree) -> crate::api::expr::Ex {
+        let mut inner = self.inner.write();
+        let id = crate::output::tree::tree_to_expr(&mut inner.arena, tree);
+        drop(inner);
+        self.make_ex(id)
+    }
+
+    /// Parse a JSON string into an expression in this context.
+    ///
+    /// This is a convenience shorthand for deserializing an
+    /// [`ExprTree`](crate::output::tree::ExprTree) from JSON and converting it.
+    ///
+    /// The result is an `Ex` whatever the sort of the root (a set or a
+    /// relation too); [`from_json_any`](Self::from_json_any) returns it
+    /// with its sort.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the JSON is malformed or doesn't represent a
+    /// valid `ExprTree` (including a number whose numerator or denominator
+    /// is not a decimal integer, or whose denominator is 0).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let json = r#"{"type":"Symbol","name":"x"}"#;
+    /// let expr = ctx.from_json(json).unwrap();
+    /// assert_eq!(format!("{expr}"), "x");
+    /// ```
+    pub fn from_json(&self, json: &str) -> Result<crate::api::expr::Ex, serde_json::Error> {
+        let tree = crate::output::tree::tree_from_json(json)?;
+        Ok(self.from_tree(&tree))
+    }
+
+    /// Evaluate a known library function on finite rational arguments.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn eval_rational_library<const FUNCTION: usize>(
+        &self, arguments: Vec<crate::base::numeric::Q>,
+    ) -> crate::api::expr::Ex {
+        use crate::base::{libfn::LibFn, node::ExprNode};
+        assert!(LibFn::ALL[FUNCTION].arity().accepts(arguments.len()));
+        assert!(arguments.iter().all(|value| value.denom().sign() != num_bigint::Sign::NoSign));
+        let args: smallvec::SmallVec<[ExprId; 2]> = arguments.into_iter()
+            .map(|value| self.from_ratio(value).raw_id()).collect();
+        let id = self.with_arena_mut(|arena| {
+            // Refer to the const here so the callback never captures the
+            // function as an ordinary runtime argument.
+            let function = LibFn::ALL[FUNCTION];
+            if let Some(value) = crate::base::canon::fold_library_rational(arena, function, &args) {
+                return value;
+            }
+            if let Some(value) = crate::transforms::eval::eval_lib_fn_closed(arena, function, &args) {
+                return value;
+            }
+            arena.intern_canonical(ExprNode::Lib(function, args))
+        });
+        self.make_ex(id)
+    }
+
+    /// Parse a JSON [`ExprTree`](crate::output::tree::ExprTree) into an
+    /// expression of the sort its root has: a set (`Interval`,
+    /// `FiniteSet`, a union, …, `ConditionSet`) is an
+    /// [`AnyExpr::Set`](crate::api::expr::AnyExpr::Set), a relation, `And`,
+    /// `Or`, `Not`, `True` or `False` an
+    /// [`AnyExpr::Bool`](crate::api::expr::AnyExpr::Bool), anything else an
+    /// [`AnyExpr::Num`](crate::api::expr::AnyExpr::Num).  Sets are rebuilt
+    /// canonically (`{1, 1}` reads as `{1}`).
+    ///
+    /// # Errors
+    ///
+    /// [`SymplexError::InvalidArgument`](crate::base::errors::SymplexError::InvalidArgument)
+    /// if the JSON is malformed or doesn't represent a valid `ExprTree`
+    /// (as [`from_json`](Self::from_json)).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let json = r#"{"type":"FiniteSet","elements":[
+    ///     {"type":"Num","numer":"1","denom":"1"},
+    ///     {"type":"Num","numer":"1","denom":"1"}]}"#;
+    /// let AnyExpr::Set(s) = ctx.from_json_any(json)? else {
+    ///     panic!("a set");
+    /// };
+    /// assert_eq!(s, ctx.finite_set(&[ctx.int(1)]));
+    /// assert!(matches!(ctx.from_json_any(r#"{"type":"Pi"}"#)?, AnyExpr::Num(_)));
+    /// # Ok::<(), SymplexError>(())
+    /// ```
+    pub fn from_json_any(
+        &self,
+        json: &str,
+    ) -> Result<crate::api::expr::AnyExpr, crate::base::errors::SymplexError> {
+        use crate::api::expr::{AnyExpr, BoolEx, Ex, SetEx};
+        use crate::base::node::ExprNode;
+        let tree = crate::output::tree::tree_from_json(json).map_err(|e| {
+            crate::base::errors::SymplexError::InvalidArgument {
+                operation: "from_json_any",
+                reason: e.to_string(),
+            }
+        })?;
+        let mut inner = self.inner.write();
+        let id = crate::output::tree::tree_to_expr(&mut inner.arena, &tree);
+        let node = inner.arena.node(id);
+        let set = node.is_set_node() || matches!(node, ExprNode::ConditionSet(..));
+        let boolean = matches!(
+            node,
+            ExprNode::BoolTrue
+                | ExprNode::BoolFalse
+                | ExprNode::Gt(..)
+                | ExprNode::Ge(..)
+                | ExprNode::Eq_(..)
+                | ExprNode::Ne(..)
+                | ExprNode::And(_)
+                | ExprNode::Or(_)
+                | ExprNode::Not(_)
+        );
+        drop(inner);
+        let (ctx, arena) = (self.id, &self.inner);
+        Ok(if set {
+            AnyExpr::Set(SetEx::from_raw_parts(ctx, Arc::clone(arena), id))
+        } else if boolean {
+            AnyExpr::Bool(BoolEx::from_raw_parts(ctx, Arc::clone(arena), id))
+        } else {
+            AnyExpr::Num(Ex::from_raw_parts(ctx, Arc::clone(arena), id))
+        })
+    }
+
+    // ── Linear system solving ──────────────────────────────────────────
+
+    /// Solve a system of linear equations (convenience wrapper over
+    /// [`linsolve`](crate::api::expr_solve_ext::linsolve)).
+    ///
+    /// Each equation in `equations` is an expression that equals zero (or an
+    /// [`Equation`](crate::api::eq::Equation)); `variables` are the symbols to
+    /// solve for.  Coefficients may be symbolic.  The result distinguishes a
+    /// unique solution, a parametric family (free variables), and an
+    /// inconsistent system — see
+    /// [`LinearSolution`](crate::api::expr_solve_ext::LinearSolution).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SymplexError::InvalidArgument`](crate::base::errors::SymplexError::InvalidArgument) if the equations are not
+    /// linear in `variables` or the input is empty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let (x, y) = (ctx.symbol("x"), ctx.symbol("y"));
+    /// // x + y = 3, x - y = 1  →  x = 2, y = 1
+    /// let eq1 = &x + &y - 3;
+    /// let eq2 = &x - &y - 1;
+    /// match ctx.solve_system(&[eq1, eq2], &[x, y]).unwrap() {
+    ///     LinearSolution::Unique(pairs) => {
+    ///         assert_eq!(format!("{}", pairs[0].1), "2");
+    ///         assert_eq!(format!("{}", pairs[1].1), "1");
+    ///     }
+    ///     other => panic!("expected a unique solution, got {other:?}"),
+    /// }
+    /// ```
+    pub fn solve_system<E: crate::api::expr_solve_ext::ZeroForm>(
+        &self,
+        equations: &[E],
+        variables: &[crate::api::expr::Ex],
+    ) -> Result<crate::api::expr_solve_ext::LinearSolution, crate::base::errors::SymplexError> {
+        crate::api::expr_solve_ext::linsolve(equations, variables)
+    }
+
+    // ── Arena compaction (generational GC) ─────────────────────────────
+
+    /// Create a new, compacted context containing only the expression
+    /// trees reachable from `roots`.
+    ///
+    /// Returns the new context and the corresponding root expressions
+    /// (in the same order as `roots`).  The old context remains valid —
+    /// existing expression handles continue to work.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a root belongs to a different context.
+    ///
+    /// # Use Case
+    ///
+    /// After a heavy computation that creates thousands of intermediate
+    /// nodes, compact the handful of results into a fresh arena:
+    ///
+    /// ```
+    /// use symplex::prelude::*;
+    ///
+    /// let ctx = Context::new();
+    /// let x = ctx.symbol("x");
+    /// // ... heavy computation creating many intermediates ...
+    /// let result = &x + 1;
+    /// let (new_ctx, new_exprs) = ctx.compact(&[result]);
+    /// // old ctx can be dropped — only the reachable nodes survive
+    /// assert_eq!(format!("{}", new_exprs[0]), "x + 1");
+    /// ```
+    pub fn compact(&self, roots: &[crate::api::expr::Ex]) -> (Context, Vec<crate::api::expr::Ex>) {
+        let new_ctx = Context::new();
+
+        if roots.is_empty() {
+            tracing::debug!("compact: 0 roots — returning empty context");
+            return (new_ctx, Vec::new());
+        }
+
+        let root_ids: Vec<ExprId> = roots.iter().map(|r| self.own_id(r)).collect();
+        let src_inner = self.inner.read();
+        let mut dst_inner = new_ctx.inner.write();
+
+        let mut map = rustc_hash::FxHashMap::default();
+        let mut new_roots = Vec::with_capacity(roots.len());
+
+        for root in root_ids {
+            let new_id = crate::base::compact::transfer_subtree(
+                &src_inner.arena,
+                &mut dst_inner.arena,
+                root,
+                &mut map,
+            );
+            new_roots.push(crate::api::expr::Ex::from_raw_parts(
+                new_ctx.id,
+                Arc::clone(&new_ctx.inner),
+                new_id,
+            ));
+        }
+
+        tracing::debug!(
+            src_nodes = src_inner.arena.node_count(),
+            dst_nodes = dst_inner.arena.node_count(),
+            roots = roots.len(),
+            transferred = map.len(),
+            "compact: arena compaction complete",
+        );
+
+        drop(dst_inner);
+        drop(src_inner);
+
+        (new_ctx, new_roots)
+    }
+
+    // ── Arena info ─────────────────────────────────────────────────────
+
+    /// Number of interned expression nodes.
+    pub fn node_count(&self) -> usize {
+        self.inner.read().arena.node_count()
+    }
+
+    /// Compute the fraction of arena nodes reachable from the given root expressions.
+    ///
+    /// Returns a value between 0.0 and 1.0. A value of 0.3 means 70% of
+    /// arena nodes are unreachable (dead) and would be freed by `compact()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a root belongs to a different context.
+    pub fn liveness_ratio(&self, roots: &[crate::api::expr::Ex]) -> f64 {
+        let root_ids: Vec<ExprId> = roots.iter().map(|r| self.own_id(r)).collect();
+        let inner = self.inner.read();
+        crate::base::compact::liveness_ratio(&inner.arena, &root_ids)
+    }
+
+    /// Heuristic: should the arena be compacted?
+    ///
+    /// Returns `true` when the arena has grown large (>100K nodes),
+    /// has doubled since the last compact, and less than 50% of nodes
+    /// are reachable from the given roots.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a root belongs to a different context.
+    pub fn should_compact(&self, roots: &[crate::api::expr::Ex]) -> bool {
+        let root_ids: Vec<ExprId> = roots.iter().map(|r| self.own_id(r)).collect();
+        let inner = self.inner.read();
+        crate::base::compact::should_compact(&inner.arena, &root_ids)
+    }
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Context")
+            .field("id", &self.id)
+            .field("node_count", &self.inner.read().arena.node_count())
+            .finish()
+    }
+}

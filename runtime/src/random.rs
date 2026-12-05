@@ -243,9 +243,10 @@ struct Interval {
 
 impl Interval {
     fn decode(raw: u64) -> Self {
+        let offset = if raw & 255 == 255 { 40 } else { 16 };
         Self {
-            lower_open: raw & (1 << 16) != 0,
-            upper_open: raw & (1 << 17) != 0,
+            lower_open: raw & (1 << offset) != 0,
+            upper_open: raw & (2 << offset) != 0,
         }
     }
 }
@@ -682,6 +683,12 @@ impl State {
                 ty,
             )))));
         }
+        if integer_width(ty).is_some() {
+            let min = self.number(a)?.integer()? + u8::from(interval.lower_open);
+            let max = self.number(b)?.integer()? - u8::from(interval.upper_open);
+            let value = self.random_big_range(source, min, max)?;
+            return Ok(self.allocate(Value::Number(number::width_integer(value, ty, false)?)));
+        }
         let min = self.exact_integer(a)? + u8::from(interval.lower_open);
         let max = self.exact_integer(b)? - u8::from(interval.upper_open);
         let value = self.random_big_range(source, min, max)?;
@@ -722,6 +729,7 @@ impl State {
             }
             (Number::Quad(lo), Number::Quad(hi)) => self.random_quad(*lo, *hi, source, interval)?,
             (Number::Decimal(_), Number::Decimal(_)) => {
+                number::require_decimal_precision(prec.0)?;
                 let scale = BigInt::from(prec.1).pow(prec.0);
                 let lower = a.ratio()?;
                 let upper = b.ratio()?;

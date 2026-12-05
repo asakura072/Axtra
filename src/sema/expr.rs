@@ -140,7 +140,7 @@ impl Compiler {
                 let real = validate_number(body, pos)?;
                 let ty = match suffix {
                     Some(suffix) => {
-                        if !bounded_decimal(suffix.code()) && real != matches!(suffix.code(), R32 | R64) {
+                        if !bounded_decimal(suffix.code()) && real != matches!(suffix.code(), R32..=R128) {
                             return Err(Error::new(
                                 pos,
                                 format!("literal {raw} does not match its type suffix"),
@@ -240,7 +240,7 @@ impl Compiler {
                     let (body, ty) = number_suffix(raw).map_or((raw.as_str(), expected.cloned()),
                         |(body, ty)| (body, Some(ty)));
                     if let Some(ty) = ty
-                        && (bounded_decimal(ty.code()) || fixed_integer(ty.code()) && !validate_number(body, a.pos)?)
+                        && (ty.code() == DECIMAL || bounded_decimal(ty.code()) || integer_width(ty.code()).is_some() && !validate_number(body, a.pos)?)
                     {
                         validate_number(body, a.pos)?;
                         return self.literal(l, env, ty, &format!("-{body}"), pos);
@@ -253,6 +253,13 @@ impl Compiler {
                     return self.user_call(l, env, method, Some(value), &[], pos);
                 }
                 let ty = value.ty.clone();
+                if ty.code() == MATH_EXPR && matches!(op.as_str(), "+" | "-") {
+                    if op == "+" {
+                        return Ok(value);
+                    }
+                    let zero = self.literal(l, env, INT_T, "0", pos)?;
+                    return self.symbolic_binary(l, "-", zero, value, pos);
+                }
                 if op == "not" {
                     self.boolean(&value, pos)?;
                 } else if !(ty.numeric() && (op != "~" || ty.integer()) || ty == NULL_T) {
@@ -261,7 +268,7 @@ impl Compiler {
                         format!("{op} does not accept {}", ty.describe()),
                     ));
                 }
-                let ctx = self.context(&ty, env, pos)?;
+                let ctx = self.context(&ty, env);
                 let operation = if fixed_integer(ty.code()) {
                     match op.as_str() {
                         "+" => return Ok(value),
@@ -292,7 +299,7 @@ impl Compiler {
                 } else {
                     UNARY
                 };
-                let mode = if l.wrapping && operation == FIXED_NEG { WRAP } else { 0 };
+                let mode = if l.wrapping && op == "-" && integer_width(ty.code()).is_some() { WRAP } else { 0 };
                 Ok(l.value(operation, [value.arg, ctx.into(), mode.into()], op, ty))
             }
             E::Binary(op, a, b) => self.binary_expr(l, env, op, a, b, expected),
@@ -479,11 +486,19 @@ impl Compiler {
         }
         let a = val.ty.code();
         let b = to.code();
+        if a == MATH_EXPR && explicit && (numeric(b) || b == STR) {
+            if b == STR && val.expression_form != ExpressionForm::General {
+                return Ok(l.value(SYMBOL_EVALUATED_TEXT, [val.arg, 0.into(), 0.into()], "", STR_T));
+            }
+            let context = self.context(to, env);
+            let op = if val.is_polynomial() { SYMBOL_POLYNOMIAL_CAST } else { SYMBOL_CAST };
+            return Ok(l.value(op, [val.arg, context.into(), 0.into()], "", to.clone()));
+        }
         if bounded_decimal(a) || bounded_decimal(b) {
-            if bounded_decimal(b) && (bounded_decimal(a) || fixed_integer(a) || explicit && matches!(a, STR | ANY))
+            if bounded_decimal(b) && (bounded_decimal(a) || integer_width(a).is_some() || explicit && matches!(a, STR | ANY))
                 || bounded_decimal(a) && explicit && (numeric(b) || b == STR)
             {
-                let context = self.context(to, env, pos)?;
+                let context = self.context(to, env);
                 return Ok(l.value(BOUNDED_DECIMAL_CAST, [val.arg, context.into(), 0.into()], "", to.clone()));
             }
             return Err(Error::new(pos, format!("cannot convert {} to {}", val.ty.describe(), to.describe())));
@@ -501,7 +516,7 @@ impl Compiler {
                         || (val.ty.numeric() || matches!(a, BOOL | CHAR))
                             && (to.numeric() || matches!(b, BOOL | CHAR))))
         {
-            let ctx = self.context(to, env, pos)?;
+            let ctx = self.context(to, env);
             let op = if fixed_integer(a) && fixed_integer(b) {
                 CAST_FIXED
             } else if fixed_integer(a) && native_real(b) {
@@ -537,7 +552,7 @@ impl Compiler {
                 )
         });
         let left_hint = if op == "/" {
-            hint.filter(|ty| fixed_integer(ty.code()) || real_literal_syntax(a))
+            hint.filter(|ty| integer_width(ty.code()).is_some() || real_literal_syntax(a))
         } else {
             hint
         };
@@ -668,6 +683,9 @@ impl Compiler {
                 BOOL_T,
             ));
         }
+        if a.ty.code() == MATH_EXPR || b.ty.code() == MATH_EXPR {
+            return self.symbolic_binary(l, op, a, b, pos);
+        }
         if equality && a.ty == b.ty && let Ty::System(kind) = a.ty {
             let (operation, flag) = if matches!(kind.representation(self), Ty::Pointer(_)) {
                 (PTR_COMPARE, u64::from(op == "!="))
@@ -717,9 +735,6 @@ impl Compiler {
                     format!("{op} is not defined for {}", t.describe()),
                 ));
             }
-            if t.code() == DECIMAL || b.ty.code() == DECIMAL {
-                self.context(&Ty::Scalar(DECIMAL), env, pos)?;
-            }
             let compare = if fixed_integer(t.code()) {
                 COMPARE_FIXED
             } else if native_real(t.code()) {
@@ -761,12 +776,14 @@ impl Compiler {
                 rank
             });
         }
-        let mut ctx = self.context(&ty, env, pos)?;
-        if l.wrapping && fixed_integer(ty.code()) {
+        let mut ctx = self.context(&ty, env);
+        if l.wrapping && integer_width(ty.code()).is_some() {
             ctx |= WRAP;
         }
         let operation = if fixed_integer(ty.code()) {
             fixed_binary(op).unwrap_or(BINARY)
+        } else if integer_width(ty.code()).is_some() {
+            WIDTH_INTEGER_BINARY
         } else if native_real(ty.code()) {
             real_binary(op).unwrap_or(BINARY)
         } else if ty.code() == INTEGER {
@@ -790,12 +807,10 @@ impl Compiler {
     ) -> Result<Value> {
         let left = a.ty.code();
         let right = b.ty.code();
-        let both_fixed = fixed_integer(left) && fixed_integer(right);
+        let both_fixed = integer_width(left).is_some() && integer_width(right).is_some();
+        let both_native = fixed_integer(left) && fixed_integer(right);
         if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") {
-            if left == DECIMAL || right == DECIMAL {
-                self.context(&Ty::Scalar(DECIMAL), env, pos)?;
-            }
-            let opcode = if both_fixed { COMPARE_FIXED } else { BINARY };
+            let opcode = if both_native { COMPARE_FIXED } else { BINARY };
             return Ok(l.value(opcode, [a.arg, b.arg, 0.into()], op, BOOL_T));
         }
 
@@ -825,17 +840,19 @@ impl Compiler {
             INTEGER
         };
         let ty = Ty::Scalar(common);
-        let opcode = if fixed_integer(ty.code()) && (!shift || both_fixed) {
+        let opcode = if fixed_integer(ty.code()) && (!shift || both_native) {
             if !shift {
                 a = self.convert(l, env, a, &ty, pos, false)?;
                 b = self.convert(l, env, b, &ty, pos, false)?;
             }
             fixed_binary(op).unwrap_or(BINARY)
+        } else if integer_width(ty.code()).is_some() {
+            WIDTH_INTEGER_BINARY
         } else {
             BINARY
         };
-        let mut ctx = self.context(&ty, env, pos)?;
-        if l.wrapping && fixed_integer(ty.code()) {
+        let mut ctx = self.context(&ty, env);
+        if l.wrapping && integer_width(ty.code()).is_some() {
             ctx |= WRAP;
         }
         Ok(l.value(opcode, [a.arg, b.arg, ctx.into()], op, ty))
@@ -856,22 +873,18 @@ impl Compiler {
             let ty = Ty::Scalar(R64);
             let a = self.convert(l, env, a, &ty, pos, true)?;
             let b = self.convert(l, env, b, &ty, pos, true)?;
-            let context = self.context(&ty, env, pos)?;
+            let context = self.context(&ty, env);
             return Ok(l.value(REAL_POW, [a.arg, b.arg, context.into()], op, ty));
         }
 
-        let width = |code| match code {
-            D8..=D128 => Some(code),
-            I8..=I128 => Some(D8 + code - I8),
-            U8..=U128 => Some(D8 + code - U8),
-            _ => None,
-        };
-        let ty = match (width(left), width(right)) {
-            (Some(left), Some(right)) => Ty::Scalar(left.max(right)),
-            (Some(code), None) if b.ty == NULL_T => Ty::Scalar(code),
-            (None, Some(code)) if a.ty == NULL_T => Ty::Scalar(code),
+        let width = |code| decimal_width(code).or_else(|| integer_width(code).map(|(width, _)| width));
+        let width = match (width(left), width(right)) {
+            (Some(left), Some(right)) => left.max(right),
+            (Some(width), None) if b.ty == NULL_T => width,
+            (None, Some(width)) if a.ty == NULL_T => width,
             _ => return Err(Error::new(pos, "fixed decimals can only mix with other fixed decimals or fixed-width integers")),
         };
+        let ty = Ty::Scalar(width_type(WidthKind::Decimal, width).unwrap());
         let comparison = matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=");
         if !comparison && !matches!(op, "+" | "-" | "*" | "/" | "%") {
             return Err(Error::new(pos, format!("{op} does not accept fixed decimals")));
@@ -908,10 +921,15 @@ impl Compiler {
         }
         let snapshot = l.temp();
         l.set(snapshot, var.slot.into());
-        Ok(Value::new(snapshot, var.ty.clone()))
+        let mut value = Value::new(snapshot, var.ty.clone());
+        value.expression_form = var.expression_form;
+        Ok(value)
     }
 
     fn member_value(&self, l: &mut Lower, value: Value, field: &str, pos: Pos) -> Result<Value> {
+        if value.ty.code() == GUI_CONTROL {
+            return self.gui_get(l, value.arg, field, pos);
+        }
         if matches!(value.ty, Ty::CliArgs(_)) {
             return self.cli_field(l, value, field, 0, pos);
         }
@@ -1289,6 +1307,16 @@ impl Compiler {
         if let Some(feature) = self.feature_value(env, callee, args) {
             return self.literal(l, env, BOOL_T, if feature? { "true" } else { "false" }, pos);
         }
+        if matches!(&callee.kind, E::Name(name) if name == "#ax-expr") {
+            return self.symbolic_new(l, env, args, pos);
+        }
+        if matches!(&callee.kind, E::Name(name) if name == "#gui-percent") {
+            return self.gui_percent(l, env, args, pos);
+        }
+        if self.obvious_type(env, callee).is_some_and(|ty| ty.code() == MATH_EXPR) {
+            let expression = self.expression(l, env, callee, None)?;
+            return self.symbolic_apply(l, env, expression, args, pos);
+        }
         match &callee.kind {
             E::Name(n) if builtin(n) => {
                 if matches!(n.as_str(), "size_of" | "align_of" | "offset_of") {
@@ -1438,6 +1466,7 @@ impl Compiler {
         let formal: Vec<_> = params.iter().enumerate().filter(|(_, p)| p.ty.is_some()).map(|(i, _)| i).collect();
         let supplied = bind_arguments(&def.syntax.name, &names, args)?;
         let mut outer = self.default_scope(&def);
+        outer.precision = env.precision;
         if let Some(Value {
             ty: Ty::Record(name, concrete, _),
             ..
@@ -1487,7 +1516,7 @@ impl Compiler {
             outer.names.insert(param.name.clone(), NameSource::Value);
             outer.default_args.insert(param.name.clone(), value);
         }
-        let job = self.instantiate(id, types, pos)?;
+        let job = self.instantiate_with_precision(id, types, outer.precision, pos)?;
         let ty = if matches!(job.result, Ty::Record(..) | Ty::Array(..) | Ty::Multi(..)) {
             self.materialize(&job)?
         } else {
@@ -1658,6 +1687,11 @@ impl Compiler {
             Some(modules::Item::Macro(id)) => return self.expand_macro(l, env, id, args, pos),
             _ => {}
         }
+        if let Some(op) = super::array::operation(&path)
+            && (op != ARRAY_REMOVE || path.len() > 1 || self.array_remove_args(env, args))
+        {
+            return self.array_call(l, env, op, args, pos);
+        }
         if let Some(op) = super::random::library_operation(&path) {
             return self.random_call(l, env, op, None, args, expected, pos);
         }
@@ -1693,6 +1727,23 @@ impl Compiler {
         if op == CLI_PARSE_PROCESS {
             return self.parse_cli(l, env, args, pos);
         }
+        if matches!(op, SYMBOL_DIFF..=SYMBOL_SERIES) {
+            return self.symbolic_function(l, env, name, op, args, pos);
+        }
+        let fixed_op = match op {
+            MATH_GCD => MATH_FIXED_GCD,
+            MATH_LCM => MATH_FIXED_LCM,
+            MATH_XGCD => MATH_FIXED_XGCD,
+            MATH_POWMOD => MATH_FIXED_POWMOD,
+            MATH_MODINV => MATH_FIXED_MODINV,
+            MX_ISQRT => MATH_FIXED_ISQRT,
+            MX_IS_COPRIME => MATH_FIXED_IS_COPRIME,
+            MX_GCD_MANY => MATH_FIXED_GCD_MANY,
+            _ => 0,
+        };
+        if fixed_op != 0 {
+            return self.integer_math_call(l, env, name, op, fixed_op, params, args, expected, result, pos);
+        }
         if op == TSPAWN {
             let ordered;
             let args = if args.iter().any(|arg| matches!(arg.kind, E::NamedArgument(..))) {
@@ -1723,7 +1774,7 @@ impl Compiler {
                 return Err(Error::new(pos, "divmod expects two numbers"));
             }
             let (x, y) = (a.ty.code(), b.ty.code());
-            let code = if fixed_integer(x) && fixed_integer(y) {
+            let code = if integer_width(x).is_some() && integer_width(y).is_some() {
                 promote_fixed(x, y)
             } else if x == DECIMAL || y == DECIMAL {
                 DECIMAL
@@ -1735,14 +1786,14 @@ impl Compiler {
                 INTEGER
             };
             let remainder = Ty::Scalar(code);
-            let quotient = if fixed_integer(code) {
+            let quotient = if integer_width(code).is_some() {
                 a = self.convert(l, env, a, &remainder, left, false)?;
                 b = self.convert(l, env, b, &remainder, right, false)?;
                 remainder.clone()
             } else {
                 Ty::Scalar(INTEGER)
             };
-            let context = self.context(&remainder, env, pos)?;
+            let context = self.context(&remainder, env);
             return Ok(l.value(DIVMOD, [a.arg, b.arg, context.into()], "", Ty::Multi(vec![quotient, remainder])));
         }
         let min_args = match op {
@@ -1761,10 +1812,56 @@ impl Compiler {
                 format!("{name} expects {count} arguments"),
             ));
         }
-        let mut values = [None; 3];
+        if matches!(op, SIN..=MAX | SINH..=CLAMP) {
+            return self.real_math_call(l, env, name, op, params, args, expected);
+        }
+        let factor32 = factor32_operation(op);
+        let numeric_domain = numeric_domain_operation(op);
+        let mut numeric_arguments = 0;
+        let rational_special = match op {
+            MX_GAMMA => Some(MATH_GAMMA_RATIONAL),
+            MX_ZETA => Some(MATH_ZETA_RATIONAL),
+            MX_LOGGAMMA => Some(MATH_LOGGAMMA_RATIONAL),
+            MX_DIGAMMA => Some(MATH_DIGAMMA_RATIONAL),
+            MX_ERF => Some(MATH_ERF_RATIONAL),
+            MX_ERFC => Some(MATH_ERFC_RATIONAL),
+            _ => None,
+        };
+        let mut selected_op = op;
+        let mut values = vec![None; signature.len()];
         for (i, e) in bind_arguments(name, params, args)? {
             let t = &signature[i];
-            let value = self.expression(l, env, e, Some(t))?;
+            let small_factor_argument = i == 0 && factor32.is_some();
+            // Keep the usual Integer context for nonliteral expressions and
+            // literals that may require arbitrary precision.
+            let hint = (*t != ANY_T && !(small_factor_argument && fits_factor32_literal(e)))
+                .then_some(t);
+            let value = self.expression(l, env, e, hint)?;
+            if let Some((_, kind)) = numeric_domain {
+                let eligible = match kind {
+                    NumericMathArguments::Rational(mask) => mask & (1 << i) != 0
+                        && (numeric_type_tree(&value.ty) || self.numeric_argument_tree(env, e)),
+                    NumericMathArguments::Modulus(index) => index == i
+                        && (matches!(value.ty.code(), I8..=I32 | U8..=U32) || fits_factor32_literal(e)),
+                };
+                if eligible {
+                    numeric_arguments |= 1 << i;
+                }
+            }
+            if let Some(entry) = rational_special.filter(|_| value.ty.numeric()) {
+                return Ok(l.value(entry, [value.arg, 0.into(), 0.into()], name, result).evaluated());
+            }
+            if op == SYMBOL_NEW {
+                let value = self.convert(l, env, value, t, e.pos, false)?;
+                return Ok(super::symbolic::emit_symbolic_formula(l, value.arg, e, 0.into(), &[]));
+            }
+            if small_factor_argument
+                && matches!(value.ty.code(), I8..=I32 | U8..=U32)
+            {
+                selected_op = factor32.unwrap();
+                values[i] = Some(value.arg);
+                continue;
+            }
             values[i] = Some(self.convert(l, env, value, t, e.pos, false)?.arg);
         }
         for i in 0..min_args {
@@ -1772,18 +1869,170 @@ impl Compiler {
                 return Err(Error::new(pos, format!("missing required parameter {}", params[i])));
             }
         }
-        let values = values.map(|value| value.unwrap_or(0.into()));
+        if op >= 10_000 {
+            if let Some((entry, kind)) = numeric_domain {
+                let required = match kind {
+                    NumericMathArguments::Rational(mask) => mask,
+                    NumericMathArguments::Modulus(index) => 1 << index,
+                };
+                if required == numeric_arguments {
+                    selected_op = entry;
+                }
+            }
+            let packed = l.value(EMPTY, [u64::MAX.into(), 0.into(), 0.into()], "", ANY_T);
+            for value in values.into_iter().flatten() {
+                l.value(ARRAY_APPEND, [packed.arg, value, 0.into()], "", Ty::Void);
+            }
+            return Ok(l.value(selected_op, [packed.arg, 0.into(), 0.into()], name, result));
+        }
+        let mut args = [0.into(); 3];
+        for (slot, value) in args.iter_mut().zip(values) {
+            *slot = value.unwrap_or(0.into());
+        }
         if op == STD_ASSERT {
             let done = l.block();
             let failed = l.block();
-            l.fork(values[0], done, failed);
+            l.fork(args[0], done, failed);
             l.start(failed);
             l.value(STD_ASSERT, [0.into(); 3], "", Ty::Void);
             l.jump(done);
             l.start(done);
             return Ok(Value::void());
         }
-        Ok(l.value(op, values, name, result))
+        Ok(l.value(selected_op, args, name, result))
+    }
+
+    fn numeric_argument_tree(&self, env: &Scope, expression: &Expr) -> bool {
+        match &expression.kind {
+            E::Number(_) => true,
+            E::Array(members) => members.iter().all(|member| self.numeric_argument_tree(env, member)),
+            E::Group(inner) => self.numeric_argument_tree(env, inner),
+            E::Unary(op, inner) if op == "-" || op == "+" => self.numeric_argument_tree(env, inner),
+            _ => self.obvious_type(env, expression).is_some_and(|ty| numeric_type_tree(&ty)),
+        }
+    }
+
+    fn real_math_call(
+        &mut self, l: &mut Lower, env: &mut Scope, name: &str, op: u32,
+        params: &[&str], args: &[Expr], expected: Option<&Ty>,
+    ) -> Result<Value> {
+        let arguments = bind_arguments(name, params, args)?;
+        let real = Ty::Scalar(R64);
+        let decimal = Ty::Scalar(DECIMAL);
+        let hint = if expected == Some(&decimal) || arguments.iter().any(|(_, expr)| {
+            self.obvious_type(env, expr) == Some(decimal.clone())
+        }) { &decimal } else { &real };
+        let mut values = vec![None; params.len()];
+        let mut precise = *hint == decimal;
+        for (index, expr) in arguments {
+            let value = self.expression(l, env, expr, Some(hint))?;
+            precise |= value.ty == decimal;
+            values[index] = Some((value, expr.pos));
+        }
+        if precise {
+            let context = self.context(&decimal, env);
+            let packed = l.value(EMPTY, [u64::MAX.into(), 0.into(), 0.into()], "", ANY_T);
+            for (value, at) in values.into_iter().flatten() {
+                if !value.ty.numeric() {
+                    return Err(Error::new(at, format!("{name} expects a number")));
+                }
+                l.value(ARRAY_APPEND, [packed.arg, value.arg, 0.into()], "", Ty::Void);
+            }
+            let entry = match op {
+                ABS => MATH_DECIMAL_ABS,
+                FLOOR => MATH_DECIMAL_FLOOR,
+                CEIL => MATH_DECIMAL_CEIL,
+                TRUNC => MATH_DECIMAL_TRUNC,
+                ROUND => MATH_DECIMAL_ROUND,
+                MIN => MATH_DECIMAL_MIN,
+                MAX => MATH_DECIMAL_MAX,
+                CLAMP => MATH_DECIMAL_CLAMP,
+                _ => MATH_DECIMAL,
+            };
+            return Ok(l.value(entry, [packed.arg, context.into(), 0.into()], name, decimal));
+        }
+        let mut operands = [0.into(); 3];
+        for (destination, (value, at)) in operands.iter_mut().zip(values.into_iter().flatten()) {
+            *destination = self.convert(l, env, value, &real, at, false)?.arg;
+        }
+        Ok(l.value(op, operands, name, real))
+    }
+
+    fn integer_math_call(
+        &mut self, l: &mut Lower, env: &mut Scope, name: &str, op: u32, fixed_op: u32,
+        params: &[&str], args: &[Expr], expected: Option<&Ty>, fallback: Ty, pos: Pos,
+    ) -> Result<Value> {
+        if args.len() != params.len() {
+            return Err(Error::new(pos, format!("{name} expects {} arguments", params.len())));
+        }
+        let ordered = bind_arguments(name, params, args)?;
+        let result_argument = |index| op != MATH_POWMOD || index != 1;
+        let hint = expected.filter(|ty| ty.integer()).cloned().or_else(|| {
+            ordered.iter().filter(|(index, _)| result_argument(*index))
+                .filter_map(|(_, expr)| self.obvious_type(env, expr))
+                .find(|ty| ty.integer())
+        });
+        let mut operands = [None, None, None];
+        for (i, expr) in ordered {
+            let hint = if result_argument(i) && op != MX_GCD_MANY {
+                binary_operand_hint(expr, hint.as_ref(), true)
+            } else { None };
+            operands[i] = Some(self.expression(l, env, expr, hint.as_ref())?);
+        }
+        let mut operands: Vec<_> = operands.into_iter().flatten().collect();
+        if op == MX_GCD_MANY {
+            let inputs = operands.remove(0);
+            if let Ty::Array(item, _) = &inputs.ty {
+                if fixed_integer(item.code()) {
+                    return Ok(l.value(fixed_op, [inputs.arg, u64::from(item.code()).into(), 0.into()], "", item.as_ref().clone()));
+                }
+            }
+            let packed = l.value(EMPTY, [u64::MAX.into(), 0.into(), 0.into()], "", ANY_T);
+            l.value(ARRAY_APPEND, [packed.arg, inputs.arg, 0.into()], "", Ty::Void);
+            return Ok(l.value(op, [packed.arg, 0.into(), 0.into()], name, fallback));
+        }
+        let integral = operands.iter().enumerate().filter(|(i, _)| result_argument(*i))
+            .map(|(_, v)| v.ty.code()).filter(|ty| integer_width(*ty).is_some()).collect::<Vec<_>>();
+        let promote = if integral.len() == params.len() - usize::from(op == MATH_POWMOD) {
+            integral.into_iter().reduce(promote_fixed).unwrap()
+        } else { INTEGER };
+        let keep_operands = op == MX_IS_COPRIME && operands.iter().all(|v| fixed_integer(v.ty.code()));
+        if keep_operands || fixed_integer(promote) {
+            let ty = Ty::Scalar(promote);
+            let mut args = [0.into(); 3];
+            for (i, value) in operands.into_iter().enumerate() {
+                args[i] = if keep_operands || !result_argument(i) {
+                    if !value.ty.numeric() {
+                        return Err(Error::new(pos, format!("{name} expects numeric arguments")));
+                    }
+                    value.arg
+                } else {
+                    self.convert(l, env, value, &ty, pos, false)?.arg
+                };
+            }
+            let result = match op {
+                MX_IS_COPRIME => BOOL_T,
+                MATH_XGCD => {
+                    let signed = if promote <= I128 { promote } else { I8 + (promote - U8) };
+                    Ty::Record(String::new(), vec![], Some([
+                        ("gcd".into(), ty), ("x".into(), Ty::Scalar(signed)), ("y".into(), Ty::Scalar(signed)),
+                    ].into()))
+                }
+                _ => ty,
+            };
+            return Ok(l.value(fixed_op, args, "", result));
+        }
+        let integer = Ty::Scalar(INTEGER);
+        let mut args = [0.into(); 3];
+        for (i, value) in operands.into_iter().enumerate() {
+            args[i] = self.convert(l, env, value, &integer, pos, false)?.arg;
+        }
+        if matches!(op, MX_IS_COPRIME | MX_ISQRT) {
+            let packed = l.value(EMPTY, [u64::MAX.into(), 0.into(), 0.into()], "", ANY_T);
+            for arg in &args[..params.len()] { l.value(ARRAY_APPEND, [packed.arg, *arg, 0.into()], "", Ty::Void); }
+            args = [packed.arg, 0.into(), 0.into()];
+        }
+        Ok(l.value(op, args, name, fallback))
     }
 
     fn spawn_thread(&mut self, l: &mut Lower, env: &mut Scope, args: &[Expr], pos: Pos) -> Result<Value> {
@@ -1813,7 +2062,7 @@ impl Compiler {
         } else {
             0.into()
         };
-        let job = self.instantiate(id, vec![uint.clone(); data.len()], worker.pos)?;
+        let job = self.instantiate_with_precision(id, vec![uint.clone(); data.len()], env.precision, worker.pos)?;
         if !matches!(job.result, Ty::Void | Ty::Scalar(U64)) {
             return Err(Error::new(worker.pos, "a worker must return u64 or have no result"));
         }
@@ -2126,7 +2375,18 @@ pub(super) fn shape_differs(a: &Ty, b: &Ty) -> bool {
     }
 }
 
-fn promote_fixed(left: u32, right: u32) -> u32 {
+pub(super) fn promote_fixed(left: u32, right: u32) -> u32 {
+    if !fixed_integer(left) || !fixed_integer(right) {
+        let (a, signed_a) = integer_width(left).unwrap();
+        let (b, signed_b) = integer_width(right).unwrap();
+        let (kind, width) = match (signed_a, signed_b) {
+            (false, false) => (WidthKind::Unsigned, a.max(b)),
+            (true, true) => (WidthKind::Signed, a.max(b)),
+            (true, false) => (WidthKind::Signed, a.max(b + 1)),
+            (false, true) => (WidthKind::Signed, (a + 1).max(b)),
+        };
+        return width_type(kind, width).unwrap_or(INTEGER);
+    }
     let rank = |ty| if ty <= I128 { ty - I8 } else { ty - U8 };
     let (a, b) = (rank(left), rank(right));
     match (left <= I128, right <= I128) {
@@ -2155,7 +2415,14 @@ fn binary_operand_hint(expr: &Expr, hint: Option<&Ty>, comparing: bool) -> Optio
     let preferred = if let Some(hint) = hint {
         if fixed_integer(hint.code()) {
             hint.code()
-        } else if !comparing || hint.code() == INTEGER || bounded_decimal(hint.code()) {
+        } else if let Some((width, signed)) = integer_width(hint.code()) {
+            if crate::literal::radix(raw).is_ok_and(|(digits, radix)| {
+                fits_width_literal(digits, radix, negative, width, signed)
+            }) {
+                return Some(hint.clone());
+            }
+            I32
+        } else if !comparing || hint.integer() || bounded_decimal(hint.code()) {
             return Some(hint.clone());
         } else {
             I32
@@ -2252,21 +2519,40 @@ fn integer_literal_type(text: &str) -> Option<u32> {
     })
 }
 
+fn numeric_type_tree(ty: &Ty) -> bool {
+    match ty {
+        Ty::Array(element, _) => numeric_type_tree(element),
+        _ => ty.numeric(),
+    }
+}
+
+fn fits_factor32_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        E::Group(inner) => fits_factor32_literal(inner),
+        E::Unary(op, inner) if op == "-" => fits_factor32_literal(inner),
+        E::Number(text) => integer_literal_type(text) == Some(I32),
+        _ => false,
+    }
+}
+
 /// Splits a trailing type suffix such as the `u8` in `1000u8` or the `r32` in
 /// `3.14r32`. The suffix is part of the literal token, so the numeric body is
 /// what the value parser sees.
 pub(super) fn number_suffix(raw: &str) -> Option<(&str, Ty)> {
-    const SUFFIXES: [(&str, u32); 15] = [
+    const SUFFIXES: [(&str, u32); 18] = [
         ("u16", U16),
         ("u32", U32),
         ("u64", U64),
+        ("u128", U128),
         ("i16", I16),
         ("i32", I32),
         ("i64", I64),
+        ("i128", I128),
         ("u8", U8),
         ("i8", I8),
         ("r32", R32),
         ("r64", R64),
+        ("r128", R128),
         ("d128", D128),
         ("d64", D64),
         ("d32", D32),

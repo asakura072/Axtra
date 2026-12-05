@@ -483,6 +483,68 @@ println("{large}:{medium}:{quotient}:{half}:{huge}")
 '@ | Set-Content -LiteralPath $fixedFixture -Encoding utf8
     Assert-Program 'checked-and-decimal' $fixedFixture @('0.3:0.0408:8.181:0.125:0.30000000000000000000000000000000004')
     Assert-Diagnostic 'checked_literal' 'val u8 _value = 256' 'integer literal 256 overflows u8'
+    $wideSuffixFixture = Join-Path $directory 'wide-suffix-fixture.ax'
+    @'
+val wide = 1.1r128
+val u128 unsigned = 340282366920938463463374607431768211455u128
+val i128 signed = -170141183460469231731687303715884105728i128
+assert(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFu128 == unsigned)
+assert(1.000000000000000000000000000000001r128 > 1.0r128)
+println("{2u128}:{2i128}:{wide}")
+println("{unsigned}:{signed}")
+'@ | Set-Content -LiteralPath $wideSuffixFixture -Encoding utf8
+    Assert-Program 'wide-suffix' $wideSuffixFixture @(
+        '2:2:1.1'
+        '340282366920938463463374607431768211455:-170141183460469231731687303715884105728'
+    )
+    Assert-Diagnostic 'wide_suffix_overflow' 'val _value = 340282366920938463463374607431768211456u128' 'overflows u128'
+    Assert-Diagnostic 'wide_suffix_mismatch' 'val _value = 1.1i128' 'does not match its type suffix'
+    $widthFixture = Join-Path $directory 'numeric-width-fixture.ax'
+    @'
+def int(256) combine(int(256) a, int(256) b)
+    (a + b)
+end def
+
+val int(7) minimum = -64
+val int(7) maximum = 63
+val uint(24) mask = 0xFFFFFF
+val uint(256) one = 1
+val int(256) large = 340282366920938463463374607431768211456
+val int(256)[] items = [large, combine(large, 1)]
+val dec(96) exact = 0.1 + 0.2
+val dec(256) third = 1.0 / 3
+val dec(256) lower = 0.33
+val dec(96) product = exact * 10
+val int(32) old = 42i32
+val uint(64) previous = 7u64
+val dec(128) existing = 1.25d128
+assert(one << 255 > mask and wrap(one << 256) == 0)
+assert(~mask == 0 and wrap(mask + 1) == 0 and wrap(maximum + 1) == minimum)
+assert((large as uint(256)) == large and (large as dec(256)) as int(256) == large)
+assert(items[1] == large + 1 and items[0] / (2 as int(256)) == 170141183460469231731687303715884105728)
+assert(product == 3 and third > lower and existing == 1.25d128)
+val (quotient, remainder) = divmod((17 as int(24)), (5 as int(24)))
+assert(quotient == 3 and remainder == 2)
+val uint(129) draw = randint(range (5, 7))
+assert(draw == 6)
+var int(9) sum = 0
+for int(9) item in range [1, 3]
+    sum += item
+end for
+try
+    val _overflow = maximum + 1
+    assert(false)
+except OverflowError
+    println("checked")
+end try
+println("{items[1]}:{exact}:{third:.4r}:{old}:{previous}:{sum}")
+'@ | Set-Content -LiteralPath $widthFixture -Encoding utf8
+    Assert-Program 'numeric-width' $widthFixture @(
+        'checked'
+        '340282366920938463463374607431768211457:0.3:0.3333:42:7:6'
+    )
+    Assert-Diagnostic 'numeric_width_zero' 'val int(0) _value = 0' 'numeric bit width must be in 1..=65536'
+    Assert-Diagnostic 'numeric_width_overflow' 'val uint(7) _value = 128' 'overflows uint(7)'
     Assert-Program 'numeric' 'tests/numeric.ax' @(
         'native=-128:0:-1:0:0:0.75:7:546142:1.5:1.625:-170141183460469231731687303715884105728'
         'exact=2/3:1:100000000000000000000000000000000000000000000:1/8:512'
@@ -668,6 +730,380 @@ end try
         'threads and sync'
     )
 
+    $mathFixture = Join-Path $directory 'math-domains-fixture.ax'
+    @'
+use std.math.linalg.determinant as matrix_determinant
+
+val p("x") = std.math.expr("x^2 - 4")
+val e("x", "y") = expr("x + y - 3")
+val f("x", "y") = expr("x - y - 1")
+val polynomial("x") = expr("1/2*x^3 - 3*x^2 + 2x - 1.25")
+val scaled = 2 * polynomial + expr("x")
+val derivative = diff(scaled)
+assert((derivative(2) as Integer) == -7)
+assert(format("{polynomial(2)}") == "-21/4")
+assert((derivative(2) as str) == "-7" and derivative == expr("3*x^2 - 12*x + 5"))
+val common_term_example("x") = expr("x^5 + 2x^4 + 3x^3")
+val factored_derivative = diff(common_term_example)
+assert(format("{factored_derivative}") == "x^2*(5*x^2 + 8*x + 9)")
+assert(factored_derivative == expr("5*x^4 + 8*x^3 + 9*x^2"))
+val roots = solve(p)
+assert(len(roots) == 2 and diff(p) != null)
+val point = std.math.algebra.linear_solve([e, f], ["x", "y"])
+assert(point[0] as Integer == 2 and point[1] as Integer == 1)
+val matrix = [[1, 2], [3, 4]]
+val transposed = transpose(matrix)
+assert(matrix_determinant(matrix) as Integer == -2 and transposed[0][1] as Integer == 3)
+val domain = condition_to_set(condition("x > 0"), "x")
+assert(set_contains(domain, 1) and not set_contains(domain, -1))
+val draws = binomial_distribution(5, 0.25)
+assert(distribution_mean(draws) as Fraction == (5 as Fraction) / 4)
+assert(exact_mean([1, 2, 3]) as Integer == 2)
+assert(quaternion_norm([1, 0, 0, 0]) as Integer == 1)
+val fit = linear_program([1], [[-1]], [-3], [], [])
+assert(fit.status == "optimal" and fit.point[0] as Integer == 3)
+assert(sqrtmod(4, 15) == 2 and len(sqrtmod_all(1, 8)) == 4)
+assert(multiplicative_order(2, 7) == 3 and discrete_log(3, 13, 17) == 4)
+val Integer prime = ((1 as Integer) << 1279) - 1
+val factors = std.math.ntheory.factorint(prime * 211)
+assert(factors[0].prime == 211 and factors[0].exp == 1 and factors[1].prime == prime)
+val u32 narrow = 4294967295
+val Integer wide = narrow
+val word_factors = factorint(narrow)
+assert(len(word_factors) == 5 and word_factors[0].prime == 3 and word_factors[4].prime == 65537)
+val i32 negative_word = -2147483648
+val signed_factors = factorint(negative_word)
+assert(signed_factors[0].prime == -1 and signed_factors[1].prime == 2 and signed_factors[1].exp == 31)
+assert(totient(narrow) == totient(wide) and mobius(narrow) == mobius(wide))
+assert(divisor_count(narrow) == 32 and divisor_sum(narrow) == divisor_sum(wide))
+assert(divisor_sigma(narrow, 2) == divisor_sigma(wide, 2))
+assert(primenu(narrow) == 5 and primeomega(narrow) == 5 and liouville(narrow) == -1)
+val word_divisors = divisors(narrow)
+assert(len(word_divisors) == 32 and word_divisors[0] == 1 and word_divisors[31] == narrow)
+assert(is_perfect(28u8) and not is_perfect(0) and not is_perfect(negative_word))
+assert(isprime(4294967291u32) and not isprime(narrow) and not isprime(1))
+val common = std.math.gcd(42u16, 30u16)
+assert(size_of(common) == 2 and common == 6)
+val i64 minimum = -9223372036854775808i64
+val mixed = gcd(minimum, 24u32)
+assert(size_of(mixed) == 8 and mixed == 8)
+assert(gcd(340282366920938463463374607431768211455u128, 15u128) == 15)
+assert(is_coprime(-7i128, 340282366920938463463374607431768211455u128))
+val root = std.math.isqrt(100u8)
+assert(size_of(root) == 1 and root == 10 and isqrt(-1) == null)
+val combined = gcd_many([30u16, 18u16, 24u16])
+assert(size_of(combined) == 2 and combined == 6 and gcd_many([]) == 0)
+val bezout = extended_gcd(30u8, 18u8)
+assert(size_of(bezout.gcd) == 1 and size_of(bezout.x) == 1)
+assert(30 * bezout.x + 18 * bezout.y == bezout.gcd)
+val modulo = powmod(3u16, -2, 7u16)
+assert(size_of(modulo) == 2 and modulo == 4 and modinv(2u8, 4u8) == null)
+assert(powmod(5u128, 2, 340282366920938463463374607431768211297u128) == 25)
+val wide_moduli = [170141183460469231731687303715884105746u128, 340282366920938463463374607431768211297u128]
+for modulus in wide_moduli
+    for exponent in [0u128, 129u128, 340282366920938463463374607431768211455u128]
+        assert(powmod(modulus - 2u128, exponent, modulus) == powmod((modulus - 2u128) as Integer, exponent, modulus as Integer))
+    end for
+    assert(modinv(modulus - 1u128, modulus) == modulus - 1u128)
+    assert(powmod(modulus - 1u128, -3, modulus) == modulus - 1u128)
+    val wide_bezout = extended_gcd(modulus, modulus - 1u128)
+    assert(wide_bezout.gcd == 1 and wide_bezout.x == 1 and wide_bezout.y == -1)
+end for
+val Integer big = 48
+assert(gcd(big, 18) == 6)
+try
+    val _overflow = std.math.lcm(100u8, 99u8)
+    assert(false)
+except OverflowError
+    assert(lcm(10u8, 5u8) == 10)
+end try
+val transformed = std.math.discrete.ntt([1, 2, 3, 4], 769)
+assert(transformed[0] == 10 and transformed[1] == 643)
+val inverted = std.math.discrete.intt(transformed, 769)
+assert(inverted[0] == 1 and inverted[3] == 4)
+val convolution = std.math.discrete.convolution_ntt([1, 2, 3], [4, 5, 6], 769)
+assert(convolution[2] == 28 and convolution[4] == 18)
+val u32 small_modulus = 769
+val Integer large_modulus = small_modulus
+assert(format("{ntt([2, -3, 7], small_modulus)}") == format("{ntt([2, -3, 7], large_modulus)}"))
+assert(format("{sqrtmod_all(-1, 65u32)}") == format("{sqrtmod_all(-1, 65 as Integer)}"))
+assert(multiplicative_order(3, 17u32) == multiplicative_order(3, 17 as Integer))
+assert(discrete_log(4, 8, 14u32) == discrete_log(4, 8, 14 as Integer))
+assert(divisor_sigma(360, 2) == 201110)
+assert(primenu(360) == 3 and primeomega(360) == 6)
+assert(is_perfect(28) and liouville(360) == 1)
+assert(imaginary_class_group(-23).order == 3)
+val positive("x") = expr("x^2 + 1")
+val certificate = prove_sos(positive, ["x"])
+assert(certificate.status == "proved")
+assert(verify_certificate("sos", certificate.certificate))
+val x = [[1], [2], [3], [4], [5]]
+val y = [3, 5, 7, 9, 11]
+val least = ols(y, x, true)
+assert((least.coefficients[0] as i32) == 1 and (least.coefficients[1] as i32) == 2)
+assert((least.r_squared as i32) == 1)
+val two_exact = expr("sqrt(4)")
+assert(format("{exact_mean([two_exact, two_exact])}") == format("{exact_mean([2, 2])}"))
+assert(format("{matrix_determinant([[two_exact, 2], [3, 4]])}") == format("{matrix_determinant([[2, 2], [3, 4]])}"))
+assert(rank([[1, 2], [2, 4]]) == 1 and permanent([[1, 2], [3, 4]]) as Integer == 10)
+val product = matrix_multiply([[1, 2], [3, 4]], [[2], [3]])
+assert(product[0][0] as Integer == 8 and product[1][0] as Integer == 18)
+assert(markov_is_irreducible([[0, 1], [1, 0]]))
+assert(polytope_is_bounded([[1], [-1]], [2, 0]))
+val transform = fwht([1, 2, 3, 4])
+assert(transform[0] as Integer == 10)
+val weighted = wls(y, x, [1, 2, 1, 2, 1], true)
+assert((weighted.coefficients[1] as i32) == 2)
+assert((simple_linear_regression([1, 2, 3, 4, 5], y).coefficients[1] as i32) == 2)
+val binary_fit = logit({i in range [0, 20) | (i >= 7 and i <= 9) or i >= 13}, {i in range [0, 20) | [i / 10]}, true)
+assert(binary_fit.converged)
+assert(abs(binary_fit.coefficients[0] - -0.8472978603872037) < 0.000000001)
+assert(abs(binary_fit.fitted_probabilities[10] - 0.7) < 0.000000001)
+val categories = [0, 0, 1, 0, 0, 1, 2, 0, 1, 1, 2, 0, 1, 2, 1, 2, 1, 2, 2, 1, 2, 0, 2, 2]
+val multi_fit = mnlogit(categories, {i in range [1, 24] | [i]}, true)
+assert(multi_fit.converged)
+assert(abs(multi_fit.coefficients[1][1] - 0.2536273262970427) < 0.00000001)
+val ordered = [0, 0, 1, 0, 1, 1, 2, 1, 2, 2, 0, 1, 2, 2, 1, 0, 0, 1, 2, 2]
+val ordered_fit = ologit(ordered, {i in range [0, 20) | [i]})
+assert(ordered_fit.converged)
+assert(abs(ordered_fit.thresholds[1] - 1.731650472914306) < 0.0000001)
+val times = [4, 7, 2, 9, 12, 5, 15, 3, 11, 8]
+val events = [true, true, true, false, true, true, false, true, true, false]
+val covariates = [[3], [1], [5], [2], [0], [4], [1], [6], [2], [3]]
+val cox = cox_ph(times, events, covariates)
+assert(abs(cox.coefficients[0] - 0.8759809887649096) < 0.00000001)
+val stratified = cox_ph_stratified(times, events, covariates, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+assert(stratified.coefficients[0] == cox.coefficients[0])
+assert(std.math.sin(0) == 0 and std.math.stats.mean([1, 3]) == 2)
+assert(format("{gamma(3)}") == "2")
+assert(format("{gamma(gamma(4))}") == "120")
+assert(format("{std.math.special.loggamma(1)} {erfc(0)}") == "0 1")
+assert(format("{zeta(-1)}") == "-1/12")
+assert(format("{gamma(0.5)}") == "sqrt(pi)")
+val gamma_half = gamma(1.5)
+assert((gamma_half as str) == "1/2*sqrt(pi)")
+assert(format("{gamma(0.25)}") == "Gamma(1/4)")
+assert(format("{zeta(1)}") == "inf")
+assert((zeta(1) as str) == "inf" and math_ascii(zeta(1)) == "inf")
+val half = expr("3/2")
+val quarter = expr("-1/4")
+val two = expr("2")
+val seven_halves = expr("7/2")
+assert(format("{gamma(1.5)}") == format("{gamma(half)}"))
+assert(format("{gamma(-0.5)} {gamma(-2)} {gamma(1000000)}") == "-2*sqrt(pi) inf Gamma(1000000)")
+assert(format("{zeta(2)}") == format("{zeta(two)}"))
+assert(format("{zeta(3)}") == "zeta(3)")
+assert(format("{loggamma(2)} {loggamma(-2)}") == "0 +inf")
+assert(format("{loggamma(3.5)}") == format("{loggamma(seven_halves)}"))
+assert(format("{digamma(1.5)}") == format("{digamma(half)}"))
+assert(format("{erf(-0.25)} {erfc(-0.25)}") == format("{erf(quarter)} {erfc(quarter)}"))
+assert(format("{airyai(0)} {erfi(-0.25)}") == format("{airyai(expr("0"))} {erfi(quarter)}"))
+assert(format("{legendre(3, 2)} {bessel_y(-0.5, 0)}") == "17 0")
+assert(format("{falling_factorial(3, -1)} {rising_factorial(3, -1)} {double_factorial(5)}") == "1/4 1/2 15")
+assert(permutation(5, 3) == 60)
+val r64[] trapezoid_x = [3, 4]
+val r64[] trapezoid_y = [1, 2]
+val Expr[] trapezoid_expr_y = [expr("1"), expr("2")]
+assert(trapezoid(trapezoid_y, trapezoid_x) == trapezoid(trapezoid_expr_y, trapezoid_x))
+val reciprocal("x") = expr("1/x")
+val positive_pole("x") = expr("1/x^2")
+val positive_boundary("x") = expr("1/sqrt(x)")
+val negative_boundary("x") = expr("ln(x)")
+val from_left = "left"
+val from_right = "right"
+assert(format("{limit(reciprocal, 0)}") == "inf")
+assert(format("{limit(reciprocal, 0, from_left)}") == "-inf")
+assert(format("{limit(reciprocal, 0, from_right)}") == "+inf")
+assert(format("{limit(positive_pole, 0)}") == "+inf")
+assert(format("{limit(positive_boundary, 0)}") == "+inf")
+assert(format("{limit(negative_boundary, 0)}") == "-inf")
+def Decimal computed_cosine()
+    (cos(0.7))
+end def
+def Decimal relayed_cosine()
+    (computed_cosine())
+end def
+def Decimal local_cosine()
+    prec 8
+    (computed_cosine())
+end def
+prec 100
+val Decimal cosine_100 = 0.7648421872844884262558599901918649092682105503737033560729324582520658750437101630312019000526683327
+assert(relayed_cosine() == cosine_100)
+prec 200
+val Decimal seed = 0.7
+val Decimal cosine = 0.76484218728448842625585999019186490926821055037370335607293245825206587504371016303120190005266833274117721095897217354736453765475206891611893165525090317008240280866605450203793757586681896127993095
+val Decimal cosine_local = 0.76484219
+assert(cos(seed) == cosine and relayed_cosine() == cosine)
+assert(local_cosine() == cosine_local)
+assert(round(-seed) == -1 and std.math.hypot(seed * 0, seed) == seed)
+val Decimal tie = -1.5
+assert(abs(tie) == 1.5 and floor(tie) == -2 and ceil(tie) == -1)
+assert(trunc(tie) == -1 and round(tie) == -2)
+assert(min(seed, tie) == tie and max(seed, tie) == seed and clamp(tie, -1, 2) == -1)
+println("math domains ready")
+'@ | Set-Content -LiteralPath $mathFixture -Encoding utf8
+    Assert-Program 'math-domains' $mathFixture @('math domains ready')
+    $decimalFixture = Join-Path $directory 'decimal-precision-fixture.ax'
+    @'
+def Decimal thirds(Decimal amount)
+    (amount / 3)
+end def
+
+var Decimal pending
+val Decimal negative = -0.7
+val Decimal one = 1
+pending = one
+var Decimal zeroes[2]
+assert(negative < 0 and pending == 1 and zeroes[0] == 0)
+try
+    val _value = thirds(pending)
+    assert(false)
+except ValueError
+    println("calculation needs prec")
+end try
+try
+    val _value = cos(negative)
+    assert(false)
+except ValueError
+    println("cos needs prec")
+end try
+try
+    val _value = abs(negative)
+    assert(false)
+except ValueError
+    println("abs needs prec")
+end try
+prec 20
+println("{thirds(pending)}")
+'@ | Set-Content -LiteralPath $decimalFixture -Encoding utf8
+    $decimalExpected = @('calculation needs prec', 'cos needs prec', 'abs needs prec', '0.33333333333333333333')
+    Assert-Program 'decimal-precision' $decimalFixture $decimalExpected
+    $promptSource = Join-Path $directory 'copied-source-fixture.ax'
+    @'
+>>> ... var total = 0
+>>> for i in range [1, 3]
+... >>> total += ...
+...         i
+    end for
+if false
+    if true
+        assert(false)
+else
+    assert(false)
+end if
+assert(false)
+else
+    assert(total == 6)
+   end if
+/* This block is skipped.
+>>> ... ignored
+*/
+val raw = """
+... shown
+>>> shown
+"""
+assert(raw == "\n... shown\n>>> shown\n")
+... ... println("{total}")
+>>> ... >>>
+'@ | Set-Content -LiteralPath $promptSource -Encoding utf8
+    Assert-Program 'copied-source' $promptSource @('6')
+    $arrayFixture = Join-Path $directory 'array-operations-fixture.ax'
+    @'
+use std.array.remove as take
+var int items[] = [4, 1, 3]
+insert(items, 1, 9)
+assert(remove(items, 1) == 9)
+std.array.swap(items, 0, 2)
+val ordered = sort(items)
+assert(items[0] == 3 and items[1] == 1 and items[2] == 4)
+assert(ordered[0] == 1 and ordered[1] == 3 and ordered[2] == 4)
+assert(take(items, 2) == 4 and len(items) == 2)
+assert(remove("banana", "na") == "ba")
+assert(text.remove("a-a", "-") == "aa")
+
+var int fixed[3] = [3, 1, 2]
+swap(fixed, 0, 2)
+val int ordered_fixed[3] = array.sort(fixed)
+assert(fixed[0] == 2 and fixed[2] == 3 and ordered_fixed[0] == 1)
+var int[][] rows = [[3, 2], [1]]
+array.insert(value = 8, items = rows[1], index = 1)
+assert(remove(rows[0], index = 0) == 3)
+assert(len(rows[0]) == 1 and rows[1][1] == 8)
+
+try
+    insert(items, 3, 7)
+    assert(false)
+except IndexError
+    assert(len(items) == 2)
+end try
+try
+    val _missing = array.remove(items, -1)
+    assert(false)
+except IndexError
+    assert(items[0] == 3)
+end try
+println("array operations ready")
+'@ | Set-Content -LiteralPath $arrayFixture -Encoding utf8
+    $arrayOutput = 'array operations ready'
+    Assert-Program 'array-operations' $arrayFixture @($arrayOutput)
+    Assert-Diagnostic 'array-insert-fixed' ('var int items[2]', 'insert(items, 0, 1)' -join [char]10) 'requires a dynamic array'
+    Assert-Diagnostic 'array-swap-immutable' ('val items = [1, 2]', 'swap(items, 0, 1)' -join [char]10) 'items is immutable'
+    Assert-Diagnostic 'math-advanced-namespace' 'val _result = std.math.determinant([[1]])' 'unknown function std.math.determinant'
+    Assert-Diagnostic 'math-basic-namespace' 'val _result = std.math.ntheory.gcd(4, 2)' 'unknown function std.math.ntheory.gcd'
+    $guiBlocks = @'
+window
+    panel Content
+        label
+            text "Ready"
+        end label
+        label Status
+            text "Waiting"
+        end label
+        button
+            text "Confirm"
+            on click
+                create button Added in Content
+                    text "Added"
+                end create
+                create label in Content
+                    text "Anonymous"
+                end create
+            end on
+        end button
+    end panel
+end window
+'@
+    $guiSyntaxFixture = Join-Path $directory 'gui-blocks.ax'
+    Set-Content -LiteralPath $guiSyntaxFixture -Value $guiBlocks -Encoding utf8
+    & $Compiler $guiSyntaxFixture --check
+    if ($LASTEXITCODE) { throw 'GUI declaration or create block did not parse.' }
+    Assert-Diagnostic 'gui-mismatched-create-end' ('create button Added in Content', '    text "Added"', 'end button' -join [char]10) 'expected end create'
+    if ($Interpreter) {
+        $arrayBytecode = Join-Path $directory 'array-operations.axb'
+        & $Interpreter --emit-bytecode $arrayFixture -o $arrayBytecode
+        if ($LASTEXITCODE -ne 0) { throw 'Array operations bytecode generation failed.' }
+        $arrayBytecodeOutput = & $Interpreter --bytecode $arrayBytecode
+        if ($LASTEXITCODE -ne 0 -or $arrayBytecodeOutput -cne $arrayOutput) { throw 'Array operations bytecode execution failed.' }
+        $mathBytecode = Join-Path $directory 'math-domains.axb'
+        & $Interpreter --emit-bytecode $mathFixture -o $mathBytecode
+        if ($LASTEXITCODE) { throw 'Math bytecode generation failed.' }
+        $mathOutput = & $Interpreter --bytecode $mathBytecode
+        if ($LASTEXITCODE -or $mathOutput -cne 'math domains ready') { throw 'Math bytecode execution failed.' }
+        $decimalBytecode = Join-Path $directory 'decimal-precision.axb'
+        & $Interpreter --emit-bytecode $decimalFixture -o $decimalBytecode
+        if ($LASTEXITCODE) { throw 'Decimal bytecode generation failed.' }
+        $decimalOutput = & $Interpreter --bytecode $decimalBytecode
+        if ($LASTEXITCODE -or ($decimalOutput -join [char]10) -cne ($decimalExpected -join [char]10)) {
+            throw 'Decimal bytecode execution failed.'
+        }
+        $promptBytecode = Join-Path $directory 'copied-source.axb'
+        & $Interpreter --emit-bytecode $promptSource -o $promptBytecode
+        if ($LASTEXITCODE) { throw 'Copied source bytecode generation failed.' }
+        $promptOutput = & $Interpreter --bytecode $promptBytecode
+        if ($LASTEXITCODE -or $promptOutput -cne '6') { throw 'Copied source bytecode execution failed.' }
+    }
+
     $outputSource = Join-Path $directory "output-source$suffix"
     $outputCode = 'println("custom output ready")'
     Set-Content -LiteralPath $outputSource -Value $outputCode -Encoding utf8
@@ -782,9 +1218,8 @@ end def'
         Assert-Diagnostic 'system_raw_pointer' ('use winapi.kernel32.QueryPerformanceCounter', 'val _read = QueryPerformanceCounter(null)' -join [char]10) 'requires an unsafe block'
     }
     Assert-Diagnostic 'move' ('var a = "text"', 'val mv b = a', 'println("{a}")' -join [char]10) 'a was moved'
-    Assert-Diagnostic 'no_precision' 'Decimal x = 1/3' 'Decimal requires a preceding prec'
     Assert-Diagnostic 'partial_return_group' ('def int answer()', '    (2 + 3) ** 2', 'end def' -join [char]10) 'can finish without returning a value'
-    Assert-Diagnostic 'bad_end' ('if true', '    println("hi")', '    end if' -join [char]10) 'must align'
+    Assert-Diagnostic 'bad_end' ('if true', '    println("hi")', '    end for' -join [char]10) 'expected end if'
     Assert-Diagnostic 'backward_goto' ('@earlier', 'println("hi")', 'goto earlier' -join [char]10) 'only jump downward'
     Assert-Diagnostic 'backward_goto_block' ('start earlier', 'end earlier', 'goto earlier' -join [char]10) 'only jump downward'
     Assert-Diagnostic 'backward_goto_from_macro' ('macro jump_back()', '    goto earlier', 'end macro', '@earlier', 'jump_back()' -join [char]10) 'only jump downward'
@@ -793,7 +1228,7 @@ end def'
     Assert-Diagnostic 'reserved_jump_target' 'goto int' 'goto target int is a reserved name'
     Assert-Diagnostic 'keyword_jump_target' 'goto while' 'cannot use a language keyword or literal'
     Assert-Diagnostic 'declared_jump_target' ('goto destination', 'val destination = 1', '@destination' -join [char]10) 'conflicts with a declaration'
-    Assert-Diagnostic 'misaligned_jump_block' ('start destination', '    end destination' -join [char]10) 'must align'
+    Assert-Diagnostic 'mismatched_jump_block' ('start destination', '    end elsewhere' -join [char]10) 'expected end destination'
     Assert-Diagnostic 'for_missing_separator' ('for int i = 1 || i++', 'end for' -join [char]10) 'expected ||'
     Assert-Diagnostic 'for_step_body_scope' ('for i = 1 || i < 3 || i += body_value', '    val body_value = 1', 'end for' -join [char]10) 'unknown variable body_value'
     Assert-Diagnostic 'for_duplicate_initializer_name' ('for (x, x) = (1, 2) || x < 3 || x++', 'end for' -join [char]10) 'duplicate name x'
@@ -962,14 +1397,84 @@ println("{answer}:{next}")'
             'twice(n)'
             '771.56/120.56'
             '(3/4) as r64'
+            '2u128'
+            '1.1r128'
+            '2i128'
+            'def Decimal thirds()'
+            '    val Decimal one = 1'
+            '    (one / 3)'
+            'end def'
+            'thirds()'
+            'prec 20'
+            'def Decimal local_thirds()'
+            '    prec 7'
+            '    val Decimal one = 1'
+            '    (one / 3)'
+            'end def'
+            'thirds()'
+            'prec 40'
+            'thirds()'
+            'local_thirds()'
             'exit()'
             'println("after exit")'
         ) | & $Interpreter -i -c 'var n = 6' 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0 -or ([regex]::Matches($repl, 'once')).Count -ne 1 -or
             $repl -notmatch '\.\.\. ' -or $repl -notmatch '>>> 14' -or $repl -notmatch '>>> 6\.399800928998' -or $repl -notmatch '(?m)^>>> 0\r?$' -or
+            $repl -notmatch '(?m)^>>> 2\r?\n>>> 1\.1\r?\n>>> 2\r?$' -or
+            $repl -notmatch '(?m)>>> 0\.3{20}\r?$' -or $repl -notmatch '(?m)>>> 0\.3{40}\r?$' -or
+            $repl -notmatch '(?m)>>> 0\.3{7}\r?$' -or
+            $repl -notmatch 'ValueError: Decimal calculation requires prec' -or
             $repl -notmatch 'unknown variable unknown_value' -or $repl -notmatch 'AssertionError' -or
             ([regex]::Matches($repl, 'Enter exit or exit\(\)')).Count -ne 2 -or $repl -match 'after exit') {
             throw "Interactive session did not retain state or recover from errors. Actual: $repl"
+        }
+        $pastedPrompt = @(
+            'var total = 6'
+            'for i in range [2,8]'
+            '    total += i'
+            '    ... end for'
+            'total'
+            'total += 1 + ...'
+            '    2'
+            'total'
+            'exit'
+            'println("after exit")'
+        ) | & $Interpreter -i 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0 -or
+            ([regex]::Matches($pastedPrompt, 'only whitespace or a comment may follow \.\.\.')).Count -ne 1 -or
+            $pastedPrompt -notmatch '(?m)>>> 6\r?$' -or $pastedPrompt -notmatch '(?m)>>> 9\r?$' -or
+            $pastedPrompt -match 'after exit') {
+            throw "Interactive prompt paste did not recover. Actual: $pastedPrompt"
+        }
+        $copiedBlock = @(
+            '>>> ... >>> var count = 0'
+            '>>> >>> for i in range [2,4]'
+            '... >>> ...'
+            '... >>> ...     count += ...'
+            '... ...         i'
+            '... ... >>> ... end for'
+            '>>> ... count'
+            '>>> ... >>>'
+            'for i in range [0,2)'
+            '... >>> ... ... ...     count += 1'
+            '>>> ... end for'
+            'count'
+            'val raw = """'
+            '... stored'
+            '>>> stored'
+            '"""'
+            'assert(raw == "\n... stored\n>>> stored\n")'
+            '>>> ... val copied = """'
+            '... ...     ... stored'
+            '... >>>     >>> stored'
+            '... ... """'
+            'assert(copied == "\n    ... stored\n    >>> stored\n")'
+            '>>> >>> ... exit'
+            'println("after exit")'
+        ) | & $Interpreter -i 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0 -or $copiedBlock -match 'error:|AssertionError|after exit' -or
+            $copiedBlock -notmatch '(?m)>>> 9\r?$' -or $copiedBlock -notmatch '(?m)>>> 11\r?$') {
+            throw "Copied interactive block did not run. Actual: $copiedBlock"
         }
         foreach ($quit in 'exit', 'exit(0)', 'exit(7)') {
             $status = if ($quit -ceq 'exit(7)') { 7 } else { 0 }

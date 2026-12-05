@@ -26,7 +26,14 @@ try {
     $previous = $env:CARGO_ENCODED_RUSTFLAGS
     # `immediate-abort` skips the panic formatting machinery entirely, which is
     # a large part of the standard library that ends up in every program.
-    $env:CARGO_ENCODED_RUSTFLAGS = @('-Zunstable-options', '-Cpanic=immediate-abort') -join [char]31
+    $runtimeFlags = @('-Zunstable-options', '-Cpanic=immediate-abort')
+    $rustcOptions = rustc +nightly -C help
+    if ($LASTEXITCODE -eq 0 -and ($rustcOptions -match 'symbol-mangling-version.*\bhashed\b')) {
+        # Shorten the Rust names stored both in the objects and in the archive index.
+        # The Axtra C ABI exports keep their explicit names.
+        $runtimeFlags += '-Csymbol-mangling-version=hashed'
+    }
+    $env:CARGO_ENCODED_RUSTFLAGS = $runtimeFlags -join [char]31
     try {
         cargo +nightly build -p axrt --profile runtime-release --target $Target --target-dir $smallBuild '-Zbuild-std=std,panic_abort' @cargoFlags
         if ($LASTEXITCODE -ne 0) {

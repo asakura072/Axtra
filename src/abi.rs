@@ -26,7 +26,65 @@ pub const D16: u32 = 24;
 pub const D32: u32 = 25;
 pub const D64: u32 = 26;
 pub const D128: u32 = 27;
+pub const MATH_EXPR: u32 = 28;
+pub const GUI_CONTROL: u32 = 29;
+pub const MATH_CONDITION: u32 = 30;
+pub const MATH_SET: u32 = 31;
+pub const MATH_DISTRIBUTION: u32 = 32;
 pub const WRAP: u64 = 1 << 63;
+pub const MAX_NUMERIC_WIDTH: usize = 65_536;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WidthKind {
+    Signed = 1,
+    Unsigned = 2,
+    Decimal = 3,
+}
+
+pub fn width_type(kind: WidthKind, width: usize) -> Option<u32> {
+    if !(1..=MAX_NUMERIC_WIDTH).contains(&width) {
+        return None;
+    }
+    let first = match kind {
+        WidthKind::Signed => I8,
+        WidthKind::Unsigned => U8,
+        WidthKind::Decimal => D8,
+    };
+    if matches!(width, 8 | 16 | 32 | 64 | 128) {
+        Some(first + width.ilog2() - 3)
+    } else {
+        Some(((kind as u32) << 24) | width as u32)
+    }
+}
+
+pub fn parameter_width(code: u32) -> Option<(WidthKind, usize)> {
+    let kind = match code >> 24 {
+        1 => WidthKind::Signed,
+        2 => WidthKind::Unsigned,
+        3 => WidthKind::Decimal,
+        _ => return None,
+    };
+    let width = (code & 0x00ff_ffff) as usize;
+    (width_type(kind, width) == Some(code)).then_some((kind, width))
+}
+
+pub fn integer_width(code: u32) -> Option<(usize, bool)> {
+    int_width(code).or_else(|| match parameter_width(code)? {
+        (WidthKind::Signed, width) => Some((width, true)),
+        (WidthKind::Unsigned, width) => Some((width, false)),
+        _ => None,
+    })
+}
+
+pub fn decimal_width(code: u32) -> Option<usize> {
+    match code {
+        D8..=D128 => Some(8 << (code - D8)),
+        _ => match parameter_width(code)? {
+            (WidthKind::Decimal, width) => Some(width),
+            _ => None,
+        },
+    }
+}
 
 pub const LITERAL: u32 = 1;
 pub const CAST: u32 = 2;
@@ -331,12 +389,147 @@ pub const BOUNDED_DECIMAL_BINARY: u32 = 303;
 pub const BOUNDED_DECIMAL_NEG: u32 = 304;
 pub const BOUNDED_DECIMAL_CAST: u32 = 305;
 pub const INTEGER_OVERFLOW_FAULT: u32 = 306;
+pub const WIDTH_INTEGER_BINARY: u32 = 307;
+pub const ARRAY_INSERT: u32 = 308;
+pub const ARRAY_REMOVE: u32 = 309;
+pub const ARRAY_SWAP: u32 = 310;
+pub const ARRAY_SORT: u32 = 311;
 pub const RAND_DEFAULT: u64 = u64::MAX - 2;
 pub const NATIVE_POINTER: u32 = 22;
 // Compiler-only layout queries. LLVM folds these using the target data layout.
 pub const LAYOUT_SIZE: u32 = 500;
 pub const LAYOUT_ALIGN: u32 = 501;
 pub const LAYOUT_OFFSET: u32 = 502;
+pub const MATH_PRIME: u32 = 520;
+pub const MATH_PRIMEPI: u32 = 521;
+pub const MATH_ISPRIME: u32 = 522;
+pub const MATH_NEXTPRIME: u32 = 523;
+pub const MATH_PREVPRIME: u32 = 524;
+pub const MATH_GCD: u32 = 525;
+pub const MATH_LCM: u32 = 526;
+pub const MATH_XGCD: u32 = 527;
+pub const MATH_POWMOD: u32 = 528;
+pub const MATH_MODINV: u32 = 529;
+pub const MATH_FACTORIAL: u32 = 530;
+pub const MATH_PERM: u32 = 531;
+pub const MATH_COMB: u32 = 532;
+pub const MATH_CATALAN: u32 = 533;
+pub const MATH_STIRLING1: u32 = 534;
+pub const MATH_STIRLING2: u32 = 535;
+pub const MATH_FIB: u32 = 536;
+pub const MATH_LUCAS: u32 = 537;
+pub const MATH_CRT: u32 = 538;
+pub const SYMBOL_NEW: u32 = 540;
+pub const SYMBOL_CALL: u32 = 541;
+pub const SYMBOL_BINARY: u32 = 542;
+pub const SYMBOL_CAST: u32 = 543;
+pub const SYMBOL_DIFF: u32 = 544;
+pub const SYMBOL_INTEGRATE: u32 = 545;
+pub const SYMBOL_LIMIT: u32 = 546;
+pub const SYMBOL_SOLVE: u32 = 547;
+pub const SYMBOL_FACTOR: u32 = 548;
+pub const SYMBOL_SERIES: u32 = 549;
+pub const GUI_CREATE: u32 = 560;
+pub const GUI_GET: u32 = 561;
+pub const GUI_SET: u32 = 562;
+pub const GUI_LISTEN: u32 = 563;
+pub const GUI_POLL: u32 = 564;
+pub const GUI_EVENT_ARG: u32 = 565;
+pub const GUI_DESTROY: u32 = 566;
+pub const GUI_CLOSE: u32 = 567;
+pub const GUI_MESSAGE_BOX: u32 = 568;
+pub const GUI_CONFIRM_BOX: u32 = 569;
+pub const GUI_SELECT_FILE: u32 = 570;
+pub const GUI_SELECT_FILES: u32 = 571;
+pub const GUI_SELECT_DIR: u32 = 572;
+pub const GUI_SAVE_FILE: u32 = 573;
+pub const MATH_FACTORINT: u32 = 575;
+pub const MATH_DIVISORS: u32 = 576;
+pub const MATH_TOTIENT: u32 = 577;
+pub const MATH_MOBIUS: u32 = 578;
+pub const MATH_DIVISOR_COUNT: u32 = 579;
+pub const MATH_DIVISOR_SUM: u32 = 580;
+pub const MATH_FIXED_GCD: u32 = 581;
+pub const MATH_FIXED_LCM: u32 = 582;
+pub const MATH_FIXED_XGCD: u32 = 583;
+pub const MATH_FIXED_POWMOD: u32 = 584;
+pub const MATH_FIXED_MODINV: u32 = 585;
+pub const MATH_FIXED_ISQRT: u32 = 586;
+pub const MATH_FIXED_GCD_MANY: u32 = 587;
+pub const MATH_FIXED_IS_COPRIME: u32 = 588;
+pub const MATH_DIVISOR_SIGMA: u32 = 589;
+pub const MATH_PRIME_NU: u32 = 590;
+pub const MATH_PRIME_OMEGA: u32 = 591;
+pub const MATH_IS_PERFECT: u32 = 592;
+pub const MATH_LIOUVILLE: u32 = 593;
+pub const GUI_CAPTURE: u32 = 594;
+pub const GUI_INDEX_SET: u32 = 595;
+pub const GUI_SELECT_COLOR: u32 = 596;
+pub const GUI_SELECT_FONT: u32 = 597;
+pub const MATH_DECIMAL: u32 = 598;
+
+macro_rules! factor32_entries {
+    ($emit:ident) => {
+        $emit! {
+            599 MATH_FACTORINT_32 MATH_FACTORINT ax_math_factorint_32,
+            600 MATH_DIVISORS_32 MATH_DIVISORS ax_math_divisors_32,
+            601 MATH_TOTIENT_32 MATH_TOTIENT ax_math_totient_32,
+            602 MATH_MOBIUS_32 MATH_MOBIUS ax_math_mobius_32,
+            603 MATH_DIVISOR_COUNT_32 MATH_DIVISOR_COUNT ax_math_divisor_count_32,
+            604 MATH_DIVISOR_SUM_32 MATH_DIVISOR_SUM ax_math_divisor_sum_32,
+            605 MATH_DIVISOR_SIGMA_32 MATH_DIVISOR_SIGMA ax_math_divisor_sigma_32,
+            606 MATH_PRIME_NU_32 MATH_PRIME_NU ax_math_prime_nu_32,
+            607 MATH_PRIME_OMEGA_32 MATH_PRIME_OMEGA ax_math_prime_omega_32,
+            608 MATH_IS_PERFECT_32 MATH_IS_PERFECT ax_math_is_perfect_32,
+            609 MATH_LIOUVILLE_32 MATH_LIOUVILLE ax_math_liouville_32,
+            610 MATH_ISPRIME_32 MATH_ISPRIME ax_math_isprime_32,
+        }
+    };
+}
+
+macro_rules! declare_factor32 {
+    ($($id:literal $op:ident $wide:ident $entry:ident,)*) => {
+        $(pub const $op: u32 = $id;)*
+
+        pub fn factor32_operation(op: u32) -> Option<u32> {
+            match op {
+                $($wide => Some($op),)*
+                _ => None,
+            }
+        }
+
+        pub const fn factor32_base_operation(op: u32) -> u32 {
+            match op {
+                $($op => $wide,)*
+                _ => panic!("unknown fixed-width factorization operation"),
+            }
+        }
+    };
+}
+
+factor32_entries!(declare_factor32);
+pub const MATH_GAMMA_RATIONAL: u32 = 611;
+pub const MATH_ZETA_RATIONAL: u32 = 612;
+pub const MATH_LOGGAMMA_RATIONAL: u32 = 613;
+pub const MATH_DIGAMMA_RATIONAL: u32 = 614;
+pub const MATH_ERF_RATIONAL: u32 = 615;
+pub const MATH_ERFC_RATIONAL: u32 = 616;
+pub const SYMBOL_POLYNOMIAL_NEW: u32 = 617;
+pub const SYMBOL_POLYNOMIAL_DIFF: u32 = 618;
+pub const SYMBOL_POLYNOMIAL_CALL: u32 = 619;
+pub const SYMBOL_POLYNOMIAL_CAST: u32 = 620;
+pub const SYMBOL_POLYNOMIAL_BINARY: u32 = 621;
+pub const SYMBOL_POLYNOMIAL_SCALE: u32 = 622;
+pub const SYMBOL_POLYNOMIAL_EQUAL: u32 = 623;
+pub const SYMBOL_EVALUATED_TEXT: u32 = 624;
+pub const MATH_DECIMAL_ABS: u32 = 625;
+pub const MATH_DECIMAL_FLOOR: u32 = 626;
+pub const MATH_DECIMAL_CEIL: u32 = 627;
+pub const MATH_DECIMAL_TRUNC: u32 = 628;
+pub const MATH_DECIMAL_ROUND: u32 = 629;
+pub const MATH_DECIMAL_MIN: u32 = 630;
+pub const MATH_DECIMAL_MAX: u32 = 631;
+pub const MATH_DECIMAL_CLAMP: u32 = 632;
 
 macro_rules! native_math_entries {
     ($emit:ident) => {
@@ -370,9 +563,105 @@ macro_rules! native_math_entries {
     };
 }
 
+#[path = "math_catalog.rs"]
+mod math_catalog;
+pub(crate) use math_catalog::symplex_entries;
+pub(crate) use math_catalog::numeric_domain_entries;
+
+macro_rules! math_opcodes {
+    (; $($num:literal $op:ident $entry:ident $group:ident $name:ident($($arg:ident: $kind:ident),*) -> $out:ident $context:ident $body:block;)*) => {
+        $(pub const $op: u32 = $num;)*
+    };
+}
+
+symplex_entries!(math_opcodes);
+
+macro_rules! numeric_domain_opcodes {
+    (; $($op:ident $base:ident $entry:ident $original:ident $kind:ident($argument:literal $(, $function:ident)?);)*) => {
+        $(pub const $op: u32 = $base + 10_000;)*
+
+        pub fn numeric_domain_operation(op: u32) -> Option<(u32, NumericMathArguments)> {
+            match op {
+                $($base => Some(($op, NumericMathArguments::$kind($argument))),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+#[derive(Clone, Copy)]
+pub enum NumericMathArguments {
+    Rational(u8),
+    Modulus(usize),
+}
+
+numeric_domain_entries!(numeric_domain_opcodes);
+
+#[allow(unused_macros)]
+macro_rules! append_numeric_domain_entries {
+    ($emit:ident [$($entries:tt)*]; $($op:ident $base:ident $entry:ident $original:ident $kind:ident($arg:literal $(, $function:ident)?);)*) => {
+        $crate::abi::gui_entries! { append_gui_runtime_entries, $emit, [$($entries)* $($op => $entry,)*] }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use append_numeric_domain_entries;
+
+#[allow(unused_macros)]
+macro_rules! append_math_runtime_entries {
+    ($emit:ident [$($entries:tt)*]; $($num:literal $op:ident $entry:ident $group:ident $name:ident($($arg:ident: $kind:ident),*) -> $out:ident $context:ident $body:block;)*) => {
+        $crate::abi::numeric_domain_entries! { append_numeric_domain_entries, $emit, [$($entries)* $($op => $entry,)*] }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use append_math_runtime_entries;
+
+#[allow(unused_macros)]
+macro_rules! core_runtime_entries {
+    ($emit:ident [$($entries:tt)*]; $($math:tt)*) => { $emit! { $($entries)* } };
+}
+#[allow(unused_imports)]
+pub(crate) use core_runtime_entries;
+
+#[allow(unused_macros)]
+macro_rules! append_gui_runtime_entries {
+    ($emit:ident [$($entries:tt)*]; $($gui:tt)*) => { $emit! { $($entries)* $($gui)* } };
+}
+#[allow(unused_imports)]
+pub(crate) use append_gui_runtime_entries;
+
+macro_rules! gui_entries {
+    ($emit:ident $(, $preamble:tt)*) => {
+        $emit! {
+            $($preamble)*;
+            GUI_CREATE => ax_gui_create,
+            GUI_GET => ax_gui_get,
+            GUI_SET => ax_gui_set,
+            GUI_LISTEN => ax_gui_listen,
+            GUI_POLL => ax_gui_poll,
+            GUI_EVENT_ARG => ax_gui_event_arg,
+            GUI_DESTROY => ax_gui_destroy_component,
+            GUI_CLOSE => ax_gui_close_window,
+            GUI_MESSAGE_BOX => ax_gui_message_box,
+            GUI_CONFIRM_BOX => ax_gui_confirm_box,
+            GUI_SELECT_FILE => ax_gui_select_file,
+            GUI_SELECT_FILES => ax_gui_select_files,
+            GUI_SELECT_DIR => ax_gui_select_dir,
+            GUI_SAVE_FILE => ax_gui_save_file,
+            GUI_CAPTURE => ax_gui_capture,
+            GUI_INDEX_SET => ax_gui_index_set,
+            GUI_SELECT_COLOR => ax_gui_select_color,
+            GUI_SELECT_FONT => ax_gui_select_font,
+        }
+    };
+}
+pub(crate) use gui_entries;
+
 macro_rules! runtime_entries {
     ($emit:ident) => {
-        $emit! {
+        $crate::abi::runtime_entries!($emit, append_math_runtime_entries);
+    };
+    ($emit:ident, $append:ident) => {
+        $crate::abi::symplex_entries! { $append, $emit, [
             ADDRESS => ax_address,
             PTR_LOAD => ax_ptr_load,
             PTR_STORE => ax_ptr_store,
@@ -385,6 +674,7 @@ macro_rules! runtime_entries {
             CLI_DEFAULT => ax_cli_default,
             ENV_ARGS => ax_env_args,
             STD_ASSERT => ax_std_assert,
+            MATH_DECIMAL => ax_math_decimal,
             REPLACE_EXTENSION => ax_replace_extension,
             SINH => ax_sinh,
             COSH => ax_cosh,
@@ -641,7 +931,90 @@ macro_rules! runtime_entries {
             BOUNDED_DECIMAL_BINARY => ax_bounded_decimal_binary,
             BOUNDED_DECIMAL_NEG => ax_bounded_decimal_neg,
             BOUNDED_DECIMAL_CAST => ax_bounded_decimal_cast,
+            MATH_PRIME => ax_math_prime,
+            MATH_PRIMEPI => ax_math_primepi,
+            MATH_ISPRIME => ax_math_isprime,
+            MATH_NEXTPRIME => ax_math_nextprime,
+            MATH_PREVPRIME => ax_math_prevprime,
+            MATH_GCD => ax_math_gcd,
+            MATH_LCM => ax_math_lcm,
+            MATH_XGCD => ax_math_extended_gcd,
+            MATH_POWMOD => ax_math_powmod,
+            MATH_MODINV => ax_math_modinv,
+            MATH_FACTORIAL => ax_math_factorial,
+            MATH_PERM => ax_math_permutation,
+            MATH_COMB => ax_math_combination,
+            MATH_CATALAN => ax_math_catalan,
+            MATH_STIRLING1 => ax_math_stirling1,
+            MATH_STIRLING2 => ax_math_stirling2,
+            MATH_FIB => ax_math_fibonacci,
+            MATH_LUCAS => ax_math_lucas,
+            MATH_CRT => ax_math_crt,
+            SYMBOL_NEW => ax_math_expr,
+            SYMBOL_CALL => ax_math_apply,
+            SYMBOL_BINARY => ax_math_expr_op,
+            SYMBOL_CAST => ax_math_expr_cast,
+            SYMBOL_DIFF => ax_math_diff,
+            SYMBOL_INTEGRATE => ax_math_integrate,
+            SYMBOL_LIMIT => ax_math_limit,
+            SYMBOL_SOLVE => ax_math_solve,
+            SYMBOL_FACTOR => ax_math_factor,
+            SYMBOL_SERIES => ax_math_series,
+            MATH_FACTORINT => ax_math_factorint,
+            MATH_DIVISORS => ax_math_divisors,
+            MATH_TOTIENT => ax_math_totient,
+            MATH_MOBIUS => ax_math_mobius,
+            MATH_DIVISOR_COUNT => ax_math_divisor_count,
+            MATH_DIVISOR_SUM => ax_math_divisor_sum,
+            MATH_FIXED_GCD => ax_math_fixed_gcd,
+            MATH_FIXED_LCM => ax_math_fixed_lcm,
+            MATH_FIXED_XGCD => ax_math_fixed_extended_gcd,
+            MATH_FIXED_POWMOD => ax_math_fixed_powmod,
+            MATH_FIXED_MODINV => ax_math_fixed_modinv,
+            MATH_FIXED_ISQRT => ax_math_fixed_isqrt,
+            MATH_FIXED_GCD_MANY => ax_math_fixed_gcd_many,
+            MATH_FIXED_IS_COPRIME => ax_math_fixed_is_coprime,
+            MATH_DIVISOR_SIGMA => ax_math_divisor_sigma,
+            MATH_PRIME_NU => ax_math_primenu,
+            MATH_PRIME_OMEGA => ax_math_primeomega,
+            MATH_IS_PERFECT => ax_math_is_perfect,
+            MATH_LIOUVILLE => ax_math_liouville,
+            MATH_FACTORINT_32 => ax_math_factorint_32,
+            MATH_DIVISORS_32 => ax_math_divisors_32,
+            MATH_TOTIENT_32 => ax_math_totient_32,
+            MATH_MOBIUS_32 => ax_math_mobius_32,
+            MATH_DIVISOR_COUNT_32 => ax_math_divisor_count_32,
+            MATH_DIVISOR_SUM_32 => ax_math_divisor_sum_32,
+            MATH_DIVISOR_SIGMA_32 => ax_math_divisor_sigma_32,
+            MATH_PRIME_NU_32 => ax_math_prime_nu_32,
+            MATH_PRIME_OMEGA_32 => ax_math_prime_omega_32,
+            MATH_IS_PERFECT_32 => ax_math_is_perfect_32,
+            MATH_LIOUVILLE_32 => ax_math_liouville_32,
+            MATH_ISPRIME_32 => ax_math_isprime_32,
+            MATH_GAMMA_RATIONAL => ax_math_gamma_rational,
+            MATH_ZETA_RATIONAL => ax_math_zeta_rational,
+            MATH_LOGGAMMA_RATIONAL => ax_math_loggamma_rational,
+            MATH_DIGAMMA_RATIONAL => ax_math_digamma_rational,
+            MATH_ERF_RATIONAL => ax_math_erf_rational,
+            MATH_ERFC_RATIONAL => ax_math_erfc_rational,
+            SYMBOL_POLYNOMIAL_NEW => ax_math_polynomial_expr,
+            SYMBOL_POLYNOMIAL_DIFF => ax_math_polynomial_diff,
+            SYMBOL_POLYNOMIAL_CALL => ax_math_polynomial_apply,
+            SYMBOL_POLYNOMIAL_CAST => ax_math_polynomial_cast,
+            SYMBOL_POLYNOMIAL_BINARY => ax_math_polynomial_binary,
+            SYMBOL_POLYNOMIAL_SCALE => ax_math_polynomial_scale,
+            SYMBOL_POLYNOMIAL_EQUAL => ax_math_polynomial_equal,
+            SYMBOL_EVALUATED_TEXT => ax_math_evaluated_text,
+            MATH_DECIMAL_ABS => ax_math_decimal_abs,
+            MATH_DECIMAL_FLOOR => ax_math_decimal_floor,
+            MATH_DECIMAL_CEIL => ax_math_decimal_ceil,
+            MATH_DECIMAL_TRUNC => ax_math_decimal_trunc,
+            MATH_DECIMAL_ROUND => ax_math_decimal_round,
+            MATH_DECIMAL_MIN => ax_math_decimal_min,
+            MATH_DECIMAL_MAX => ax_math_decimal_max,
+            MATH_DECIMAL_CLAMP => ax_math_decimal_clamp,
             INTEGER_OVERFLOW_FAULT => ax_integer_overflow,
+            WIDTH_INTEGER_BINARY => ax_width_integer_binary,
             RANDINT => ax_randint,
             RANDREAL => ax_randreal,
             RANDBITS => ax_randbits,
@@ -670,15 +1043,19 @@ macro_rules! runtime_entries {
             FORMAT_INTEGER => ax_format_integer,
             COMPARE_INTEGER => ax_compare_integer,
             ARRAY_APPEND => ax_array_append,
+            ARRAY_INSERT => ax_array_insert,
+            ARRAY_REMOVE => ax_array_remove,
+            ARRAY_SWAP => ax_array_swap,
+            ARRAY_SORT => ax_array_sort,
             COPY => ax_copy,
-        }
+        ] }
     };
 }
 
 pub(crate) use {native_math_entries, runtime_entries};
 
 pub fn numeric(ty: u32) -> bool {
-    (I8..=DECIMAL).contains(&ty) || bounded_decimal(ty)
+    (I8..=DECIMAL).contains(&ty) || bounded_decimal(ty) || parameter_width(ty).is_some()
 }
 
 pub fn int_width(ty: u32) -> Option<(usize, bool)> {
@@ -690,7 +1067,7 @@ pub fn int_width(ty: u32) -> Option<(usize, bool)> {
 }
 
 pub fn bounded_decimal(ty: u32) -> bool {
-    (D8..=D128).contains(&ty)
+    decimal_width(ty).is_some()
 }
 
 pub fn fixed_integer(ty: u32) -> bool {
@@ -750,5 +1127,11 @@ pub fn precision(digits: u32, base: u32) -> u64 {
 }
 
 pub fn operation(ty: u32, precision: u64) -> u64 {
-    (precision << 8) | u64::from(ty)
+    // The low byte retains the existing scalar encoding. For a parameterized
+    // width, its reserved value marks the following four bytes as a type code.
+    if parameter_width(ty).is_some() {
+        (u64::from(ty) << 8) | 255
+    } else {
+        (precision << 8) | u64::from(ty)
+    }
 }
